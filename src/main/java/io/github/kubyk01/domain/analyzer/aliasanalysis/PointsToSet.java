@@ -213,8 +213,8 @@ public final class PointsToSet extends AbstractSet<AllocationSite> {
     public PointsToSet copy() { return this; }
 
     void addTo(SiteSetBuilder builder) {
-        for (int id : ids) builder.add(id);
-        for (int id : extra) builder.add(id);
+        builder.addSorted(ids);
+        builder.addSorted(extra);
     }
 
     public boolean intersects(PointsToSet other) {

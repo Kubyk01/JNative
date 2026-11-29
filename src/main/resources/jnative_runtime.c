@@ -1959,13 +1959,7 @@ static void jn_rc_kick(void) {
     if (!jn_rc_request_scan()) jn_rc_scan();
 }
 
-static void jn_rc_maybe_scan(void) {
-    if (jn_rc_in_scan) return;
-    if (jn_rc_local_n >= JN_RC_LOCAL_FLUSH && !jn_rc_flush_local()) {
-        __jnative_throw_out_of_memory_error_ctx("ARC retirement");
-    }
-    if (jn_cyc_local_n >= JN_CYC_LOCAL_FLUSH) jn_cyc_flush_local();
-    if (!jn_rc_over(1) && !jn_rc_cycles_due()) return;
+static __attribute__((noinline)) void jn_rc_scan_backlog(void) {
     jn_rc_kick();
     if (!jn_rc_over(JN_RC_BACKLOG_FACTOR)) return;
     jn_mutex_lock(&jn_rc_wait_lock);
@@ -1974,6 +1968,15 @@ static void jn_rc_maybe_scan(void) {
         jn_cond_wait(&jn_rc_wait_cond, &jn_rc_wait_lock);
     }
     jn_mutex_unlock(&jn_rc_wait_lock);
+}
+
+static inline void jn_rc_maybe_scan(void) {
+    if (jn_rc_in_scan) return;
+    if (jn_rc_local_n >= JN_RC_LOCAL_FLUSH && !jn_rc_flush_local()) {
+        __jnative_throw_out_of_memory_error_ctx("ARC retirement");
+    }
+    if (jn_cyc_local_n >= JN_CYC_LOCAL_FLUSH) jn_cyc_flush_local();
+    if (jn_rc_over(1) || jn_rc_cycles_due()) jn_rc_scan_backlog();
 }
 
 static int       jn_rc_asym;

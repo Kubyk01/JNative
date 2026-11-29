@@ -49,17 +49,6 @@ import static io.github.kubyk01.util.LlvmUtil.lambdaCaptures;
 public class EscapeSummaryBuilder {
 
     /**
-     * Upper bound on the number of intra-SCC fixed-point iterations.
-     * Mirrors the bound used by
-     * {@link io.github.kubyk01.application.service.analyzer.aliasanalysis.SummaryBuilder}.
-     * Reaching it is reported as a warning; the analysis then continues
-     * with whatever the last iteration produced, which is guaranteed
-     * sound (a subset of the true fixed point) because every summary
-     * field is monotonically growing.
-     */
-    private static final int MAX_SCC_ITERATIONS = 2000;
-
-    /**
      * Maximum number of functions processed in one parallel batch inside
      * {@link #processSCC}. Without this limit a single iteration can
      * process the whole SCC at once, and each element of the batch is a
@@ -215,43 +204,34 @@ public class EscapeSummaryBuilder {
             return 0;
         }
 
-        if (scc.size() == 1) {
-            Function f = scc.getFirst();
-            EscapeSummary newSum = analyzeFunction(f, summaries);
-            EscapeSummary oldSum = summaries.get(f.getName());
+        Function first = scc.getFirst();
+        if (scc.size() == 1 && !callersOf.getOrDefault(first.getName(), Set.of()).contains(first)) {
+            EscapeSummary newSum = analyzeFunction(first, summaries);
+            EscapeSummary oldSum = summaries.get(first.getName());
             if (oldSum != null) newSum.merge(oldSum);
             if (oldSum == null || !oldSum.equals(newSum)) {
-                summaries.put(f.getName(), newSum);
+                summaries.put(first.getName(), newSum);
             }
             return 1;
         }
 
         Set<Function> sccSet = new HashSet<>(scc);
-        Set<Function> pending = new HashSet<>(scc);
+        Deque<Function> pending = new ArrayDeque<>(scc);
+        Set<Function> queued = new HashSet<>(scc);
         int totalProcessed = 0;
-        int iteration = 0;
 
         for (Function f : scc) {
             summaries.putIfAbsent(f.getName(), EscapeSummary.builder().build());
         }
 
+        // A changed summary requeues its callers. An unchanged batch can
+        // still leave other callers on the worklist.
         while (!pending.isEmpty()) {
-            iteration++;
-            if (iteration > MAX_SCC_ITERATIONS) {
-                System.err.println("EscapeSummaryBuilder: WARNING: SCC of size "
-                        + scc.size() + " did not converge after "
-                        + MAX_SCC_ITERATIONS + " iterations; "
-                        + pending.size() + " functions still changing. "
-                        + "Continuing with the current summaries "
-                        + "(some field-escape information may be missing).");
-                break;
-            }
-
             List<Function> batch = new ArrayList<>(Math.min(EVAL_BATCH_SIZE, pending.size()));
-            Iterator<Function> it = pending.iterator();
-            while (it.hasNext() && batch.size() < EVAL_BATCH_SIZE) {
-                batch.add(it.next());
-                it.remove();
+            while (!pending.isEmpty() && batch.size() < EVAL_BATCH_SIZE) {
+                Function f = pending.removeFirst();
+                queued.remove(f);
+                batch.add(f);
             }
             totalProcessed += batch.size();
 
@@ -263,7 +243,6 @@ public class EscapeSummaryBuilder {
                 fresh = LlvmUtil.parallelMapOrdered(batch, scheduler, func -> analyzeFunction(func, summaries));
             }
 
-            int committed = 0;
             for (int i = 0; i < batch.size(); i++) {
                 Function f = batch.get(i);
                 EscapeSummary newSum = fresh.get(i);
@@ -275,22 +254,17 @@ public class EscapeSummaryBuilder {
 
                 if (oldSum == null || !oldSum.equals(newSum)) {
                     summaries.put(f.getName(), newSum);
-                    committed++;
-
                     Set<Function> funcCallers = callersOf.get(f.getName());
                     if (funcCallers != null) {
                         for (Function caller : funcCallers) {
-                            if (sccSet.contains(caller)) {
-                                pending.add(caller);
+                            if (sccSet.contains(caller) && queued.add(caller)) {
+                                pending.addLast(caller);
                             }
                         }
                     }
                 }
             }
 
-            if (committed == 0) {
-                break;
-            }
         }
 
         return totalProcessed;

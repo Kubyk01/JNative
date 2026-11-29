@@ -94,6 +94,11 @@ final class RefCountPlanner {
         int n = AllocationSite.count();
         BitSet freed = freedSites();
         BitSet stored = heapStoredSites(n);
+        BitSet returned = new BitSet();
+        for (AllocationSite site : lifetime.getReturnedSites()) returned.set(site.getId());
+        // An allocation can leave through a return even if one caller has
+        // a last-use release. That release covers only its own invocation.
+        freed.andNot(returned);
         collectCapturedSites();
         // A closure owns a strong reference even when the lifetime pass found
         // a destruction point for another reference to the same allocation.
@@ -104,9 +109,9 @@ final class RefCountPlanner {
         List<LinkedHashSet<String>> leakParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
             LinkedHashSet<String> part = new LinkedHashSet<>();
             for (int id = r[0]; id < r[1]; id++) {
+                if (freed.get(id) || (!stored.get(id) && !returned.get(id))) continue;
                 String cls = countableClass(AllocationSite.byId(id).getType());
-                if (cls == null) continue;
-                if (stored.get(id) && !freed.get(id)) part.add(cls);
+                if (cls != null) part.add(cls);
             }
             return part;
         });

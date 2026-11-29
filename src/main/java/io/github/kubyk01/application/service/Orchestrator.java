@@ -40,6 +40,7 @@ import io.github.kubyk01.port.secondary.LlvmGeneratorPort;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -58,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -312,11 +314,7 @@ public class Orchestrator implements OrchestratorPort {
         translator.setScheduler(scheduler);
         Module module = translator.translate();
 
-        ThreadLocal<SSATransformer> ssaLocal = ThreadLocal.withInitial(SSATransformer::new);
-        LlvmUtil.parallelMapOrdered(new ArrayList<>(module.getFunctions()), scheduler, func -> {
-            ssaLocal.get().transform(func);
-            return func;
-        });
+        transformSsa(module, effectiveCores, scheduler);
 
         // --- 7. Analysis pipeline -----------------------------------------
         Analyzer analyzer = new Analyzer();
@@ -527,6 +525,26 @@ public class Orchestrator implements OrchestratorPort {
         } else {
             System.out.println("Skipping native compilation (--no-compile specified)");
         }
+    }
+
+    private static void transformSsa(Module module, int cores, Scheduler scheduler) {
+        List<Function> functions = new ArrayList<>(module.getFunctions());
+        int workers = Math.min(cores, functions.size());
+        if (workers == 0) return;
+
+        int batchSize = 32;
+        AtomicInteger next = new AtomicInteger();
+        LlvmUtil.awaitMono(Flux.range(0, workers)
+                .flatMap(worker -> Mono.fromRunnable(() -> {
+                    // Keep the scratch buffers for the lifetime of the SSA task.
+                    SSATransformer transformer = new SSATransformer();
+                    for (int start = next.getAndAdd(batchSize); start < functions.size();
+                         start = next.getAndAdd(batchSize)) {
+                        int end = Math.min(start + batchSize, functions.size());
+                        for (int i = start; i < end; i++) transformer.transform(functions.get(i));
+                    }
+                }).subscribeOn(scheduler), workers)
+                .then());
     }
 
     private void printReachability(ReachabilityAnalysis reachability,
