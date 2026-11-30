@@ -75,7 +75,8 @@ public class DestructorInserter {
     private io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
     public void insert() {
-        refCounts = new RefCountPlanner(module, resolver, aliasResult, lifetimeResult, escapeResult, scheduler);
+        refCounts = new RefCountPlanner(module, resolver, aliasResult, lifetimeResult, escapeResult, scheduler,
+                (site, point) -> destructorPlacement(site, point) != null);
         refCounts.compute();
         this.allocatedTypes = collectAllocatedTypes();
         log.debug("DestructorInserter: {} distinct allocated type(s)",
@@ -2357,14 +2358,14 @@ private void emitDestructionGuard(BasicBlock entry,
      * sees NULL instead of a dangling pointer and does not free the
      * storage twice.</p>
      */
-    private void insertDestructorCall(AllocationSite site,
-                                      DestructionPoint dp,
-                                      Function dtor) {
+    private record DestructorPlacement(int index, Instruction lastStore) {}
+
+    private DestructorPlacement destructorPlacement(AllocationSite site, DestructionPoint dp) {
         BasicBlock block = dp.getBlock();
         Instruction before = dp.getBeforeInstruction();
         Value objRef = dp.getObjectRef();
 
-        if (!isLiveReference(objRef)) return;
+        if (!isLiveReference(objRef)) return null;
 
         List<Instruction> insts = block.getInstructions();
         int insertIndex;
@@ -2375,13 +2376,13 @@ private void emitDestructionGuard(BasicBlock entry,
             insertIndex = insts.size();
         }
 
-        if (!noLaterUse(objRef, block, insertIndex)) return;
+        if (!noLaterUse(objRef, block, insertIndex)) return null;
 
         Function func = block.getFunction();
-        if (func == null) return;
+        if (func == null) return null;
         DominatorTree dom = domTrees.computeIfAbsent(func, DominatorTree::new);
         if (!valueAvailableAt(objRef, block, dom)) {
-            return;
+            return null;
         }
 
         // ------------------------------------------------------------------
@@ -2418,7 +2419,7 @@ private void emitDestructionGuard(BasicBlock entry,
         // prevents.
         // ------------------------------------------------------------------
         if (isHeap && lastStore == null) {
-            return;
+            return null;
         }
 
         // ------------------------------------------------------------------
@@ -2446,8 +2447,21 @@ private void emitDestructionGuard(BasicBlock entry,
             }
         }
         if (ownerIsLongLived) {
-            return;
+            return null;
         }
+
+        return new DestructorPlacement(insertIndex, lastStore);
+    }
+
+    private void insertDestructorCall(AllocationSite site, DestructionPoint dp, Function dtor) {
+        DestructorPlacement placement = destructorPlacement(site, dp);
+        if (placement == null) return;
+        BasicBlock block = dp.getBlock();
+        List<Instruction> insts = block.getInstructions();
+        int insertIndex = placement.index();
+        Instruction lastStore = placement.lastStore();
+        Value objRef = dp.getObjectRef();
+        boolean isHeap = escapeResult.getSiteStatus(site) == EscapeStatus.HEAP;
 
         // The call is a direct STATIC_CALL to the concrete destructor of
         // the site's type — never a runtime dispatch. The site's type is

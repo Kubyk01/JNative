@@ -35,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 import static io.github.kubyk01.application.service.analyzer.ssa.TypeResolver.primitiveDescriptor;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
@@ -51,6 +52,7 @@ final class RefCountPlanner {
     private final LifetimeAnalysisResult lifetime;
     private final EscapeAnalysisResult escape;
     private final Scheduler scheduler;
+    private final BiPredicate<AllocationSite, DestructionPoint> canPlaceHeapDestructor;
     private final RefCountPlan plan = new RefCountPlan();
     private final BitSet counted = new BitSet();
     private final BitSet erasedArrayOwners = new BitSet();
@@ -64,13 +66,15 @@ final class RefCountPlanner {
     private boolean countsClosures;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
-                    EscapeAnalysisResult escape, Scheduler scheduler) {
+                    EscapeAnalysisResult escape, Scheduler scheduler,
+                    BiPredicate<AllocationSite, DestructionPoint> canPlaceHeapDestructor) {
         this.module = module;
         this.scheduler = scheduler;
         this.resolver = resolver;
         this.alias = alias;
         this.lifetime = lifetime;
         this.escape = escape;
+        this.canPlaceHeapDestructor = canPlaceHeapDestructor;
     }
 
     RefCountPlan plan() {
@@ -218,12 +222,16 @@ final class RefCountPlanner {
         BitSet out = new BitSet();
         int n = AllocationSite.count();
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> e : lifetime.getDestructionPoints().entrySet()) {
-            int id = e.getKey().getId();
-            if (id >= 0 && id < n && AllocationSite.byId(id) == e.getKey()) {
+            AllocationSite site = e.getKey();
+            boolean heap = escape.getSiteStatus(site) == EscapeStatus.HEAP;
+            int id = site.getId();
+            if (id >= 0 && id < n && AllocationSite.byId(id) == site) {
+                if (heap && e.getValue().stream().noneMatch(point -> canPlaceHeapDestructor.test(site, point))) continue;
                 out.set(id);
                 continue;
             }
             for (DestructionPoint dp : e.getValue()) {
+                if (heap && !canPlaceHeapDestructor.test(site, dp)) continue;
                 PointsToSet pts = alias.getPointsTo(dp.getObjectRef());
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) out.set(pts.id(c));
             }

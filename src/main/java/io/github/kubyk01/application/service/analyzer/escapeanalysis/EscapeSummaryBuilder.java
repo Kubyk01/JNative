@@ -104,6 +104,8 @@ public class EscapeSummaryBuilder {
         }
         if (live.isEmpty()) return summaries;
 
+        System.out.println("EscapeSummaryBuilder: building call graph for " + live.size() + " functions");
+
         // ---- Call graph ------------------------------------------------
         Map<String, Function> byName = new HashMap<>(live.size() * 2);
         for (Function f : live) {
@@ -115,6 +117,7 @@ public class EscapeSummaryBuilder {
 
         List<List<String>> calleeKeys = LlvmUtil.parallelMapOrdered(live, scheduler, f -> {
             Set<String> seen = new LinkedHashSet<>();
+            Set<String> dispatched = new HashSet<>();
             for (BasicBlock b : f.getBlocks()) {
                 for (Instruction inst : b.getInstructions()) {
                     String callee = extractCalleeName(inst);
@@ -123,7 +126,7 @@ public class EscapeSummaryBuilder {
                     if (isLazyClinitWrapper(calleeKey)) continue;
                     seen.add(calleeKey);
                     Opcode op = inst.getOpcode();
-                    if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
+                    if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
                         for (String method : resolver.dispatchTargets(callee)) seen.add(canonicalCalleeKey(method));
                     }
                 }
@@ -135,12 +138,14 @@ public class EscapeSummaryBuilder {
             List<Function> out = new ArrayList<>();
             for (String calleeKey : calleeKeys.get(i)) {
                 Function calleeFunc = byName.get(calleeKey);
-                if (calleeFunc != null) out.add(calleeFunc);
+                if (calleeFunc == null) continue;
+                out.add(calleeFunc);
                 callersOf.computeIfAbsent(calleeKey, k -> new HashSet<>(4)).add(f);
             }
             callees.put(f, out);
         }
 
+        System.out.println("EscapeSummaryBuilder: computing strongly connected components");
         List<List<Function>> sccs = computeSCCs(live, callees);
 
         Map<Function, Integer> sccOf = new HashMap<>(live.size() * 2);
@@ -173,17 +178,19 @@ public class EscapeSummaryBuilder {
             (sccs.get(s).size() == 1 ? singlesByLevel : groupsByLevel).get(level[s]).add(s);
         }
 
+        System.out.println("EscapeSummaryBuilder: solving " + sccs.size() + " components, largest " + maxSccSize);
         int totalProcessed = 0;
         for (int lv = 0; lv <= maxLevel; lv++) {
+            Map<String, EscapeSummary> levelDispatch = new ConcurrentHashMap<>();
             List<Integer> counts = LlvmUtil.parallelMapOrdered(
-                    singlesByLevel.get(lv), scheduler, s -> processSCC(sccs.get(s), callersOf, true));
+                    singlesByLevel.get(lv), scheduler, s -> processSCC(sccs.get(s), callersOf, true, levelDispatch));
             for (int c : counts) totalProcessed += c;
             List<Integer> groups = groupsByLevel.get(lv);
             if (groups.size() == 1) {
-                totalProcessed += processSCC(sccs.get(groups.getFirst()), callersOf, false);
+                totalProcessed += processSCC(sccs.get(groups.getFirst()), callersOf, false, levelDispatch);
             } else {
                 List<Integer> groupCounts = LlvmUtil.parallelMapOrdered(
-                        groups, scheduler, s -> processSCC(sccs.get(s), callersOf, true));
+                        groups, scheduler, s -> processSCC(sccs.get(s), callersOf, true, levelDispatch));
                 for (int c : groupCounts) totalProcessed += c;
             }
         }
@@ -199,14 +206,15 @@ public class EscapeSummaryBuilder {
     //  Per-SCC fixed point
     // =====================================================================
 
-    private int processSCC(List<Function> scc, Map<String, Set<Function>> callersOf, boolean inline) {
+    private int processSCC(List<Function> scc, Map<String, Set<Function>> callersOf, boolean inline,
+                           Map<String, EscapeSummary> levelDispatch) {
         if (scc.isEmpty()) {
             return 0;
         }
 
         Function first = scc.getFirst();
         if (scc.size() == 1 && !callersOf.getOrDefault(first.getName(), Set.of()).contains(first)) {
-            EscapeSummary newSum = analyzeFunction(first, summaries);
+            EscapeSummary newSum = analyzeFunction(first, levelDispatch);
             EscapeSummary oldSum = summaries.get(first.getName());
             if (oldSum != null) newSum.merge(oldSum);
             if (oldSum == null || !oldSum.equals(newSum)) {
@@ -233,14 +241,20 @@ public class EscapeSummaryBuilder {
                 queued.remove(f);
                 batch.add(f);
             }
+            if (scc.size() >= EVAL_BATCH_SIZE && (totalProcessed >>> 16) != ((totalProcessed + batch.size()) >>> 16)) {
+                System.out.println("EscapeSummaryBuilder: " + (totalProcessed + batch.size())
+                        + " evaluations in component of " + scc.size() + " functions, " + pending.size() + " pending");
+            }
             totalProcessed += batch.size();
+            // No member of this SCC commits a new summary until every batch reader returns.
+            Map<String, EscapeSummary> dispatch = new ConcurrentHashMap<>();
 
             List<EscapeSummary> fresh;
             if (inline) {
                 fresh = new ArrayList<>(batch.size());
-                for (Function func : batch) fresh.add(analyzeFunction(func, summaries));
+                for (Function func : batch) fresh.add(analyzeFunction(func, dispatch));
             } else {
-                fresh = LlvmUtil.parallelMapOrdered(batch, scheduler, func -> analyzeFunction(func, summaries));
+                fresh = LlvmUtil.parallelMapOrdered(batch, scheduler, func -> analyzeFunction(func, dispatch));
             }
 
             for (int i = 0; i < batch.size(); i++) {
@@ -578,9 +592,8 @@ public class EscapeSummaryBuilder {
      *       consumed by the caller at every call site.</li>
      * </ul>
      */
-    private EscapeSummary analyzeFunction(Function func,
-                                          Map<String, EscapeSummary> snapshot) {
-        Map<Value, Set<Integer>> localToParams = computeLocalToParams(func, snapshot);
+    private EscapeSummary analyzeFunction(Function func, Map<String, EscapeSummary> dispatch) {
+        Map<Value, Set<Integer>> localToParams = computeLocalToParams(func, summaries);
 
         Set<Integer> paramsEscaped         = new HashSet<>();
         Set<Integer> paramsReturned        = new HashSet<>();
@@ -619,7 +632,7 @@ public class EscapeSummaryBuilder {
             for (Instruction inst : block.getInstructions()) {
                 processInstruction(inst, paramAliases, paramsEscaped,
                         paramsReturned, paramsEscapedToStatic, fieldsEscaped, flags,
-                        snapshot, valueOrigin, paramEscapeEdges, localToParams,
+                        dispatch, valueOrigin, paramEscapeEdges, localToParams,
                         localPointsTo, slotSites, localSiteContents,
                         sitesReachableFromParams);
             }
@@ -696,7 +709,7 @@ public class EscapeSummaryBuilder {
                                     Set<Integer> paramsEscapedToStatic,
                                     Set<String>  fieldsEscaped,
                                     boolean[]    flags,
-                                    Map<String, EscapeSummary> snapshot,
+                                    Map<String, EscapeSummary> dispatch,
                                     Map<Value, Value> valueOrigin,
                                     Map<Integer, Set<Integer>> paramEscapeEdges,
                                     Map<Value, Set<Integer>> localToParams,
@@ -828,7 +841,7 @@ public class EscapeSummaryBuilder {
 
             case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL: {
                 processCall(inst, paramAliases, paramsEscaped, paramsReturned,
-                        paramsEscapedToStatic, flags, snapshot, paramEscapeEdges,
+                        paramsEscapedToStatic, flags, dispatch, paramEscapeEdges,
                         localPointsTo, localSiteContents);
                 break;
             }
@@ -1156,7 +1169,7 @@ public class EscapeSummaryBuilder {
                              Set<Integer> paramsReturned,
                              Set<Integer> paramsEscapedToStatic,
                              boolean[]    flags,
-                             Map<String, EscapeSummary> snapshot,
+                             Map<String, EscapeSummary> dispatch,
                              Map<Integer, Set<Integer>> paramEscapeEdges,
                              Map<Value, Set<AllocationSite>> localPointsTo,
                              Map<AllocationSite, Set<AllocationSite>> localSiteContents) {
@@ -1180,48 +1193,47 @@ public class EscapeSummaryBuilder {
         }
 
         String calleeKey = canonicalCalleeKey(calleeName);
-        EscapeSummary calleeSum = snapshot.get(calleeKey);
-        if (calleeSum == null) {
-            // Fall back to the native-body analyser before giving up:
-            // JNI-style native methods have no IR body, so the summary
-            // builder never produced an entry for them. When its contract
-            // does not escape globally, use the computed summary; otherwise
-            // stay conservative.
-            EscapeSummary computed = nativeAnalyzer.summaryFor(calleeName);
-            if (computed != null && !computed.isEscapesGlobally()) {
-                calleeSum = computed;
-            } else {
-                // Unknown callee: conservatively assume every reference
-                // argument may be stored anywhere the callee has access to.
-                markUnknownCall(inst, paramAliases, paramsEscaped, flags);
-                return;
-            }
+        boolean virtual = inst.getOpcode() == Opcode.VIRTUAL_CALL || inst.getOpcode() == Opcode.INTERFACE_CALL;
+        EscapeSummary effect;
+        if (virtual) {
+            effect = dispatch.computeIfAbsent(calleeName, name -> callEffect(name, calleeKey, true));
+        } else {
+            effect = callEffect(calleeName, calleeKey, virtual);
         }
+        if (effect == UNKNOWN_CALL) {
+            markUnknownCall(inst, paramAliases, paramsEscaped, flags);
+            return;
+        }
+        applyCallSummary(inst, effect, paramAliases, paramsEscaped, paramsReturned, paramsEscapedToStatic,
+                flags, paramEscapeEdges, localPointsTo, localSiteContents);
+    }
 
-        List<EscapeSummary> applied = new ArrayList<>();
-        applied.add(calleeSum);
-        Opcode op = inst.getOpcode();
-        if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
-            for (String method : resolver.dispatchTargets(calleeName)) {
-                String key = canonicalCalleeKey(method);
-                if (key.equals(calleeKey)) continue;
-                EscapeSummary override = snapshot.get(key);
-                if (override == null) {
-                    if (module.getFunction(key) == null) continue;
-                    EscapeSummary computed = nativeAnalyzer.summaryFor(method);
-                    if (computed == null || computed.isEscapesGlobally()) {
-                        markUnknownCall(inst, paramAliases, paramsEscaped, flags);
-                        return;
-                    }
-                    override = computed;
-                }
-                applied.add(override);
+    private static final EscapeSummary UNKNOWN_CALL = EscapeSummary.builder().build();
+
+    private EscapeSummary callEffect(String name, String key, boolean virtual) {
+        EscapeSummary base = summaries.get(key);
+        if (base == null) {
+            base = nativeAnalyzer.summaryFor(name);
+            if (base == null || base.isEscapesGlobally()) return UNKNOWN_CALL;
+        }
+        if (!virtual) return base;
+        EscapeSummary joined = base;
+        for (String method : resolver.dispatchTargets(name)) {
+            String target = canonicalCalleeKey(method);
+            if (target.equals(key)) continue;
+            EscapeSummary override = summaries.get(target);
+            if (override == null) {
+                if (module.getFunction(target) == null) continue;
+                override = nativeAnalyzer.summaryFor(method);
+                if (override == null || override.isEscapesGlobally()) return UNKNOWN_CALL;
             }
+            if (joined == base) {
+                joined = EscapeSummary.builder().build();
+                joined.merge(base);
+            }
+            joined.merge(override);
         }
-        for (EscapeSummary summary : applied) {
-            applyCallSummary(inst, summary, paramAliases, paramsEscaped, paramsReturned, paramsEscapedToStatic,
-                    flags, paramEscapeEdges, localPointsTo, localSiteContents);
-        }
+        return joined;
     }
 
     private void markUnknownCall(Instruction inst, Map<Integer, Set<Integer>> paramAliases,
