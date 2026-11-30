@@ -966,6 +966,7 @@ extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
 extern void*   __jnative_rc_load(void** addr, void** hold);
 extern void*   __jnative_rc_load_ret(void** addr);
+extern void    __jnative_rc_store(void** addr, void* value, void* self);
 extern void**  __jnative_rc_ret_slot(void);
 extern void*   __jnative_rc_cae(void** addr, void* expected, void* desired, void** hold);
 extern void*   __jnative_rc_cae_in(void** addr, void* expected, void* desired, void** hold, void* self);

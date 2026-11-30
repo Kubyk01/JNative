@@ -94,6 +94,7 @@ public class LlvmFunctionEmitter {
 
     private int tmpCounter = 0;
     private int rcHoldCount;
+    private Instruction returnedFieldLoad;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -178,7 +179,8 @@ public class LlvmFunctionEmitter {
         }
 
         currentEntryBlock = func.getEntryBlock();
-        rcHoldCount = func.getRcHolds();
+        returnedFieldLoad = returnedFieldLoad(func);
+        rcHoldCount = returnedFieldLoad == null ? func.getRcHolds() : 0;
         if (rcHoldCount == 0 && func.getBlocks().stream().flatMap(block -> block.getInstructions().stream())
                 .anyMatch(inst -> inst.isStackAllocated() || inst.isRcStore() || inst.isRcWeak())) {
             rcHoldCount = 1;
@@ -707,12 +709,29 @@ public class LlvmFunctionEmitter {
 
     private boolean emitHeldLoad(StringBuilder sb, Instruction inst, String resultName, String llvmType, String typedPointer) {
         if (!"i8*".equals(llvmType)) return false;
+        if (inst == returnedFieldLoad) {
+            sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_load_ret(i8** ")
+                    .append(typedPointer).append(")\n");
+            return true;
+        }
         String hp = holdPointer(sb, inst);
         if (hp == null) return false;
         String load = inst.isRcWeak() ? "__jnative_weak_load" : "__jnative_rc_load";
         sb.append("  ").append(resultName).append(" = call i8* @").append(load).append("(i8** ").append(typedPointer)
                 .append(", i8** ").append(hp).append(")\n");
         return true;
+    }
+
+    private static Instruction returnedFieldLoad(Function f) {
+        if (f.getRcHolds() != 1 || f.getBlocks().size() != 1
+                || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return null;
+        BasicBlock block = f.getEntryBlock();
+        if (block == null || block.getInstructions().size() != 1
+                || !(block.getTerminator() instanceof ReturnTerminator ret)) return null;
+        Instruction load = block.getInstructions().getFirst();
+        return load.getOpcode() == Opcode.GET_FIELD && !load.isRcWeak() && load.getRcHold() == 0
+                && load.getResult() != null && load.getResult() == ret.getValue()
+                && "i8*".equals(LlvmTypeMapper.toLlvmType(load.getResult().getType())) ? load : null;
     }
 
     private String rcExit(StringBuilder sb, Value retVal) {
@@ -1567,11 +1586,8 @@ public class LlvmFunctionEmitter {
                 }
 
                 String nativeCandidate = "__jnative_" + LlvmRuntime.mangleCallable(calleeName);
-                Function nativeFunc = null;
-                if (isVirtualCallDirectNativeSafe(owner, methodName, methodDesc)) {
-                    nativeFunc = module.getFunction(nativeCandidate);
-                }
-                if (nativeFunc != null) {
+                Function nativeFunc = module.getFunction(nativeCandidate);
+                if (nativeFunc != null && isVirtualCallDirectNativeSafe(owner, methodName, methodDesc)) {
                     List<Value> args = new ArrayList<>();
                     args.add(receiver);
                     for (int i = 2; i < operands.size(); i++) args.add(operands.get(i));
@@ -3205,19 +3221,8 @@ public class LlvmFunctionEmitter {
     }
 
     private void emitCountedStore(StringBuilder sb, String typedPointer, String value, String self) {
-        String countedValue = unlessSelf(sb, value, self);
-        sb.append("  call void @__jnative_rc_inc(i8* ").append(countedValue).append(")\n");
-        String slot = newAux("rc_slot");
-        sb.append("  ").append(slot).append(" = bitcast ").append(typedPointer).append(" to i64*\n");
-        String fresh = newAux("rc_new");
-        sb.append("  ").append(fresh).append(" = ptrtoint i8* ").append(value).append(" to i64\n");
-        String old = newAux("rc_old");
-        sb.append("  ").append(old).append(" = atomicrmw xchg i64* ").append(slot).append(", i64 ").append(fresh)
-                .append(" seq_cst\n");
-        String oldPtr = newAux("rc_oldp");
-        sb.append("  ").append(oldPtr).append(" = inttoptr i64 ").append(old).append(" to i8*\n");
-        String countedOld = unlessSelf(sb, oldPtr, self);
-        sb.append("  call void @__jnative_rc_dec(i8* ").append(countedOld).append(")\n");
+        sb.append("  call void @__jnative_rc_store(").append(typedPointer).append(", i8* ").append(value)
+                .append(", i8* ").append(self == null ? "null" : self).append(")\n");
     }
 
     private String vhTypedPointer(StringBuilder sb, String slot, String ty) {

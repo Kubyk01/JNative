@@ -1784,6 +1784,7 @@ typedef struct {
 typedef struct JnHoldThread {
     JnHoldChunk*         first;
     void*                ret;
+    void*                loading;
     jn_mutex_t           lock;
     uint32_t             seq;
     int                  scan_req;
@@ -1810,6 +1811,7 @@ static size_t jn_rc_scan_bytes_at = JN_RC_SCAN_MIN_BYTES;
 static jn_mutex_t jn_rc_wait_lock = JN_MUTEX_INITIALIZER;
 static jn_cond_t  jn_rc_wait_cond = JN_COND_INITIALIZER;
 static __thread int jn_rc_in_scan;
+static __thread unsigned jn_rc_poll;
 
 #define JN_RC_LOCAL_CAP   1024
 #define JN_RC_LOCAL_FLUSH 256
@@ -1818,14 +1820,30 @@ static __thread size_t jn_rc_local_n;
 
 static void jn_rc_scan(void);
 
+static uint32_t jn_rc_unretire_owned(uint32_t* word) {
+    uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    while ((w & (JN_RC_COUNT | JN_RC_IMMORTAL))
+           && !__atomic_compare_exchange_n(word, &w, w & ~(JN_RC_RETIRED | JN_RC_REVIVED),
+                                           1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    return w;
+}
+
 static int jn_rc_flush_local(void) {
     size_t k = jn_rc_local_n;
     if (k == 0) return 1;
     int ok = 1;
     jn_mutex_lock(&jn_weak_mutex);
-    for (size_t i = 0; i < k && ok; i++) ok = jn_rc_queue_locked(jn_rc_local[i]);
+    size_t i = 0;
+    for (; i < k; i++) {
+        void* p = jn_rc_local[i];
+        /* An intervening strong store cancels this retirement. Its last
+         * decrement will enqueue a new retirement if the count falls again. */
+        if (jn_rc_unretire_owned(jn_rc_word_locked(p)) & (JN_RC_COUNT | JN_RC_IMMORTAL)) continue;
+        if (!jn_rc_queue_locked(p)) { ok = 0; break; }
+    }
     jn_mutex_unlock(&jn_weak_mutex);
-    jn_rc_local_n = 0;
+    if (!ok) memmove(jn_rc_local, jn_rc_local + i, (k - i) * sizeof(void*));
+    jn_rc_local_n = k - i;
     return ok;
 }
 
@@ -1839,6 +1857,7 @@ static int jn_rc_retire_local(void* p) {
             return ok;
         }
     }
+    if (jn_rc_local_n == JN_RC_LOCAL_CAP && !jn_rc_flush_local()) return 0;
     jn_rc_local[jn_rc_local_n++] = p;
     return jn_rc_local_n < JN_RC_LOCAL_CAP || jn_rc_flush_local();
 }
@@ -1849,24 +1868,74 @@ static int jn_rc_retire_local(void* p) {
 #define JN_CYC_MAX_NODES   ((size_t)4 << 20)
 static size_t          jn_cyc_scan_at = JN_CYC_SCAN_AT;
 static size_t          jn_cyc_max_nodes = JN_CYC_MAX_NODES;
-static size_t          jn_cyc_prune_at = JN_CYC_SCAN_AT;
 static __thread void** jn_cyc_local;
 static __thread size_t jn_cyc_local_n;
-static void**          jn_cyc_roots;
-static size_t          jn_cyc_roots_n;
-static size_t          jn_cyc_roots_cap;
+/* A flushed candidate must be removable when its last owner disappears.
+ * Otherwise a dead object and its children wait for an entire cycle trial. */
+typedef struct {
+    void** slots;
+    size_t capacity;
+    size_t live;
+} JnCycRoots;
+
+#define JN_CYC_SHARDS 256
+static JnCycRoots jn_cyc_roots[JN_CYC_SHARDS];
+static size_t jn_cyc_roots_n;
+
+static JnCycRoots* jn_cyc_shard(uintptr_t hash) {
+    return &jn_cyc_roots[(hash >> 24) & (JN_CYC_SHARDS - 1)];
+}
+
+static size_t jn_cyc_slot(JnCycRoots* roots, void* p, uintptr_t hash) {
+    size_t mask = roots->capacity - 1;
+    size_t i = hash & mask;
+    while (roots->slots[i] != NULL && roots->slots[i] != p) i = (i + 1) & mask;
+    return i;
+}
 
 static int jn_cyc_push_locked(void* p) {
-    if (jn_cyc_roots_n == jn_cyc_roots_cap) {
-        size_t cap = jn_cyc_roots_cap == 0 ? 1024 : jn_cyc_roots_cap * 2;
-        void** grown = (void**)realloc(jn_cyc_roots, cap * sizeof(void*));
-        if (grown == NULL) return 0;
-        jn_cyc_roots = grown;
-        jn_cyc_roots_cap = cap;
+    uintptr_t hash = jnative_mix((uintptr_t)p);
+    JnCycRoots* roots = jn_cyc_shard(hash);
+    if (roots->live * 2 >= roots->capacity) {
+        size_t cap = roots->capacity ? roots->capacity * 2 : 16;
+        JnCycRoots grown = {calloc(cap, sizeof(void*)), cap, roots->live};
+        if (grown.slots == NULL) return 0;
+        for (size_t i = 0; i < roots->capacity; i++) {
+            void* key = roots->slots[i];
+            if (key) grown.slots[jn_cyc_slot(&grown, key, jnative_mix((uintptr_t)key))] = key;
+        }
+        free(roots->slots);
+        *roots = grown;
     }
-    jn_cyc_roots[jn_cyc_roots_n] = p;
-    __atomic_store_n(&jn_cyc_roots_n, jn_cyc_roots_n + 1, __ATOMIC_RELAXED);
+    size_t i = jn_cyc_slot(roots, p, hash);
+    if (roots->slots[i] == NULL) {
+        roots->slots[i] = p;
+        roots->live++;
+        __atomic_store_n(&jn_cyc_roots_n, jn_cyc_roots_n + 1, __ATOMIC_RELAXED);
+        jn_rc_poll = 0;
+    }
     return 1;
+}
+
+static void jn_cyc_cancel_retired_locked(void* p, uint32_t* word) {
+    uintptr_t hash = jnative_mix((uintptr_t)p);
+    JnCycRoots* roots = jn_cyc_shard(hash);
+    if (!roots->live) return;
+    size_t hole = jn_cyc_slot(roots, p, hash);
+    if (roots->slots[hole] == NULL) return; /* Still in a producer's private queue. */
+    uint32_t w = JN_RC_RETIRED | JN_RC_BUFFERED;
+    if (!__atomic_compare_exchange_n(word, &w, JN_RC_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    size_t mask = roots->capacity - 1;
+    for (size_t next = (hole + 1) & mask; roots->slots[next]; next = (next + 1) & mask) {
+        size_t home = jnative_mix((uintptr_t)roots->slots[next]) & mask;
+        if (((hole - home) & mask) < ((next - home) & mask)) {
+            roots->slots[hole] = roots->slots[next];
+            hole = next;
+        }
+    }
+    roots->slots[hole] = NULL;
+    roots->live--;
+    __atomic_store_n(&jn_cyc_roots_n, jn_cyc_roots_n - 1, __ATOMIC_RELAXED);
 }
 
 static void jn_cyc_unbuffer(void* p) {
@@ -1879,7 +1948,13 @@ static void jn_cyc_flush_local(void) {
     if (k == 0) return;
     jn_mutex_lock(&jn_weak_mutex);
     for (size_t i = 0; i < k; i++) {
-        if (!jn_cyc_push_locked(jn_cyc_local[i])) jn_cyc_unbuffer(jn_cyc_local[i]);
+        void* p = jn_cyc_local[i];
+        uint32_t* word = jn_rc_word_locked(p);
+        uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        if ((w & (JN_RC_RETIRED | JN_RC_COUNT)) == JN_RC_RETIRED
+                && __atomic_compare_exchange_n(word, &w, w & ~JN_RC_BUFFERED, 0,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        if (!jn_cyc_push_locked(p)) jn_cyc_unbuffer(p);
     }
     jn_mutex_unlock(&jn_weak_mutex);
     jn_cyc_local_n = 0;
@@ -1972,6 +2047,10 @@ static __attribute__((noinline)) void jn_rc_scan_backlog(void) {
 
 static inline void jn_rc_maybe_scan(void) {
     if (jn_rc_in_scan) return;
+    /* A publisher polls on its next safe point. Read-only frames only
+     * need to help an outstanding scan periodically. */
+    if (jn_rc_local_n < JN_RC_LOCAL_FLUSH && jn_cyc_local_n < JN_CYC_LOCAL_FLUSH
+            && (jn_rc_poll++ & 255u) != 0) return;
     if (jn_rc_local_n >= JN_RC_LOCAL_FLUSH && !jn_rc_flush_local()) {
         __jnative_throw_out_of_memory_error_ctx("ARC retirement");
     }
@@ -2205,7 +2284,12 @@ void** __jnative_rc_ret_slot(void) {
 
 void* __jnative_rc_load_ret(void** addr) {
     JnHoldThread* t = jn_hold_thread();
-    return __jnative_rc_load(addr, &t->ret);
+    /* ret may be the last hold on the receiver containing addr. Preserve
+     * it until the validating load has finished. */
+    void* value = __jnative_rc_load(addr, &t->loading);
+    jn_hold_set(&t->ret, value);
+    jn_hold_set(&t->loading, NULL);
+    return value;
 }
 
 void* __jnative_rc_cae(void** addr, void* expected, void* desired, void** hold) {
@@ -2257,6 +2341,7 @@ static int jn_rc_queue_locked(void* p) {
         jn_rc_retired_cap = cap;
     }
     jn_rc_retired[jn_rc_retired_n] = p;
+    jn_rc_poll = 0;
     __atomic_store_n(&jn_rc_retired_n, jn_rc_retired_n + 1, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_rc_retired_bytes, jn_rc_retired_bytes + jn_rc_bytes_locked(p), __ATOMIC_RELAXED);
     return 1;
@@ -2327,6 +2412,7 @@ static void jn_rc_mark_held(JnHeldSet* set, void* p) {
 
 static void jn_rc_mark_thread(JnHeldSet* set, JnHoldThread* t) {
     jn_rc_mark_held(set, __atomic_load_n(&t->ret, __ATOMIC_ACQUIRE));
+    jn_rc_mark_held(set, __atomic_load_n(&t->loading, __ATOMIC_ACQUIRE));
     for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
         size_t top = __atomic_load_n(&c->top, __ATOMIC_ACQUIRE);
         for (size_t k = 0; k < top; k++) {
@@ -2335,7 +2421,6 @@ static void jn_rc_mark_thread(JnHeldSet* set, JnHoldThread* t) {
     }
 }
 
-static size_t jn_rc_kept_buffered;
 #define JN_RC_SCAN_BATCH 512
 
 static int jn_rc_reclaim_pending(void) {
@@ -2393,7 +2478,7 @@ static int jn_rc_reclaim_pending(void) {
         }
     }
     jn_mutex_unlock(&jn_hold_list_lock);
-    size_t keep = 0, kept_bytes = 0, kept_buffered = 0;
+    size_t keep = 0, kept_bytes = 0;
     size_t dead_n = 0;
     void** dead = malloc(n * sizeof(*dead));
     for (size_t start = 0; start < n; start += JN_RC_SCAN_BATCH) {
@@ -2403,12 +2488,12 @@ static int jn_rc_reclaim_pending(void) {
             void* p = jn_rc_retired[i];
             if (p == NULL) continue;
             uint32_t* word = jn_rc_word_locked(p);
-            uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
-            while ((w & (JN_RC_COUNT | JN_RC_IMMORTAL))
-                   && !__atomic_compare_exchange_n(word, &w, w & ~(JN_RC_RETIRED | JN_RC_REVIVED), 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+            if (__atomic_load_n(word, __ATOMIC_RELAXED) == (JN_RC_RETIRED | JN_RC_BUFFERED)) {
+                jn_cyc_cancel_retired_locked(p, word);
+            }
+            uint32_t w = jn_rc_unretire_owned(word);
             if (w & (JN_RC_COUNT | JN_RC_IMMORTAL)) continue;
             if ((w & (JN_RC_REVIVED | JN_RC_BUFFERED)) || dead == NULL || held.failed || jn_rc_held(&held, p)) {
-                if (w & JN_RC_BUFFERED) kept_buffered++;
                 kept_bytes += jn_rc_bytes_locked(p);
                 jn_rc_retired[keep++] = p;
             } else {
@@ -2424,7 +2509,6 @@ static int jn_rc_reclaim_pending(void) {
     size_t fresh = jn_rc_retired_n - n;
     size_t fresh_bytes = jn_rc_retired_bytes - original_bytes;
     if (keep < n) memmove(jn_rc_retired + keep, jn_rc_retired + n, fresh * sizeof(void*));
-    __atomic_store_n(&jn_rc_kept_buffered, kept_buffered, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_rc_retired_n, keep + fresh, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_rc_retired_bytes, kept_bytes + fresh_bytes, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_rc_scan_at, keep * 2 > JN_RC_SCAN_MIN ? keep * 2 : JN_RC_SCAN_MIN, __ATOMIC_RELAXED);
@@ -2628,6 +2712,7 @@ static void jn_cyc_mark_holds(JnCycGraph* g) {
                 continue;
             }
             jn_cyc_mark_held(g, __atomic_load_n(&t->ret, __ATOMIC_ACQUIRE));
+            jn_cyc_mark_held(g, __atomic_load_n(&t->loading, __ATOMIC_ACQUIRE));
             for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
                 size_t top = __atomic_load_n(&c->top, __ATOMIC_ACQUIRE);
                 for (size_t i = 0; i < top; i++) jn_cyc_mark_held(g, __atomic_load_n(&c->slots[i], __ATOMIC_ACQUIRE));
@@ -2659,67 +2744,43 @@ static void jn_cyc_requeue(void** roots, size_t n) {
     }
 }
 
-static void jn_cyc_prune(void) {
-    jn_mutex_lock(&jn_weak_mutex);
-    size_t keep = 0;
-    size_t n = jn_cyc_roots_n;
-    for (size_t i = 0; i < n; i++) {
-        if (i && i % JN_RC_SCAN_BATCH == 0) {
-            jn_mutex_unlock(&jn_weak_mutex);
-            jn_mutex_lock(&jn_weak_mutex);
-        }
-        void* p = jn_cyc_roots[i];
-        uint32_t* word = jn_cyc_word(p);
-        if (word == NULL) continue;
-        uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
-        if ((w & JN_RC_COUNT) && !(w & JN_RC_RETIRED)) {
-            jn_cyc_roots[keep++] = p;
-        } else {
-            __atomic_fetch_and(word, ~JN_RC_BUFFERED, __ATOMIC_SEQ_CST);
-        }
-    }
-    size_t fresh = jn_cyc_roots_n - n;
-    if (keep < n) memmove(jn_cyc_roots + keep, jn_cyc_roots + n, fresh * sizeof(void*));
-    __atomic_store_n(&jn_cyc_roots_n, keep + fresh, __ATOMIC_RELAXED);
-    __atomic_store_n(&jn_cyc_prune_at, keep * 2 > JN_CYC_SCAN_AT ? keep * 2 : JN_CYC_SCAN_AT, __ATOMIC_RELAXED);
-    __atomic_store_n(&jn_rc_kept_buffered, 0, __ATOMIC_RELAXED);
-    jn_mutex_unlock(&jn_weak_mutex);
-}
-
 static void jn_rc_collect_cycles(void) {
     jn_cyc_flush_local();
-    if (!jn_rc_cycles_due()) {
-        if (__atomic_load_n(&jn_rc_kept_buffered, __ATOMIC_RELAXED) > 0
-                && __atomic_load_n(&jn_cyc_roots_n, __ATOMIC_RELAXED) >= __atomic_load_n(&jn_cyc_prune_at, __ATOMIC_RELAXED)) {
-            jn_cyc_prune();
-        }
-        return;
-    }
+    if (!jn_rc_cycles_due()) return;
+    JnCycRoots snapshot[JN_CYC_SHARDS];
     jn_mutex_lock(&jn_weak_mutex);
-    void** roots = jn_cyc_roots;
-    size_t root_n = jn_cyc_roots_n;
-    jn_cyc_roots = NULL;
-    jn_cyc_roots_cap = 0;
+    memcpy(snapshot, jn_cyc_roots, sizeof(snapshot));
+    memset(jn_cyc_roots, 0, sizeof(jn_cyc_roots));
     __atomic_store_n(&jn_cyc_roots_n, 0, __ATOMIC_RELAXED);
     jn_mutex_unlock(&jn_weak_mutex);
-    /* The detached roots are private to the only scanner. Unbuffer is atomic. */
-    for (size_t i = 0; i < root_n; i++) jn_cyc_unbuffer(roots[i]);
-    if (root_n == 0) {
-        free(roots);
-        return;
+    /* Compact in private shard storage. No allocation, and no global lock
+     * while unbuffering or scanning the old root set. */
+    for (size_t i = 0; i < JN_CYC_SHARDS; i++) {
+        JnCycRoots* roots = &snapshot[i];
+        size_t n = 0;
+        for (size_t j = 0; j < roots->capacity; j++) {
+            void* p = roots->slots[j];
+            if (p) {
+                roots->slots[n++] = p;
+                jn_cyc_unbuffer(p);
+            }
+        }
     }
 
     JnCycGraph g = {0};
     g.limit = __atomic_load_n(&jn_cyc_max_nodes, __ATOMIC_RELAXED);
     JnCycWalk walk = {0};
     walk.g = &g;
-    for (size_t i = 0; i < root_n && !g.failed; i++) {
-        uint32_t* word = jn_cyc_word(roots[i]);
-        if (word == NULL || jn_cyc_find(&g, roots[i]) >= 0) continue;
-        uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
-        if (!(w & JN_RC_COUNT) || (w & (JN_RC_RETIRED | JN_RC_STACK | JN_RC_BUFFERED))) continue;
-        long k = jn_cyc_add(&g, roots[i], w);
-        if (k >= 0) jn_cyc_push(&walk, (size_t)k);
+    for (size_t shard = 0; shard < JN_CYC_SHARDS && !g.failed; shard++) {
+        JnCycRoots* roots = &snapshot[shard];
+        for (size_t i = 0; i < roots->live && !g.failed; i++) {
+            uint32_t* word = jn_cyc_word(roots->slots[i]);
+            if (word == NULL || jn_cyc_find(&g, roots->slots[i]) >= 0) continue;
+            uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+            if (!(w & JN_RC_COUNT) || (w & (JN_RC_RETIRED | JN_RC_STACK | JN_RC_BUFFERED))) continue;
+            long k = jn_cyc_add(&g, roots->slots[i], w);
+            if (k >= 0) jn_cyc_push(&walk, (size_t)k);
+        }
     }
     while (walk.stack_n > 0 && !g.failed) {
         size_t k = walk.stack[--walk.stack_n];
@@ -2727,6 +2788,7 @@ static void jn_rc_collect_cycles(void) {
     }
 
     size_t white_n = 0;
+    int retry = g.failed;
     if (!g.failed && g.n > 0) {
         jn_mutex_lock(&jn_weak_mutex);
         jn_cyc_mark_holds(&g);
@@ -2754,9 +2816,7 @@ static void jn_rc_collect_cycles(void) {
             }
         }
         jn_mutex_unlock(&jn_weak_mutex);
-        if (!valid) jn_cyc_requeue(roots, root_n);
-    } else if (g.failed) {
-        jn_cyc_requeue(roots, root_n);
+        retry = !valid;
     }
     size_t scan_at = __atomic_load_n(&jn_cyc_scan_at, __ATOMIC_RELAXED);
     size_t next_at = g.n > JN_CYC_SCAN_AT ? g.n : JN_CYC_SCAN_AT;
@@ -2765,8 +2825,10 @@ static void jn_rc_collect_cycles(void) {
         if (next_at < scan_at * 2) next_at = scan_at * 2;
     }
     __atomic_store_n(&jn_cyc_scan_at, next_at, __ATOMIC_RELAXED);
-    size_t requeued = __atomic_load_n(&jn_cyc_roots_n, __ATOMIC_RELAXED);
-    __atomic_store_n(&jn_cyc_prune_at, requeued * 2 > JN_CYC_SCAN_AT ? requeued * 2 : JN_CYC_SCAN_AT, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < JN_CYC_SHARDS; i++) {
+        if (retry) jn_cyc_requeue(snapshot[i].slots, snapshot[i].live);
+        free(snapshot[i].slots);
+    }
     for (size_t k = 0; k < white_n; k++) {
         jnative_release_storage(g.nodes[k].obj);
         jnative_rc_release_fields(g.nodes[k].obj);
@@ -2775,7 +2837,6 @@ static void jn_rc_collect_cycles(void) {
     free(walk.stack);
     free(g.index);
     free(g.nodes);
-    free(roots);
 }
 
 static void jn_rc_scan(void) {
@@ -2797,6 +2858,17 @@ static void jn_rc_scan(void) {
 void __jnative_rc_dec(void* p) {
     if (p == NULL) return;
     if (jn_rc_apply(p, jn_rc_word_dec) && jn_hold_frame_n == 0) jn_rc_maybe_scan();
+}
+
+void __jnative_rc_store(void** addr, void* value, void* self) {
+    if (__atomic_load_n(addr, __ATOMIC_RELAXED) == value) {
+        /* Even an unchanged volatile store must publish preceding writes. */
+        void* expected = value;
+        if (__atomic_compare_exchange_n(addr, &expected, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+    }
+    if (value != self) __jnative_rc_inc(value);
+    void* old = __atomic_exchange_n(addr, value, __ATOMIC_SEQ_CST);
+    if (old != self) __jnative_rc_dec(old);
 }
 
 void __jnative_rc_cas(int32_t ok, void* x, void* expected) {
