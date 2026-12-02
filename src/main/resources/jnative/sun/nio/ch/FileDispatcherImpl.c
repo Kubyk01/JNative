@@ -873,10 +873,6 @@ int64_t __jnative_fn_sun_nio_ch_FileDispatcherImpl_transferFrom0__Ljava_io_FileD
         if (fdi_lseek(dst, 0, SEEK_END) < 0) {
             fdi_throw_io("lseek dst to end failed");
         }
-    } else {
-        if (fdi_lseek(dst, position, SEEK_SET) < 0) {
-            fdi_throw_io("lseek dst failed");
-        }
     }
 
     char buf[65536];
@@ -896,7 +892,10 @@ int64_t __jnative_fn_sun_nio_ch_FileDispatcherImpl_transferFrom0__Ljava_io_FileD
         while (written < nr) {
             int64_t nw;
             do {
-                nw = fdi_write(dst, buf + written, (size_t)(nr - written));
+                nw = append
+                    ? fdi_write(dst, buf + written, (size_t)(nr - written))
+                    : fdi_pwrite(dst, buf + written, (size_t)(nr - written),
+                                 position + total + written);
             } while (nw < 0 && fdi_is_interrupted(fdi_errno()));
             if (nw < 0) fdi_throw_io("write dst failed");
             if (nw == 0) return total;

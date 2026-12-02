@@ -15,6 +15,9 @@ public class LifetimeAnalysisResult {
     private final Set<AllocationSite> frameSites = new HashSet<>();
     private final Set<AllocationSite> cyclicSites = new HashSet<>();
 
+    /** Allocations whose defining function can return the allocated object. */
+    private final Set<AllocationSite> returnedSites = new HashSet<>();
+
     /**
      * Live-out allocation-site set per basic block, computed by
      * LivenessAnalyzer over the whole-module points-to graph.

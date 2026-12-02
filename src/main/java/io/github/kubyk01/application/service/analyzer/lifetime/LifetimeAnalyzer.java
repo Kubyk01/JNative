@@ -4,7 +4,9 @@ import io.github.kubyk01.application.service.analyzer.ssa.DominatorTree;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FunctionSummary;
+import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
 import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeAnalysisResult;
+import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeStatus;
 import io.github.kubyk01.domain.analyzer.lifetime.strategies.LifetimeAnalysisStrategies;
 import io.github.kubyk01.domain.ir.*;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
@@ -82,17 +84,19 @@ public class LifetimeAnalyzer {
         Map<Function, Map<BasicBlock, Set<BasicBlock>>> loopHeaders =
                 new ConcurrentHashMap<>();
 
-        LlvmUtil.awaitMono(Flux.fromIterable(live)
-                .parallel()
-                .runOn(scheduler)
-                .doOnNext(func -> {
-                    DominatorTree domTree = new DominatorTree(func);
-                    domTrees.put(func, domTree);
-                    loopHeaders.put(func, detectNaturalLoops(func, domTree));
-                })
-                .sequential()
-                .then()
-        );
+        List<List<AllocationSite>> returnSites = LlvmUtil.parallelMapOrdered(live, scheduler, func -> {
+            DominatorTree domTree = new DominatorTree(func);
+            domTrees.put(func, domTree);
+            loopHeaders.put(func, detectNaturalLoops(func, domTree));
+            return returnedAllocations(func, siteToValue);
+        });
+        for (List<AllocationSite> sites : returnSites) result.getReturnedSites().addAll(sites);
+        for (AllocationSite site : result.getReturnedSites()) {
+            EscapeStatus status = escapeResult.getSiteStatus(site);
+            if (status == EscapeStatus.STACK || status == EscapeStatus.HEAP) {
+                escapeResult.setSiteStatus(site, EscapeStatus.RETURN);
+            }
+        }
         System.out.println("Lifetime: dominator trees for " + live.size() + " functions");
 
         Set<AllocationSite> sites = new HashSet<>(allSites);
@@ -126,6 +130,27 @@ public class LifetimeAnalyzer {
                 + " by ownership transfer), " + result.getUnresolved().size() + " unresolved");
 
         return result;
+    }
+
+    private List<AllocationSite> returnedAllocations(Function func, Map<AllocationSite, Value> siteToValue) {
+        Type type = func.getReturnType();
+        if (type == null || !type.isReference()) return List.of();
+
+        List<AllocationSite> returned = null;
+        for (BasicBlock block : func.getBlocks()) {
+            if (!(block.getTerminator() instanceof ReturnTerminator ret) || ret.getValue() == null) continue;
+            PointsToSet sites = aliasResult.getPointsTo(ret.getValue());
+            for (long cursor = sites.cursor(); sites.has(cursor); cursor = sites.next(cursor)) {
+                AllocationSite site = AllocationSite.byId(sites.id(cursor));
+                if (!func.getName().equals(site.getMethodName())) continue;
+                if (!(siteToValue.get(site) instanceof Temporary allocation)) continue;
+                Instruction def = allocation.getDefiningInstruction();
+                if (def == null || def.getOpcode() != Opcode.NEW) continue;
+                if (returned == null) returned = new ArrayList<>();
+                returned.add(site);
+            }
+        }
+        return returned == null ? List.of() : returned;
     }
 
     private Map<BasicBlock, Set<BasicBlock>> detectNaturalLoops(Function func,

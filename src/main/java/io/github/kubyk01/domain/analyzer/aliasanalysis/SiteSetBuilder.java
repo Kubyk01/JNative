@@ -30,16 +30,46 @@ public final class SiteSetBuilder {
 
     public void add(int id) {
         int w = id >>> 6;
-        if (w >= words.length) words = Arrays.copyOf(words, Math.max(w + 1, words.length << 1));
+        ensureWord(w);
         long bit = 1L << id;
         long cur = words[w];
         if ((cur & bit) != 0) return;
-        if (cur == 0) {
-            if (touchedCount == touched.length) touched = Arrays.copyOf(touched, touched.length << 1);
-            touched[touchedCount++] = w;
-        }
+        if (cur == 0) touch(w);
         words[w] = cur | bit;
         count++;
+    }
+
+    /** Adds one sorted run of allocation-site ids. */
+    void addSorted(int[] ids) {
+        if (ids.length < 8) {
+            for (int id : ids) add(id);
+            return;
+        }
+
+        ensureWord(ids[ids.length - 1] >>> 6);
+        int i = 0;
+        while (i < ids.length) {
+            int id = ids[i++];
+            int word = id >>> 6;
+            long mask = 1L << id;
+            while (i < ids.length && (ids[i] >>> 6) == word) mask |= 1L << ids[i++];
+
+            long current = words[word];
+            long added = mask & ~current;
+            if (added == 0) continue;
+            if (current == 0) touch(word);
+            words[word] = current | added;
+            count += Long.bitCount(added);
+        }
+    }
+
+    private void ensureWord(int word) {
+        if (word >= words.length) words = Arrays.copyOf(words, Math.max(word + 1, words.length << 1));
+    }
+
+    private void touch(int word) {
+        if (touchedCount == touched.length) touched = Arrays.copyOf(touched, touched.length << 1);
+        touched[touchedCount++] = word;
     }
 
     public void addAll(PointsToSet s) {
@@ -51,7 +81,7 @@ public final class SiteSetBuilder {
     }
 
     public PointsToSet buildOr(PointsToSet base) {
-        if (base != null && count == base.size()) {
+        if (base != null && count == base.size() && containsAll(base)) {
             clear();
             return base;
         }
@@ -68,6 +98,7 @@ public final class SiteSetBuilder {
     }
 
     private boolean containsAll(PointsToSet s) {
+        if (addedLargeSets != null && addedLargeSets.containsKey(s)) return true;
         for (long c = s.cursor(); s.has(c); c = s.next(c)) {
             int id = s.id(c);
             int w = id >>> 6;

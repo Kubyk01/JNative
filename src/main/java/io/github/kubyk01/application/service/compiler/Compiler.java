@@ -8,15 +8,20 @@ import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.port.secondary.CompilerPort;
+import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
@@ -122,7 +127,7 @@ public class Compiler implements CompilerPort {
                 : TargetPlatform.detectFromBuildHost();
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
 
-        try (BuildWorkspace workspace = BuildWorkspace.create();
+        try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
              RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(
                      resolver.getInputPath(), resolver.getScannedJars(), workspace.path())) {
             Path tempDir = workspace.path();
@@ -214,7 +219,8 @@ public class Compiler implements CompilerPort {
             List<Path> nativeLibs = resolveNativeLoadOrder(collectNativeLibraries(module,
                     runtimeClasspath.entries(), target, tempDir.resolve("native-libraries")), target);
             RuntimeImageEmbedder.Sources runtimeImage = RuntimeImageEmbedder.embed(
-                    resolver.getRuntimeJavaHome(), runtimeClasspath.entries(), nativeLibs, tempDir, target);
+                    resolver.getRuntimeJavaHome(), runtimeClasspath.entries(), nativeLibs,
+                    tempDir, target, effectiveCores);
             tasks.add(new CompileTask(runtimeImage.table(), cDir.resolve("jnative_runtime_files.o"), SourceKind.C));
             tasks.add(new CompileTask(runtimeImage.assembly(), cDir.resolve("jnative_runtime_image.o"), SourceKind.ASSEMBLY));
 
@@ -228,7 +234,7 @@ public class Compiler implements CompilerPort {
             }
 
             if (target.isWindows()) {
-                Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target);
+                Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target, effectiveCores);
                 tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.C));
             }
 
@@ -371,21 +377,26 @@ public class Compiler implements CompilerPort {
                 throw new RuntimeException("Linking failed with exit code " + exit
                         + " (target: " + target.triple() + ")");
             }
+            if (!Files.isRegularFile(exePath)) {
+                throw new IOException("Linker exited with 0 but did not create " + exePath);
+            }
 
         }
     }
 
     private static final class BuildWorkspace implements AutoCloseable {
         private final Path path;
+        private final int cores;
 
-        private BuildWorkspace(Path path) {
+        private BuildWorkspace(Path path, int cores) {
             this.path = path;
+            this.cores = cores;
         }
 
-        static BuildWorkspace create() throws IOException {
+        static BuildWorkspace create(int cores) throws IOException {
             Path tempRoot = Paths.get("target", "generated-jnative", ".temp");
             Files.createDirectories(tempRoot);
-            return new BuildWorkspace(Files.createTempDirectory(tempRoot, BUILD_ROOT_NAME));
+            return new BuildWorkspace(Files.createTempDirectory(tempRoot, BUILD_ROOT_NAME), cores);
         }
 
         Path path() {
@@ -394,12 +405,39 @@ public class Compiler implements CompilerPort {
 
         @Override
         public void close() throws IOException {
+            List<Path> ordered;
             try (var paths = Files.walk(path)) {
-                List<? extends Path> jnLoop5 = paths.sorted(Comparator.reverseOrder()).toList();
-                for (Path entry : jnLoop5) {
-                    Files.deleteIfExists(entry);
+                ordered = paths.sorted(Comparator.reverseOrder()).toList();
+            }
+            List<Path> files = new ArrayList<>();
+            List<Path> directories = new ArrayList<>();
+            for (Path entry : ordered) {
+                if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) directories.add(entry);
+                else files.add(entry);
+            }
+            if (!files.isEmpty()) {
+                int workers = cores <= 0 ? Runtime.getRuntime().availableProcessors() : cores;
+                Scheduler cleanup = Schedulers.newParallel("jnative-cleanup",
+                    Math.clamp(workers, 1, Math.max(1, files.size())));
+                try {
+                    LlvmUtil.parallelMapOrdered(files, cleanup, entry -> {
+                        try {
+                            Files.deleteIfExists(entry);
+                            return Boolean.TRUE;
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    for (Throwable t = e; t != null; t = t.getCause()) {
+                        if (t instanceof UncheckedIOException u) throw u.getCause();
+                    }
+                    throw e;
+                } finally {
+                    cleanup.dispose();
                 }
             }
+            for (Path directory : directories) Files.deleteIfExists(directory);
         }
 
         void retainUntilShutdown() {
@@ -1407,6 +1445,9 @@ public class Compiler implements CompilerPort {
                     "Compilation of " + task.src + " failed with exit code " + exit
                             + " (target: " + target.triple() + ")");
         }
+        if (!Files.isRegularFile(task.obj)) {
+            throw new IOException("Compiler exited with 0 but did not create " + task.obj);
+        }
     }
 
     // =====================================================================
@@ -1496,6 +1537,24 @@ public class Compiler implements CompilerPort {
     //  Windows export table
     // =====================================================================
 
+    private static <T, R> List<R> parallelSymbolScan(List<T> items, int workers,
+                                                     String name,
+                                                     java.util.function.Function<T, R> mapper) throws IOException {
+        int count = workers <= 0 ? Runtime.getRuntime().availableProcessors() : workers;
+        Scheduler scan = Schedulers.newParallel(name,
+            Math.clamp(count, 1, Math.max(1, items.size())));
+        try {
+            return LlvmUtil.parallelMapOrdered(items, scan, mapper);
+        } catch (RuntimeException e) {
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                if (t instanceof UncheckedIOException u) throw u.getCause();
+            }
+            throw e;
+        } finally {
+            scan.dispose();
+        }
+    }
+
     /**
      * The C runtime looks symbols up by name (dlsym/GetProcAddress on itself). A PE export
      * table holds at most 65535 entries, so instead of exporting them this writes a sorted
@@ -1504,7 +1563,8 @@ public class Compiler implements CompilerPort {
     private static Path writeWindowsSymbolTable(Module module,
                                                 List<Path> llPaths,
                                                 Path tempDir,
-                                                TargetPlatform target) throws IOException {
+                                                TargetPlatform target,
+                                                int workers) throws IOException {
         Set<String> exports = new TreeSet<>();
 
         // ------------------------------------------------------------------
@@ -1513,11 +1573,13 @@ public class Compiler implements CompilerPort {
         //    bare `declare` and has no body to export.
         // ------------------------------------------------------------------
         Set<String> definedFunctions = new HashSet<>();
-        List<? extends Function> jnLoop19 = module.getFunctions();
-        for (Function f : jnLoop19) {
-            if (f.getEntryBlock() == null) continue;
-            definedFunctions.add(f.getName());
-        }
+        List<Set<String>> functionParts = parallelSymbolScan(
+            module.getFunctions(), workers, "jnative-symbols-functions", f -> {
+                Set<String> part = new HashSet<>();
+                if (f.getEntryBlock() != null) part.add(f.getName());
+                return part;
+            });
+        for (Set<String> part : functionParts) definedFunctions.addAll(part);
 
         // ------------------------------------------------------------------
         // 2. Defined globals from _module.ll.
@@ -1529,29 +1591,38 @@ public class Compiler implements CompilerPort {
         //    so the `startsWith("@")` filter is exact.
         // ------------------------------------------------------------------
         Set<String> definedGlobals = new HashSet<>();
+        List<Path> globalFiles = new ArrayList<>();
         boolean moduleFound = false;
-        List<? extends Path> jnLoop20 = llPaths;
-        for (Path ll : jnLoop20) {
+        for (Path ll : llPaths) {
             String fileName = ll.getFileName().toString();
             if (!fileName.equals("_module.ll") && !fileName.startsWith("_globals")) continue;
             moduleFound = true;
-            try (var lines = Files.lines(ll)) {
-                lines.forEach(line -> {
-                    if (!line.startsWith("@")) return;
-                    int eq = line.indexOf(" = ");
-                    if (eq <= 0) return;
-                    String rhs = line.substring(eq + 3).trim();
-                    if (rhs.startsWith("external ") || rhs.startsWith("extern_weak ")
-                            || rhs.startsWith("declare ")) return;
-                    definedGlobals.add(line.substring(1, eq).trim().replace("\"", ""));
-                });
-            }
+            globalFiles.add(ll);
         }
         if (!moduleFound) {
             throw new IllegalStateException(
                 "Cannot generate Windows export def: _module.ll not found in "
                     + llPaths);
         }
+        List<Set<String>> globalParts = parallelSymbolScan(
+            globalFiles, workers, "jnative-symbols-globals", ll -> {
+                Set<String> part = new HashSet<>();
+                try (var lines = Files.lines(ll)) {
+                    lines.forEach(line -> {
+                        if (!line.startsWith("@")) return;
+                        int eq = line.indexOf(" = ");
+                        if (eq <= 0) return;
+                        String rhs = line.substring(eq + 3).trim();
+                        if (rhs.startsWith("external ") || rhs.startsWith("extern_weak ")
+                                || rhs.startsWith("declare ")) return;
+                        part.add(line.substring(1, eq).trim().replace("\"", ""));
+                    });
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                return part;
+            });
+        for (Set<String> part : globalParts) definedGlobals.addAll(part);
 
         // ------------------------------------------------------------------
         // 3. Globals the C runtime dlsyms.
@@ -1610,11 +1681,18 @@ public class Compiler implements CompilerPort {
         //    JDK 21 that method does not exist, so the literal is skipped
         //    rather than handed to ld.lld as an undefined-symbol requirement.
         // ------------------------------------------------------------------
-        Set<String> fnLiteralsInCSources = new HashSet<>();
+        List<Path> cSources;
         try (var stream = Files.walk(tempDir)) {
-            stream.filter(p -> p.toString().endsWith(".c"))
-                  .forEach(p -> scanFnLiterals(p, fnLiteralsInCSources));
+            cSources = stream.filter(p -> p.toString().endsWith(".c")).toList();
         }
+        List<Set<String>> literalParts = parallelSymbolScan(
+            cSources, workers, "jnative-symbols-c", p -> {
+                Set<String> part = new HashSet<>();
+                scanFnLiterals(p, part);
+                return part;
+            });
+        Set<String> fnLiteralsInCSources = new HashSet<>();
+        for (Set<String> part : literalParts) fnLiteralsInCSources.addAll(part);
         for (String literal : fnLiteralsInCSources) {
             if (definedFunctions.contains(literal)) {
                 exports.add(literal);
@@ -1819,7 +1897,7 @@ public class Compiler implements CompilerPort {
                                              DependencyResolver resolver,
                                              TargetPlatform target)
             throws IOException {
-        BuildWorkspace workspace = BuildWorkspace.create();
+        BuildWorkspace workspace = BuildWorkspace.create(Runtime.getRuntime().availableProcessors());
         try {
             List<Path> nativeLibraries = collectNativeLibraries(
                     module, resolver.getScannedJars(), target, workspace.path());

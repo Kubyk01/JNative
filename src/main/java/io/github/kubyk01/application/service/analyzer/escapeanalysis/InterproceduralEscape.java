@@ -189,6 +189,9 @@ public class InterproceduralEscape {
         Deque<Function> worklist = new ArrayDeque<>(live);
         Set<Function> inWorklist = new HashSet<>(live);
 
+        NativeBodyEscapeAnalyzer nativeAnalyzer = new NativeBodyEscapeAnalyzer(resolver);
+        // Points-to and function summaries are final throughout this pass.
+        Map<String, EscapeSummary> dispatch = new ConcurrentHashMap<>();
         long processed = 0;
         long lastLog = 0;
 
@@ -215,7 +218,7 @@ public class InterproceduralEscape {
                     LlvmUtil.parallelMapOrdered(
                             batch, scheduler,
                             func -> new IntraproceduralEscape(
-                                    func, aliasResult, summaries, resolver, globalStatus).analyze());
+                                    func, aliasResult, summaries, resolver, globalStatus, nativeAnalyzer, dispatch).analyze());
 
             // ------------------------------------------------------------------
             // Sequential commit.

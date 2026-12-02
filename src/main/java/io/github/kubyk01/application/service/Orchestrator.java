@@ -40,6 +40,7 @@ import io.github.kubyk01.port.secondary.LlvmGeneratorPort;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -58,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -139,6 +141,7 @@ public class Orchestrator implements OrchestratorPort {
 
         // --- 1. Dependency resolution -------------------------------------
         DependencyResolver resolver = new DependencyResolver();
+        resolver.setScheduler(scheduler);
         try {
             // Cross-OS build: compile the target OS's JDK class library, not the host's.
             resolver.setTargetJavaHome(TargetJdk.ensure(targetPlatform));
@@ -167,6 +170,7 @@ public class Orchestrator implements OrchestratorPort {
 
         // --- 2. Class analysis --------------------------------------------
         ClassAnalysis analysis = new ClassAnalysis(resolver, reachabilityObj);
+        analysis.setScheduler(scheduler);
         analysis.analyze();
         if (!noCompile) {
             try (RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(path, resolver.getScannedJars(),
@@ -297,7 +301,7 @@ public class Orchestrator implements OrchestratorPort {
         // java.security.SecureRandom the path is
         // "jnative/security/SecureRandom.c".
         // ------------------------------------------------------------------
-        List<NativeOverride> nativeOverrides = collectNativeOverrides(analysis);
+        List<NativeOverride> nativeOverrides = collectNativeOverrides(analysis, scheduler);
 
         System.out.println("Native overrides discovered: " + nativeOverrides.size());
         for (NativeOverride o : nativeOverrides) {
@@ -310,11 +314,7 @@ public class Orchestrator implements OrchestratorPort {
         translator.setScheduler(scheduler);
         Module module = translator.translate();
 
-        ThreadLocal<SSATransformer> ssaLocal = ThreadLocal.withInitial(SSATransformer::new);
-        LlvmUtil.parallelMapOrdered(new ArrayList<>(module.getFunctions()), scheduler, func -> {
-            ssaLocal.get().transform(func);
-            return func;
-        });
+        transformSsa(module, effectiveCores, scheduler);
 
         // --- 7. Analysis pipeline -----------------------------------------
         Analyzer analyzer = new Analyzer();
@@ -402,7 +402,7 @@ public class Orchestrator implements OrchestratorPort {
         // kind, so no consumer needs to know which source an entry came
         // from.
         List<Map.Entry<String, byte[]>> embedded = new ArrayList<>();
-        embedded.addAll(ResourceEmbedder.collectJavaBaseResources(resolver.getRuntimeJavaHome()));
+        embedded.addAll(ResourceEmbedder.collectJavaBaseResources(resolver.getRuntimeJavaHome(), scheduler));
         embedded.addAll(ResourceEmbedder.collectJdkRuntimeData(resolver.getRuntimeJavaHome()));
         System.out.println("Embedding " + embedded.size()
             + " built-in resource(s) from java.base and JDK runtime data.");
@@ -527,6 +527,26 @@ public class Orchestrator implements OrchestratorPort {
         }
     }
 
+    private static void transformSsa(Module module, int cores, Scheduler scheduler) {
+        List<Function> functions = new ArrayList<>(module.getFunctions());
+        int workers = Math.min(cores, functions.size());
+        if (workers == 0) return;
+
+        int batchSize = 32;
+        AtomicInteger next = new AtomicInteger();
+        LlvmUtil.awaitMono(Flux.range(0, workers)
+                .flatMap(worker -> Mono.fromRunnable(() -> {
+                    // Keep the scratch buffers for the lifetime of the SSA task.
+                    SSATransformer transformer = new SSATransformer();
+                    for (int start = next.getAndAdd(batchSize); start < functions.size();
+                         start = next.getAndAdd(batchSize)) {
+                        int end = Math.min(start + batchSize, functions.size());
+                        for (int i = start; i < end; i++) transformer.transform(functions.get(i));
+                    }
+                }).subscribeOn(scheduler), workers)
+                .then());
+    }
+
     private void printReachability(ReachabilityAnalysis reachability,
                                    boolean includeSystem,
                                    String debugName) {
@@ -589,15 +609,17 @@ public class Orchestrator implements OrchestratorPort {
      * one — an unusual case, but one that has a well-defined outcome
      * rather than an exception.</p>
      */
-    private List<NativeOverride> collectNativeOverrides(ClassAnalysis analysis) {
+    private List<NativeOverride> collectNativeOverrides(ClassAnalysis analysis, Scheduler scheduler) {
+        List<String> classes = new ArrayList<>(analysis.getClasses());
+        List<List<NativeOverride>> scans = LlvmUtil.parallelMapOrdered(classes, scheduler, cls ->
+            NativeOverrideScanner.scan(cResourcePathForClass(cls)));
         List<NativeOverride> discovered = new ArrayList<>();
 
-        for (String cls : analysis.getClasses()) {
-            String cResourcePath = cResourcePathForClass(cls);
-            List<NativeOverride> found = NativeOverrideScanner.scan(cResourcePath);
+        for (int i = 0; i < classes.size(); i++) {
+            List<NativeOverride> found = scans.get(i);
             if (!found.isEmpty()) {
                 discovered.addAll(found);
-                System.out.println("Native overrides in " + cResourcePath
+                System.out.println("Native overrides in " + cResourcePathForClass(classes.get(i))
                         + ": " + found.size());
             }
         }

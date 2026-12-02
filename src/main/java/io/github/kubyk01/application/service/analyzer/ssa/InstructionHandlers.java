@@ -90,21 +90,35 @@ public class InstructionHandlers {
         frame.push(inst.getResult());
     }
 
-    public void cmpOp() {
+    public void cmpOp(int opcode) {
         Value right = frame.pop();
         Value left = frame.pop();
 
-        // lt = (left < right)   : i1
-        Instruction lt = builder.addInstruction(Opcode.LT, left, right);
-        // gt = (left > right)   : i1
-        Instruction gt = builder.addInstruction(Opcode.GT, left, right);
+        if (opcode == Opcodes.LCMP) {
+            Instruction lt = builder.addInstruction(Opcode.LT, left, right);
+            Instruction gt = builder.addInstruction(Opcode.GT, left, right);
+            Instruction ltInt = builder.addInstruction(Opcode.CAST, Type.INT, lt.getResult());
+            Instruction gtInt = builder.addInstruction(Opcode.CAST, Type.INT, gt.getResult());
+            Instruction result = builder.addInstruction(
+                Opcode.SUB, gtInt.getResult(), ltInt.getResult());
+            frame.push(result.getResult());
+            return;
+        }
 
-        Instruction ltInt = builder.addInstruction(Opcode.CAST, Type.INT, lt.getResult());
-        Instruction gtInt = builder.addInstruction(Opcode.CAST, Type.INT, gt.getResult());
-
-        Instruction result = builder.addInstruction(
-            Opcode.SUB, gtInt.getResult(), ltInt.getResult());
-
+        boolean nanIsLess = opcode == Opcodes.FCMPL || opcode == Opcodes.DCMPL;
+        Instruction a = builder.addInstruction(nanIsLess ? Opcode.GT : Opcode.LE, left, right);
+        Instruction b = builder.addInstruction(nanIsLess ? Opcode.GE : Opcode.LT, left, right);
+        Instruction aInt = builder.addInstruction(Opcode.CAST, Type.INT, a.getResult());
+        Instruction bInt = builder.addInstruction(Opcode.CAST, Type.INT, b.getResult());
+        Instruction result;
+        if (nanIsLess) {
+            Instruction sum = builder.addInstruction(Opcode.ADD, aInt.getResult(), bInt.getResult());
+            result = builder.addInstruction(Opcode.SUB, sum.getResult(), new Constant(Type.INT, 1));
+        } else {
+            Instruction rest = builder.addInstruction(
+                Opcode.SUB, new Constant(Type.INT, 1), aInt.getResult());
+            result = builder.addInstruction(Opcode.SUB, rest.getResult(), bInt.getResult());
+        }
         frame.push(result.getResult());
     }
 

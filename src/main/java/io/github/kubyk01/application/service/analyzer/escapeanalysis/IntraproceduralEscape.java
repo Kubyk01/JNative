@@ -70,6 +70,8 @@ public class IntraproceduralEscape {
             new HashMap<>();
 
     private final NativeBodyEscapeAnalyzer nativeAnalyzer;
+    private final Map<String, EscapeSummary> dispatch;
+    private static final EscapeSummary UNKNOWN_CALL = EscapeSummary.builder().build();
 
     /**
      * Local parameter-to-parameter escape edges, populated from callee
@@ -133,11 +135,18 @@ public class IntraproceduralEscape {
                                  Map<String, EscapeSummary> summaries,
                                  DependencyResolver resolver,
                                  Map<AllocationSite, EscapeStatus> seedStatus) {
+        this(function, aliasResult, summaries, resolver, seedStatus, new NativeBodyEscapeAnalyzer(resolver), new HashMap<>());
+    }
+
+    IntraproceduralEscape(Function function, AliasAnalysisResult aliasResult, Map<String, EscapeSummary> summaries,
+                          DependencyResolver resolver, Map<AllocationSite, EscapeStatus> seedStatus,
+                          NativeBodyEscapeAnalyzer nativeAnalyzer, Map<String, EscapeSummary> dispatch) {
         this.function = function;
         this.aliasResult = aliasResult;
         this.summaries = summaries;
         this.resolver = resolver;
-        this.nativeAnalyzer = new NativeBodyEscapeAnalyzer(resolver);
+        this.nativeAnalyzer = nativeAnalyzer;
+        this.dispatch = dispatch;
         this.seedStatus = (seedStatus != null) ? seedStatus : Map.of();
     }
 
@@ -168,8 +177,7 @@ public class IntraproceduralEscape {
             }
         }
 
-        final int MAX_ITERATIONS = 64;
-        for (int i = 0; i < MAX_ITERATIONS; i++) {
+        do {
             changed = false;
             for (BasicBlock block : function.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
@@ -198,8 +206,7 @@ public class IntraproceduralEscape {
                 }
             }
 
-            if (!changed) break;
-        }
+        } while (changed);
 
         return siteStatus;
     }
@@ -416,34 +423,17 @@ public class IntraproceduralEscape {
 
         String calleeKey = canonicalCalleeKey(calleeName);
         EscapeSummary summary = summaries.get(calleeKey);
-        List<EscapeSummary> overrides = List.of();
         Opcode op = callInst.getOpcode();
         if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
-            overrides = overrideSummaries(calleeName, calleeKey);
-            if (overrides == null) {
-                markAllArgumentsEscaped(callInst);
-                return;
-            }
-            if (summary == null && !overrides.isEmpty()) summary = overrides.getFirst();
+            summary = dispatch.computeIfAbsent(calleeName, name -> dispatchSummary(name, calleeKey));
         }
         if (summary == null) {
-            // Native (body-less) callee: consult the C-body analyser.
             EscapeSummary computed = nativeAnalyzer.summaryFor(calleeName);
-            if (computed != null && !computed.isEscapesGlobally()) {
-                summary = computed;
-            } else {
-                // Unknown callee: conservatively assume every reference
-                // argument may be stored anywhere the callee has access to.
-                List<? extends Value> jnLoop10 = getCallArguments(callInst);
-                for (Value arg : jnLoop10) {
-                    markEscaped(arg, EscapeStatus.HEAP);
-                }
-                Value ret = callInst.getResult();
-                if (ret != null && ret.getType() != Type.VOID) {
-                    markEscaped(ret, EscapeStatus.HEAP);
-                }
-                return;
-            }
+            summary = computed != null && !computed.isEscapesGlobally() ? computed : UNKNOWN_CALL;
+        }
+        if (summary == UNKNOWN_CALL) {
+            markAllArgumentsEscaped(callInst);
+            return;
         }
 
         List<Value> args = getCallArguments(callInst);
@@ -519,10 +509,6 @@ public class IntraproceduralEscape {
         for (int i = 0; i < args.size(); i++) {
             boolean toStatic = summary.getParamsEscapedToStatic().contains(i);
             boolean escaped = summary.getParamsEscaped().contains(i);
-            for (EscapeSummary override : overrides) {
-                toStatic |= override.getParamsEscapedToStatic().contains(i);
-                escaped |= override.getParamsEscaped().contains(i);
-            }
             if (toStatic) {
                 markEscaped(args.get(i), EscapeStatus.GLOBAL);
             } else if (escaped) {
@@ -719,22 +705,28 @@ public class IntraproceduralEscape {
         return max;
     }
 
-    private List<EscapeSummary> overrideSummaries(String calleeName, String calleeKey) {
+    private EscapeSummary dispatchSummary(String calleeName, String calleeKey) {
         var module = function.getModule();
-        List<EscapeSummary> out = new ArrayList<>();
+        EscapeSummary base = summaries.get(calleeKey);
+        EscapeSummary joined = base;
         for (String method : resolver.dispatchTargets(calleeName)) {
             String key = canonicalCalleeKey(method);
             if (key.equals(calleeKey)) continue;
-            EscapeSummary s = summaries.get(key);
-            if (s == null) {
+            EscapeSummary effect = summaries.get(key);
+            if (effect == null) {
                 if (module != null && module.getFunction(key) == null) continue;
-                EscapeSummary computed = nativeAnalyzer.summaryFor(method);
-                if (computed == null || computed.isEscapesGlobally()) return null;
-                s = computed;
+                effect = nativeAnalyzer.summaryFor(method);
+                if (effect == null || effect.isEscapesGlobally()) return UNKNOWN_CALL;
             }
-            out.add(s);
+            if (joined == base) {
+                joined = EscapeSummary.builder().build();
+                if (base != null) joined.merge(base);
+            }
+            joined.merge(effect);
         }
-        return out;
+        if (joined != null) return joined;
+        EscapeSummary nativeEffect = nativeAnalyzer.summaryFor(calleeName);
+        return nativeEffect != null && !nativeEffect.isEscapesGlobally() ? nativeEffect : UNKNOWN_CALL;
     }
 
     private void markAllArgumentsEscaped(Instruction callInst) {
@@ -755,7 +747,8 @@ public class IntraproceduralEscape {
     }
 
     private void markEscaped(AllocationSite site, EscapeStatus status) {
-        EscapeStatus current = siteStatus.getOrDefault(site, EscapeStatus.STACK);
+        EscapeStatus current = siteStatus.get(site);
+        if (current == null) current = seedStatus.getOrDefault(site, EscapeStatus.STACK);
         if (status.ordinal() > current.ordinal()) {
             siteStatus.put(site, status);
             changed = true;
@@ -764,11 +757,13 @@ public class IntraproceduralEscape {
 
     private void updateFieldStatus(AllocationSite site, String field,
                                    EscapeStatus status) {
+        if (status == EscapeStatus.STACK) return;
         Map<String, EscapeStatus> map =
                 fieldStatus.computeIfAbsent(site, k -> new HashMap<>());
         EscapeStatus existing = map.getOrDefault(field, EscapeStatus.STACK);
         if (status.ordinal() > existing.ordinal()) {
             map.put(field, status);
+            changed = true;
         }
     }
 
