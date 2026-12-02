@@ -377,6 +377,9 @@ public class Compiler implements CompilerPort {
                 throw new RuntimeException("Linking failed with exit code " + exit
                         + " (target: " + target.triple() + ")");
             }
+            if (!Files.isRegularFile(exePath)) {
+                throw new IOException("Linker exited with 0 but did not create " + exePath);
+            }
 
         }
     }
@@ -1441,6 +1444,9 @@ public class Compiler implements CompilerPort {
             throw new RuntimeException(
                     "Compilation of " + task.src + " failed with exit code " + exit
                             + " (target: " + target.triple() + ")");
+        }
+        if (!Files.isRegularFile(task.obj)) {
+            throw new IOException("Compiler exited with 0 but did not create " + task.obj);
         }
     }
 

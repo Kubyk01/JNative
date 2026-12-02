@@ -395,7 +395,7 @@ public class MethodTranslator extends MethodVisitor {
             case Opcodes.FCMPG:
             case Opcodes.DCMPL:
             case Opcodes.DCMPG:
-                handlers.cmpOp();
+                handlers.cmpOp(opcode);
                 break;
 
             case Opcodes.I2B:

@@ -270,6 +270,15 @@ public class DependencyResolver {
             return;
         }
 
+        if (internalName.startsWith("__Lambda_")) {
+            classMap.computeIfAbsent(internalName, name -> ClassNode.builder()
+                    .name(name)
+                    .superName("java/lang/Object")
+                    .isExternal(true)
+                    .build());
+            return;
+        }
+
         if (classMap.containsKey(internalName)) {
             return;
         }
