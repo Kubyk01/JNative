@@ -1788,9 +1788,6 @@ typedef struct JnHoldThread {
     JnHoldChunk*         first;
     void*                ret;
     void*                loading;
-    jn_mutex_t           lock;
-    uint32_t             seq;
-    int                  scan_req;
     uintptr_t            stack_hi;
 #if defined(_WIN32)
     HANDLE               os_thread;
@@ -2085,61 +2082,9 @@ static inline void jn_rc_maybe_scan(void) {
     if (jn_rc_over(1) || jn_rc_cycles_due()) jn_rc_scan_backlog();
 }
 
-static int       jn_rc_asym;
-static jn_once_t jn_rc_asym_once = JN_ONCE_INIT;
-
-static void jn_rc_asym_init(void) {
-#if defined(__linux__) && defined(__NR_membarrier)
-    long cmds = syscall(__NR_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
-    if (cmds > 0
-            && (cmds & MEMBARRIER_CMD_PRIVATE_EXPEDITED)
-            && (cmds & MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
-            && syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) {
-        __atomic_store_n(&jn_rc_asym, 1, __ATOMIC_RELEASE);
-    }
-#elif defined(_WIN32)
-    __atomic_store_n(&jn_rc_asym, 1, __ATOMIC_RELEASE);
-#endif
-}
-
-static void jn_rc_process_fence(void) {
-    if (__atomic_load_n(&jn_rc_asym, __ATOMIC_ACQUIRE)) {
-#if defined(__linux__) && defined(__NR_membarrier)
-        if (syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) abort();
-#elif defined(_WIN32)
-        FlushProcessWriteBuffers();
-#endif
-    }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-}
-
-static void jn_hold_write(JnHoldThread* t, void** hold, void* value) {
-    uint32_t s = t->seq;
-    __atomic_store_n(&t->seq, s + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (__atomic_load_n(&jn_rc_asym, __ATOMIC_RELAXED)) {
-        __atomic_store_n(hold, value, __ATOMIC_RELEASE);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    } else {
-        __atomic_store_n(hold, value, __ATOMIC_SEQ_CST);
-    }
-    __atomic_store_n(&t->seq, s + 2, __ATOMIC_RELEASE);
-}
-
 static void jn_hold_set(void** hold, void* value) {
     if (__atomic_load_n(hold, __ATOMIC_RELAXED) == value) return;
-    JnHoldThread* t = jn_hold_self;
-    if (value == NULL || t == NULL) {
-        __atomic_store_n(hold, value, __ATOMIC_SEQ_CST);
-        return;
-    }
-    if (__atomic_load_n(&t->scan_req, __ATOMIC_ACQUIRE)) {
-        jn_mutex_lock(&t->lock);
-        jn_hold_write(t, hold, value);
-        jn_mutex_unlock(&t->lock);
-        return;
-    }
-    jn_hold_write(t, hold, value);
+    __atomic_store_n(hold, value, __ATOMIC_RELEASE);
 }
 
 static JnHoldChunk* jn_hold_new_chunk(size_t cap) {
@@ -2200,11 +2145,9 @@ static void jn_park_install(void) {
 static JnHoldThread* jn_hold_thread(void) {
     JnHoldThread* t = jn_hold_self;
     if (t != NULL) return t;
-    jn_once(&jn_rc_asym_once, jn_rc_asym_init);
     t = (JnHoldThread*)calloc(1, sizeof(JnHoldThread));
     if (t == NULL) __jnative_throw_out_of_memory_error_ctx("__jnative_rc_frame_enter");
     t->first = jn_hold_new_chunk(JN_HOLD_CHUNK);
-    jn_mutex_init(&t->lock, NULL);
     jn_on_own_stack(NULL);
     t->stack_hi = jn_stack_hi;
 #if defined(_WIN32)
@@ -2339,7 +2282,6 @@ void __jnative_rc_thread_exit(void) {
         free(chunk);
         chunk = next;
     }
-    jn_mutex_destroy(&t->lock);
 #if defined(_WIN32)
     if (t->os_thread != NULL) CloseHandle(t->os_thread);
 #endif
@@ -2462,52 +2404,8 @@ static size_t jn_rc_hash(void* p, size_t mask) {
     return (size_t)(jnative_mix((uintptr_t)p) & mask);
 }
 
-/* Only published holds need indexing. The retirement queue can be millions
- * of entries larger than the combined live frames of all Java threads. */
-typedef struct {
-    void* value;
-    size_t next;
-} JnHeldEntry;
-
-typedef struct {
-    size_t buckets[1024];
-    JnHeldEntry* entries;
-    size_t count, capacity;
-    int failed;
-} JnHeldSet;
-
-static int jn_rc_held(const JnHeldSet* set, void* p) {
-    size_t b = jn_rc_hash(p, 1023);
-    for (size_t i = set->buckets[b]; i; i = set->entries[i - 1].next) {
-        if (set->entries[i - 1].value == p) return 1;
-    }
-    return 0;
-}
-
-static void jn_rc_mark_held(JnHeldSet* set, void* p) {
-    if (p == NULL || set->failed || jn_rc_held(set, p)) return;
-    if (set->count == set->capacity) {
-        size_t cap = set->capacity ? set->capacity * 2 : 256;
-        JnHeldEntry* entries = realloc(set->entries, cap * sizeof(*entries));
-        if (entries == NULL) { set->failed = 1; return; }
-        set->entries = entries;
-        set->capacity = cap;
-    }
-    size_t b = jn_rc_hash(p, 1023);
-    set->entries[set->count] = (JnHeldEntry){p, set->buckets[b]};
-    set->buckets[b] = ++set->count;
-}
-
-static void jn_rc_mark_thread(JnHeldSet* set, JnHoldThread* t) {
-    jn_rc_mark_held(set, __atomic_load_n(&t->ret, __ATOMIC_ACQUIRE));
-    jn_rc_mark_held(set, __atomic_load_n(&t->loading, __ATOMIC_ACQUIRE));
-    for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
-        size_t top = __atomic_load_n(&c->top, __ATOMIC_ACQUIRE);
-        for (size_t k = 0; k < top; k++) {
-            jn_rc_mark_held(set, __atomic_load_n(&c->slots[k], __ATOMIC_ACQUIRE));
-        }
-    }
-}
+static int jn_rc_capture_live(void);
+static int jn_rc_live_hit(void* p);
 
 #define JN_RC_SCAN_BATCH 512
 
@@ -2536,36 +2434,7 @@ static int jn_rc_reclaim_pending(void) {
         jn_mutex_unlock(&jn_weak_mutex);
     }
 
-    JnHeldSet held = {0};
-    jn_rc_process_fence();
-    jn_mutex_lock(&jn_hold_list_lock);
-    for (JnHoldThread* t = jn_hold_threads; t != NULL; t = t->next) {
-        if (t == jn_hold_self) {
-            jn_rc_mark_thread(&held, t);
-            continue;
-        }
-        int locked = 0;
-        for (int attempt = 0;; attempt++) {
-            if (attempt == 3) {
-                __atomic_store_n(&t->scan_req, 1, __ATOMIC_SEQ_CST);
-                jn_mutex_lock(&t->lock);
-                locked = 1;
-            }
-            uint32_t s1 = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
-            if (s1 & 1u) {
-                jn_yield();
-                continue;
-            }
-            jn_rc_mark_thread(&held, t);
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&t->seq, __ATOMIC_RELAXED) == s1) break;
-        }
-        if (locked) {
-            jn_mutex_unlock(&t->lock);
-            __atomic_store_n(&t->scan_req, 0, __ATOMIC_RELEASE);
-        }
-    }
-    jn_mutex_unlock(&jn_hold_list_lock);
+    int captured = jn_rc_capture_live();
     size_t keep = 0, kept_bytes = 0;
     size_t dead_n = 0;
     void** dead = malloc(n * sizeof(*dead));
@@ -2581,7 +2450,7 @@ static int jn_rc_reclaim_pending(void) {
             }
             uint32_t w = jn_rc_unretire_owned(word);
             if (w & (JN_RC_COUNT | JN_RC_IMMORTAL)) continue;
-            if ((w & (JN_RC_REVIVED | JN_RC_BUFFERED)) || dead == NULL || held.failed || jn_rc_held(&held, p)) {
+            if ((w & (JN_RC_REVIVED | JN_RC_BUFFERED)) || dead == NULL || !captured || jn_rc_live_hit(p)) {
                 kept_bytes += jn_rc_bytes_locked(p);
                 jn_rc_retired[keep++] = p;
             } else {
@@ -2592,7 +2461,6 @@ static int jn_rc_reclaim_pending(void) {
         }
         jn_mutex_unlock(&jn_weak_mutex);
     }
-    free(held.entries);
     jn_mutex_lock(&jn_weak_mutex);
     size_t fresh = jn_rc_retired_n - n;
     size_t fresh_bytes = jn_rc_retired_bytes - original_bytes;
@@ -2845,45 +2713,6 @@ static void jn_cyc_black_edge(void* source, void* target, void* ctx) {
     jn_cyc_push(w, (size_t)k);
 }
 
-static void jn_cyc_mark_held(JnCycGraph* g, void* v) {
-    if (v == NULL) return;
-    long k = jn_cyc_find(g, v);
-    if (k >= 0) g->nodes[k].black = 1;
-}
-
-static void jn_cyc_mark_holds(JnCycGraph* g) {
-    jn_rc_process_fence();
-    jn_mutex_lock(&jn_hold_list_lock);
-    for (JnHoldThread* t = jn_hold_threads; t != NULL; t = t->next) {
-        int locked = 0;
-        for (int attempt = 0;; attempt++) {
-            if (t != jn_hold_self && attempt == 3) {
-                __atomic_store_n(&t->scan_req, 1, __ATOMIC_SEQ_CST);
-                jn_mutex_lock(&t->lock);
-                locked = 1;
-            }
-            uint32_t s1 = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
-            if ((s1 & 1u) && t != jn_hold_self) {
-                jn_yield();
-                continue;
-            }
-            jn_cyc_mark_held(g, __atomic_load_n(&t->ret, __ATOMIC_ACQUIRE));
-            jn_cyc_mark_held(g, __atomic_load_n(&t->loading, __ATOMIC_ACQUIRE));
-            for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
-                size_t top = __atomic_load_n(&c->top, __ATOMIC_ACQUIRE);
-                for (size_t i = 0; i < top; i++) jn_cyc_mark_held(g, __atomic_load_n(&c->slots[i], __ATOMIC_ACQUIRE));
-            }
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (t == jn_hold_self || __atomic_load_n(&t->seq, __ATOMIC_RELAXED) == s1) break;
-        }
-        if (locked) {
-            jn_mutex_unlock(&t->lock);
-            __atomic_store_n(&t->scan_req, 0, __ATOMIC_RELEASE);
-        }
-    }
-    jn_mutex_unlock(&jn_hold_list_lock);
-}
-
 typedef struct {
     uintptr_t* words;
     size_t     n;
@@ -2911,6 +2740,25 @@ static void jn_cyc_stack_copy(JnCycStack* s, uintptr_t lo, uintptr_t hi) {
     size_t n = (hi - lo) / sizeof(uintptr_t);
     memcpy(s->words + s->n, (const void*)lo, n * sizeof(uintptr_t));
     s->n += n;
+}
+
+static size_t jn_cyc_hold_words(JnHoldThread* t) {
+    size_t n = 2;
+    for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) n += c->cap;
+    return n;
+}
+
+static void jn_cyc_hold_copy(JnHoldThread* t, JnCycStack* s) {
+    void* v = __atomic_load_n(&t->ret, __ATOMIC_ACQUIRE);
+    if (v != NULL) jn_cyc_stack_put(s, (uintptr_t)v);
+    v = __atomic_load_n(&t->loading, __ATOMIC_ACQUIRE);
+    if (v != NULL) jn_cyc_stack_put(s, (uintptr_t)v);
+    for (JnHoldChunk* c = t->first; c != NULL; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+        for (size_t i = 0; i < c->cap; i++) {
+            v = __atomic_load_n(&c->slots[i], __ATOMIC_ACQUIRE);
+            if (v != NULL) jn_cyc_stack_put(s, (uintptr_t)v);
+        }
+    }
 }
 
 #if defined(_WIN32)
@@ -2946,7 +2794,7 @@ static int jn_cyc_capture_other(JnHoldThread* t, JnCycStack* s, size_t* need) {
         ResumeThread(t->os_thread);
         return -1;
     }
-    size_t words = (t->stack_hi - sp) / sizeof(uintptr_t) + JN_CYC_REG_COUNT;
+    size_t words = (t->stack_hi - sp) / sizeof(uintptr_t) + JN_CYC_REG_COUNT + jn_cyc_hold_words(t);
     if (s->n + words > s->cap) {
         ResumeThread(t->os_thread);
         *need = s->n + words;
@@ -2976,6 +2824,7 @@ static int jn_cyc_capture_other(JnHoldThread* t, JnCycStack* s, size_t* need) {
     jn_cyc_stack_put(s, (uintptr_t)ctx.Rip);
 #endif
     jn_cyc_stack_copy(s, sp, t->stack_hi);
+    jn_cyc_hold_copy(t, s);
     ResumeThread(t->os_thread);
     return 1;
 #else
@@ -2999,12 +2848,13 @@ static int jn_cyc_capture_other(JnHoldThread* t, JnCycStack* s, size_t* need) {
     if (sp >= t->stack_hi) {
         r = -1;
     } else {
-        size_t words = (t->stack_hi - sp) / sizeof(uintptr_t);
+        size_t words = (t->stack_hi - sp) / sizeof(uintptr_t) + jn_cyc_hold_words(t);
         if (s->n + words > s->cap) {
             *need = s->n + words;
             r = 0;
         } else {
             jn_cyc_stack_copy(s, sp, t->stack_hi);
+            jn_cyc_hold_copy(t, s);
             r = 1;
         }
     }
@@ -3019,7 +2869,7 @@ static __attribute__((noinline)) int jn_cyc_capture_self(JnHoldThread* t, JnCycS
     setjmp(regs);
     uintptr_t lo = (uintptr_t)&regs & ~(uintptr_t)(sizeof(uintptr_t) - 1);
     if (lo >= t->stack_hi) return -1;
-    size_t words = (t->stack_hi - lo) / sizeof(uintptr_t) + sizeof(regs) / sizeof(uintptr_t);
+    size_t words = (t->stack_hi - lo) / sizeof(uintptr_t) + sizeof(regs) / sizeof(uintptr_t) + jn_cyc_hold_words(t);
     if (s->n + words > s->cap) {
         *need = s->n + words;
         return 0;
@@ -3027,6 +2877,7 @@ static __attribute__((noinline)) int jn_cyc_capture_self(JnHoldThread* t, JnCycS
     memcpy(s->words + s->n, &regs, (sizeof(regs) / sizeof(uintptr_t)) * sizeof(uintptr_t));
     s->n += sizeof(regs) / sizeof(uintptr_t);
     jn_cyc_stack_copy(s, lo, t->stack_hi);
+    jn_cyc_hold_copy(t, s);
     return 1;
 }
 
@@ -3254,11 +3105,19 @@ static int jn_cyc_cascade_hits(JnCycGraph* g, const JnCycStack* s) {
     return result;
 }
 
-static int jn_cyc_mark_stacks(JnCycGraph* g, JnCycStack* s) {
+static int jn_rc_capture_live(void) {
     jn_mutex_lock(&jn_hold_list_lock);
-    int ok = jn_cyc_capture_stacks(s);
+    int ok = jn_cyc_capture_stacks(&jn_cyc_stack);
     jn_mutex_unlock(&jn_hold_list_lock);
-    if (!ok) return 0;
+    return ok;
+}
+
+static int jn_rc_live_hit(void* p) {
+    return jn_cyc_extent_hit(&jn_cyc_stack, p);
+}
+
+static int jn_cyc_mark_stacks(JnCycGraph* g, JnCycStack* s) {
+    if (!jn_rc_capture_live()) return 0;
     for (size_t k = 0; k < g->n; k++) {
         if (!g->nodes[k].black && jn_cyc_node_on_stack(s, g->nodes[k].obj)) g->nodes[k].black = 1;
     }
@@ -3316,7 +3175,6 @@ static int jn_cyc_trial(JnCycGraph* g, JnCycWalk* walk, void** roots, size_t cou
     if (g->failed) return 0;
     if (g->n == 0) return 1;
     jn_mutex_lock(&jn_weak_mutex);
-    jn_cyc_mark_holds(g);
     if (!jn_cyc_mark_stacks(g, &jn_cyc_stack)) {
         jn_mutex_unlock(&jn_weak_mutex);
         return -1;
