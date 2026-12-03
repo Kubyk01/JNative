@@ -76,7 +76,7 @@ public class DestructorInserter {
 
     public void insert() {
         refCounts = new RefCountPlanner(module, resolver, aliasResult, lifetimeResult, escapeResult, scheduler,
-                (site, point) -> destructorPlacement(site, point) != null);
+                this::destroysAt);
         refCounts.compute();
         this.allocatedTypes = collectAllocatedTypes();
         log.debug("DestructorInserter: {} distinct allocated type(s)",
@@ -2359,6 +2359,15 @@ private void emitDestructionGuard(BasicBlock entry,
      * storage twice.</p>
      */
     private record DestructorPlacement(int index, Instruction lastStore) {}
+
+    private boolean destroysAt(AllocationSite site, DestructionPoint dp) {
+        if (lifetimeResult.getShallowSites().contains(site)) return true;
+        if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK) return true;
+        Type type = site.getType();
+        if (type == null || type.isUnknown() || type.isNull() || !isManagedType(type)) return false;
+        if (!isLiveReference(dp.getObjectRef()) || !objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) return false;
+        return destructorPlacement(site, dp) != null;
+    }
 
     private DestructorPlacement destructorPlacement(AllocationSite site, DestructionPoint dp) {
         BasicBlock block = dp.getBlock();

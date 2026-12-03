@@ -9,7 +9,6 @@ import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeAnalysisResult;
-import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeStatus;
 import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
@@ -26,9 +25,12 @@ import io.github.kubyk01.util.LlvmUtil;
 import org.objectweb.asm.Opcodes;
 import reactor.core.scheduler.Scheduler;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -113,7 +115,7 @@ final class RefCountPlanner {
         List<LinkedHashSet<String>> leakParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
             LinkedHashSet<String> part = new LinkedHashSet<>();
             for (int id = r[0]; id < r[1]; id++) {
-                if (freed.get(id) || (!stored.get(id) && !returned.get(id))) continue;
+                if (freed.get(id)) continue;
                 String cls = countableClass(AllocationSite.byId(id).getType());
                 if (cls != null) part.add(cls);
             }
@@ -168,6 +170,7 @@ final class RefCountPlanner {
                 plan.getCyclicClasses().add(t.getClassName());
             }
         }
+        plan.getCyclicClasses().addAll(fieldGraphCyclicClasses());
         collectArrayTypes();
         collectHolders(n);
         int stores = markStores();
@@ -177,6 +180,241 @@ final class RefCountPlanner {
             + plan.getCountedFields().size() + " holder class(es), " + plan.getCountedArrayTypes().size() + " holder array type(s), "
             + plan.getCyclicClasses().size() + " cyclic class(es) in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
+    }
+
+    private Set<String> fieldGraphCyclicClasses() {
+        List<String> classes = new ArrayList<>(plan.getCountedClasses());
+        int m = classes.size();
+        Map<String, Integer> index = new HashMap<>();
+        for (int i = 0; i < m; i++) index.put(classes.get(i), i);
+        Map<String, BitSet> byAncestor = new HashMap<>();
+        for (int i = 0; i < m; i++) {
+            for (String a : ancestors(classes.get(i))) byAncestor.computeIfAbsent(a, k -> new BitSet()).set(i);
+        }
+        BitSet all = byAncestor.getOrDefault("java/lang/Object", new BitSet());
+        List<List<Integer>> sitesOf = new ArrayList<>(m);
+        for (int i = 0; i < m; i++) sitesOf.add(new ArrayList<>());
+        for (int id = counted.nextSetBit(0); id >= 0; id = counted.nextSetBit(id + 1)) {
+            Type t = AllocationSite.byId(id).getType();
+            if (t == null || !t.isReference() || t.isArray() || t.getClassName() == null) continue;
+            Integer i = index.get(t.getClassName());
+            if (i != null) sitesOf.get(i).add(id);
+        }
+        PointsToGraph graph = alias.getGraph();
+        Map<Integer, List<Value>> captures = closureCaptures();
+        List<BitSet> edges = LlvmUtil.parallelMapOrdered(classes, scheduler, cls -> {
+            BitSet out = new BitSet();
+            Map<String, List<PointsToSet>> cells = new HashMap<>();
+            for (int site : sitesOf.get(index.get(cls))) {
+                for (FieldCell cell : graph.fieldCells(site)) {
+                    String key = instanceReferenceField(cell.field());
+                    if (key != null) cells.computeIfAbsent(key, k -> new ArrayList<>()).add(cell.get());
+                }
+            }
+            for (FieldNode f : instanceReferenceFields(cls)) {
+                List<PointsToSet> stored = cells.get(f.getOwner() + "." + f.getName());
+                boolean exact = stored != null;
+                if (exact) {
+                    BitSet visited = new BitSet();
+                    for (PointsToSet pts : stored) {
+                        if (!addSiteTargets(graph, captures, pts, index, out, visited)) {
+                            exact = false;
+                            break;
+                        }
+                    }
+                }
+                if (exact) continue;
+                if (canHoldErasedArray(f.getType()) || mayHoldClosure(f.getDescriptor())) out.or(all);
+                else out.or(targetsOfDescriptor(f.getDescriptor(), byAncestor));
+            }
+            return out;
+        });
+        BitSet cyclic = cyclicNodes(edges);
+        Set<String> out = new HashSet<>();
+        for (int i = cyclic.nextSetBit(0); i >= 0; i = cyclic.nextSetBit(i + 1)) out.add(classes.get(i));
+        return out;
+    }
+
+    private Set<String> ancestors(String cls) {
+        Set<String> out = new HashSet<>();
+        ArrayDeque<String> work = new ArrayDeque<>();
+        work.add(cls);
+        while (!work.isEmpty()) {
+            String c = work.poll();
+            if (!out.add(c)) continue;
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null) continue;
+            if (node.getSuperName() != null && !node.getSuperName().equals(c)) work.add(node.getSuperName());
+            if (node.getInterfaces() != null) {
+                for (String i : node.getInterfaces()) if (i != null) work.add(i);
+            }
+        }
+        out.add("java/lang/Object");
+        return out;
+    }
+
+    private List<FieldNode> instanceReferenceFields(String cls) {
+        List<FieldNode> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String c = cls; c != null && seen.add(c); ) {
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null) break;
+            if (node.getFields() != null) {
+                for (FieldNode f : node.getFields()) {
+                    String key = instanceReferenceField(c + "." + f.getName());
+                    if (key == null) continue;
+                    int dot = key.lastIndexOf('.');
+                    FieldNode resolved = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+                    if (resolved != null) out.add(resolved);
+                }
+            }
+            c = node.getSuperName();
+        }
+        return out;
+    }
+
+    private Map<Integer, List<Value>> closureCaptures() {
+        List<Map<Integer, List<Value>>> parts = LlvmUtil.parallelMapOrdered(new ArrayList<>(module.getFunctions()), scheduler, function -> {
+            Map<Integer, List<Value>> part = new HashMap<>();
+            for (BasicBlock block : function.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (!LlvmUtil.isLambdaCreation(inst) || inst.getResult() == null) continue;
+                    PointsToSet sites = alias.getPointsTo(inst.getResult());
+                    if (sites == null) continue;
+                    for (long c = sites.cursor(); sites.has(c); c = sites.next(c)) {
+                        List<Value> values = part.computeIfAbsent(sites.id(c), k -> new ArrayList<>());
+                        for (Value v : lambdaCaptures(inst)) if (isReference(v)) values.add(v);
+                    }
+                }
+            }
+            return part;
+        });
+        Map<Integer, List<Value>> out = new HashMap<>();
+        for (Map<Integer, List<Value>> part : parts) {
+            part.forEach((id, values) -> out.computeIfAbsent(id, k -> new ArrayList<>()).addAll(values));
+        }
+        return out;
+    }
+
+    private boolean mayHoldClosure(String desc) {
+        if (desc == null) return true;
+        int dims = 0;
+        while (dims < desc.length() && desc.charAt(dims) == '[') dims++;
+        if (dims >= desc.length() || desc.charAt(dims) != 'L' || !desc.endsWith(";")) return false;
+        ClassNode node = resolver.getClassNode(desc.substring(dims + 1, desc.length() - 1));
+        return node == null || node.isInterface();
+    }
+
+    private boolean addSiteTargets(PointsToGraph graph, Map<Integer, List<Value>> captures, PointsToSet pts,
+                                   Map<String, Integer> index, BitSet out, BitSet visited) {
+        if (pts == null || pts.containsUnknown()) return false;
+        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+            int id = pts.id(c);
+            Type t = AllocationSite.byId(id).getType();
+            if (t == null || t.isUnknown()) return false;
+            if (t.isNull()) continue;
+            if (t instanceof Type.ReferenceType ref && ref.isClosure()) {
+                if (visited.get(id)) continue;
+                visited.set(id);
+                List<Value> values = captures.get(id);
+                if (values == null) return false;
+                for (Value v : values) {
+                    PointsToSet captured = alias.getPointsTo(v);
+                    if (captured == null || captured.isEmpty()) {
+                        if (v instanceof Constant k && k.getValue() == null || v.getType() != null && v.getType().isNull()) continue;
+                        return false;
+                    }
+                    if (!addSiteTargets(graph, captures, captured, index, out, visited)) return false;
+                }
+                continue;
+            }
+            if (t.isArray() || (t.isReference() && t.getClassName() != null && t.getClassName().startsWith("["))) {
+                if (visited.get(id)) continue;
+                visited.set(id);
+                for (FieldCell cell : graph.fieldCells(id)) {
+                    if (PointsToGraph.ARRAY_ELEMENT_FIELD.equals(cell.field())
+                            && !addSiteTargets(graph, captures, cell.get(), index, out, visited)) return false;
+                }
+                continue;
+            }
+            if (!t.isReference() || t.getClassName() == null) continue;
+            Integer k = index.get(t.getClassName());
+            if (k != null) out.set(k);
+        }
+        return true;
+    }
+
+    private static BitSet targetsOfDescriptor(String desc, Map<String, BitSet> byAncestor) {
+        if (desc == null) return new BitSet();
+        int dims = 0;
+        while (dims < desc.length() && desc.charAt(dims) == '[') dims++;
+        if (dims >= desc.length() || desc.charAt(dims) != 'L' || !desc.endsWith(";")) return new BitSet();
+        String name = desc.substring(dims + 1, desc.length() - 1);
+        if (dims > 0 && (name.equals("java/lang/Cloneable") || name.equals("java/io/Serializable"))) {
+            name = "java/lang/Object";
+        }
+        BitSet targets = byAncestor.get(name);
+        return targets == null ? new BitSet() : targets;
+    }
+
+    private static BitSet cyclicNodes(List<BitSet> edges) {
+        int m = edges.size();
+        int[] index = new int[m];
+        Arrays.fill(index, -1);
+        int[] low = new int[m];
+        boolean[] onStack = new boolean[m];
+        int[] stack = new int[m];
+        int[] frameNode = new int[m];
+        int[] frameNext = new int[m];
+        BitSet cyclic = new BitSet();
+        int counter = 0;
+        int sp = 0;
+        for (int s = 0; s < m; s++) {
+            if (index[s] >= 0) continue;
+            int fp = 0;
+            index[s] = low[s] = counter++;
+            stack[sp++] = s;
+            onStack[s] = true;
+            frameNode[fp] = s;
+            frameNext[fp] = edges.get(s).nextSetBit(0);
+            fp++;
+            while (fp > 0) {
+                int v = frameNode[fp - 1];
+                int w = frameNext[fp - 1];
+                if (w >= 0) {
+                    frameNext[fp - 1] = edges.get(v).nextSetBit(w + 1);
+                    if (index[w] < 0) {
+                        index[w] = low[w] = counter++;
+                        stack[sp++] = w;
+                        onStack[w] = true;
+                        frameNode[fp] = w;
+                        frameNext[fp] = edges.get(w).nextSetBit(0);
+                        fp++;
+                    } else if (onStack[w]) {
+                        low[v] = Math.min(low[v], index[w]);
+                    }
+                    continue;
+                }
+                fp--;
+                if (fp > 0) {
+                    int parent = frameNode[fp - 1];
+                    low[parent] = Math.min(low[parent], low[v]);
+                }
+                if (low[v] != index[v]) continue;
+                int top = sp;
+                int x;
+                do {
+                    x = stack[--sp];
+                    onStack[x] = false;
+                } while (x != v);
+                if (top - sp > 1) {
+                    for (int k = sp; k < top; k++) cyclic.set(stack[k]);
+                } else if (edges.get(v).get(v)) {
+                    cyclic.set(v);
+                }
+            }
+        }
+        return cyclic;
     }
 
     private void markClosureSites(int n) {
@@ -199,10 +437,7 @@ final class RefCountPlanner {
                 Type t = site.getType();
                 if (t == null || !t.isReference() || t.isArray() || t.getClassName() == null
                         || !plan.isCounted(t.getClassName())) continue;
-                EscapeStatus status = escape.getSiteStatus(site);
-                if (status == EscapeStatus.STACK || status == EscapeStatus.HEAP || status == EscapeStatus.RETURN) {
-                    part.set(id);
-                }
+                if (escape.getSiteStatus(site) != null) part.set(id);
             }
             return part;
         });
@@ -223,15 +458,14 @@ final class RefCountPlanner {
         int n = AllocationSite.count();
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> e : lifetime.getDestructionPoints().entrySet()) {
             AllocationSite site = e.getKey();
-            boolean heap = escape.getSiteStatus(site) == EscapeStatus.HEAP;
             int id = site.getId();
             if (id >= 0 && id < n && AllocationSite.byId(id) == site) {
-                if (heap && e.getValue().stream().noneMatch(point -> canPlaceHeapDestructor.test(site, point))) continue;
+                if (e.getValue().isEmpty() || !e.getValue().stream().allMatch(point -> canPlaceHeapDestructor.test(site, point))) continue;
                 out.set(id);
                 continue;
             }
             for (DestructionPoint dp : e.getValue()) {
-                if (heap && !canPlaceHeapDestructor.test(site, dp)) continue;
+                if (!canPlaceHeapDestructor.test(site, dp)) continue;
                 PointsToSet pts = alias.getPointsTo(dp.getObjectRef());
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) out.set(pts.id(c));
             }

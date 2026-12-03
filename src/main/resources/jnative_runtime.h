@@ -959,6 +959,7 @@ extern void    __jnative_rc_pin(void* p);
 extern void    __jnative_rc_capture(void* closure, void* value);
 extern void    __jnative_rc_dec(void* p);
 extern void    __jnative_rc_hold(void** hold, void* object);
+extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
 extern void    __jnative_rc_cas(int32_t ok, void* x, void* expected);

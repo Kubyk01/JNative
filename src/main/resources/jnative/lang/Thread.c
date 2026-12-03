@@ -491,6 +491,7 @@ static void* thread_entry(void* arg) {
     free(sa);
 
     tls_state = s;
+    __jnative_rc_thread_attach();
 
     jn_mutex_lock(&s->mutex);
     s->running = 1;

@@ -2071,8 +2071,15 @@ public class LlvmGlobalEmitter {
         StringBuilder sb = new StringBuilder();
 
         String objStruct = LlvmTypeMapper.toLlvmStruct("java/lang/Object");
+        ClassNode objNode = resolver.getClassNode("java/lang/Object");
         if (!structNames.containsKey("java/lang/Object")) {
-            sb.append(objStruct).append(" = type { i8* }\n");
+            sb.append(objStruct).append(" = type { i8*");
+            if (objNode != null && !objNode.isExternal()) {
+                for (FieldNode field : collectInstanceFields(objNode)) {
+                    sb.append(", ").append(LlvmTypeMapper.toLlvmType(field.getType()));
+                }
+            }
+            sb.append(" }\n");
             structNames.put("java/lang/Object", objStruct);
         }
 
@@ -2217,6 +2224,8 @@ public class LlvmGlobalEmitter {
                     }
                 }
                 if (references.isEmpty()) continue;
+                sb.append("@__jnative_rccyclic_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
+                    .append(" = constant i32 1\n");
                 sb.append("@__jnative_rcfields_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                     .append(" = constant [").append(references.size() + 1).append(" x i32] [i32 ")
                     .append(references.size());

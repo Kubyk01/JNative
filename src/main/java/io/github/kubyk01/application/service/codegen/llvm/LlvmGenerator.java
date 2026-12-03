@@ -1907,6 +1907,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private String generateMain() {
         StringBuilder sb = new StringBuilder();
         sb.append("define i32 @main(i32 %argc, i8** %argv) {\n");
+        sb.append("  call void @__jnative_rc_thread_attach()\n");
         sb.append("  %jn_has_args = icmp sgt i32 %argc, 1\n");
         sb.append("  %jn_arg_count = sub i32 %argc, 1\n");
         sb.append("  %jn_argc = select i1 %jn_has_args, i32 %jn_arg_count, i32 0\n");
