@@ -1874,11 +1874,10 @@ static int jn_rc_retire_local(void* p) {
 #define JN_CYC_LOCAL_FLUSH 128
 #define JN_CYC_SCAN_AT     ((size_t)65536)
 #define JN_CYC_MAX_NODES   ((size_t)4 << 20)
-#define JN_CYC_MAX_NODES_CAP ((size_t)16 << 20)
 #define JN_CYC_ROUND_LIMITS 2
 #define JN_CYC_WORK_RATIO   16
+#define JN_CYC_SPLIT_MIN    ((size_t)4096)
 static size_t          jn_cyc_scan_at = JN_CYC_SCAN_AT;
-static size_t          jn_cyc_max_nodes = JN_CYC_MAX_NODES;
 static __thread void** jn_cyc_local;
 static __thread size_t jn_cyc_local_n;
 /* A flushed candidate must be removable when its last owner disappears.
@@ -2384,15 +2383,13 @@ static void jn_rc_register_array(void* p, void** hold) {
         array->state = JN_RC_RETIRED;
         jn_rc_klass_add(*(void**)p);
         jn_hold_set(hold, p);
-        jn_mutex_lock(&jn_weak_mutex);
         if (jn_rc_array_insert(array)) {
-            if (jn_rc_queue_locked(p)) {
-                jn_mutex_unlock(&jn_weak_mutex);
-                return;
+            if (jn_rc_retire_local(p)) return;
+            if (jn_rc_local_n != 0 && jn_rc_local[jn_rc_local_n - 1] == p) {
+                __jnative_throw_out_of_memory_error_ctx("ARC array");
             }
             jn_rc_array_remove(p);
         }
-        jn_mutex_unlock(&jn_weak_mutex);
         jn_hold_set(hold, NULL);
         free(array);
     }
@@ -2486,6 +2483,7 @@ typedef struct {
     uint32_t word;
     int32_t  trial;
     int      black;
+    int      array;
 } JnCycNode;
 
 typedef struct {
@@ -2533,11 +2531,8 @@ static int jn_cyc_rehash(JnCycGraph* g, size_t slots) {
     return 1;
 }
 
-static long jn_cyc_add(JnCycGraph* g, void* obj, uint32_t word) {
-    if (g->n >= g->limit) {
-        g->failed = 1;
-        return -1;
-    }
+static long jn_cyc_add(JnCycGraph* g, void* obj, uint32_t word, int array) {
+    if (g->n >= g->limit) return -1;
     if (g->n == g->cap) {
         size_t cap = g->cap == 0 ? 1024 : g->cap * 2;
         JnCycNode* grown = (JnCycNode*)realloc(g->nodes, cap * sizeof(JnCycNode));
@@ -2560,6 +2555,7 @@ static long jn_cyc_add(JnCycGraph* g, void* obj, uint32_t word) {
     node->word = word;
     node->trial = (int32_t)(word & JN_RC_COUNT);
     node->black = (word & (JN_RC_RETIRED | JN_RC_STACK | JN_RC_BUFFERED | JN_RC_REVIVED)) != 0;
+    node->array = array;
     size_t i = jn_rc_hash(obj, g->mask);
     while (g->index[i] != 0) i = (i + 1) & g->mask;
     g->index[i] = g->n + 1;
@@ -2602,50 +2598,6 @@ static void jn_cyc_edges(void* obj, jn_cyc_edge_fn fn, void* ctx) {
 }
 
 typedef struct {
-    void** slots;
-    size_t mask;
-    size_t n;
-} JnCycSet;
-
-static int jn_cyc_set_has(const JnCycSet* s, void* p) {
-    if (s == NULL || s->slots == NULL) return 0;
-    size_t i = jn_rc_hash(p, s->mask);
-    while (s->slots[i] != NULL) {
-        if (s->slots[i] == p) return 1;
-        i = (i + 1) & s->mask;
-    }
-    return 0;
-}
-
-static int jn_cyc_set_add(JnCycSet* s, void* p) {
-    if (s->slots == NULL || (s->n + 1) * 2 > s->mask + 1) {
-        size_t cap = s->slots == NULL ? 4096 : (s->mask + 1) * 2;
-        void** slots = (void**)calloc(cap, sizeof(void*));
-        if (slots == NULL) return 0;
-        if (s->slots != NULL) {
-            for (size_t i = 0; i <= s->mask; i++) {
-                void* q = s->slots[i];
-                if (q == NULL) continue;
-                size_t j = jn_rc_hash(q, cap - 1);
-                while (slots[j] != NULL) j = (j + 1) & (cap - 1);
-                slots[j] = q;
-            }
-            free(s->slots);
-        }
-        s->slots = slots;
-        s->mask = cap - 1;
-    }
-    size_t i = jn_rc_hash(p, s->mask);
-    while (s->slots[i] != NULL) {
-        if (s->slots[i] == p) return 1;
-        i = (i + 1) & s->mask;
-    }
-    s->slots[i] = p;
-    s->n++;
-    return 1;
-}
-
-typedef struct {
     void** items;
     size_t n;
     size_t cap;
@@ -2673,7 +2625,6 @@ typedef struct {
     size_t*         stack;
     size_t          stack_n;
     size_t          stack_cap;
-    const JnCycSet* opaque;
 } JnCycWalk;
 
 static void jn_cyc_push(JnCycWalk* w, size_t k) {
@@ -2694,10 +2645,10 @@ static void jn_cyc_gray_edge(void* source, void* target, void* ctx) {
     JnCycWalk* w = (JnCycWalk*)ctx;
     if (target == source || w->g->failed) return;
     uint32_t* word = jn_cyc_word(target);
-    if (word == NULL || jn_cyc_set_has(w->opaque, target)) return;
+    if (word == NULL) return;
     long k = jn_cyc_find(w->g, target);
     if (k < 0) {
-        k = jn_cyc_add(w->g, target, __atomic_load_n(word, __ATOMIC_SEQ_CST));
+        k = jn_cyc_add(w->g, target, __atomic_load_n(word, __ATOMIC_SEQ_CST), 0);
         if (k < 0) return;
         jn_cyc_push(w, (size_t)k);
     }
@@ -2995,6 +2946,64 @@ static int jn_cyc_node_on_stack(const JnCycStack* s, void* obj) {
     return h.hit;
 }
 
+static int jn_cyc_array_word(void* arr, uint32_t* out) {
+    if (arr == NULL || jn_rc_in_static(arr) || !jn_cyc_is_array(arr)) return 0;
+    if (!(jn_rc_info(*(void**)arr)->flags & JN_RC_REF_ARRAY) || jn_rc_managed_array(arr)) return 0;
+    int64_t owners = 1;
+    if (__atomic_load_n(&jnative_share_live, __ATOMIC_ACQUIRE) != 0) {
+        uintptr_t addr = (uintptr_t)arr;
+        jn_mutex_lock(&jnative_share_lock);
+        if (jnative_share_cap != 0) {
+            size_t mask = jnative_share_cap - 1;
+            size_t idx = (size_t)(jnative_mix(addr) & mask);
+            while (jnative_share_slots[idx].key != 0) {
+                if (jnative_share_slots[idx].key == addr) {
+                    owners += jnative_share_slots[idx].extra;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        jn_mutex_unlock(&jnative_share_lock);
+    }
+    *out = owners > (int64_t)JN_RC_COUNT ? JN_RC_COUNT : (uint32_t)owners;
+    return 1;
+}
+
+static void jn_cyc_gray_array(void* arr, void* ctx) {
+    JnCycWalk* w = (JnCycWalk*)ctx;
+    if (w->g->failed) return;
+    long k = jn_cyc_find(w->g, arr);
+    if (k < 0) {
+        uint32_t owners;
+        if (!jn_cyc_array_word(arr, &owners)) return;
+        k = jn_cyc_add(w->g, arr, owners, 1);
+        if (k < 0) return;
+        jn_cyc_push(w, (size_t)k);
+    }
+    w->g->nodes[k].trial--;
+}
+
+static void jn_cyc_black_array(void* arr, void* ctx) {
+    jn_cyc_black_edge(NULL, arr, ctx);
+}
+
+static void jn_cyc_trial_edges(JnCycGraph* g, size_t k, jn_cyc_edge_fn fn, jn_cyc_storage_fn arr_fn, void* ctx) {
+    void* obj = g->nodes[k].obj;
+    if (g->nodes[k].array) {
+        jn_cyc_array_edges(obj, obj, fn, ctx);
+        return;
+    }
+    JnRcInfo* info = jn_rc_of(obj);
+    if (info == NULL) return;
+    if (info->fields != NULL) {
+        for (int32_t i = 1; i <= info->fields[0]; i++) {
+            fn(obj, __atomic_load_n((void**)((char*)obj + info->fields[i]), __ATOMIC_ACQUIRE), ctx);
+        }
+    }
+    jn_cyc_storage(obj, arr_fn, ctx);
+}
+
 /* Objects freed only because whites release them. Each entry carries the
  * references still unaccounted for; zero means it would be reclaimed. */
 typedef struct {
@@ -3095,7 +3104,7 @@ static int jn_cyc_cascade_hits(JnCycGraph* g, const JnCycStack* s) {
     c.g = g;
     c.stack = s;
     for (size_t k = 0; k < g->n && !c.hit && !c.failed; k++) {
-        if (!g->nodes[k].black) jn_cyc_cascade_release(&c, g->nodes[k].obj);
+        if (!g->nodes[k].black && !g->nodes[k].array) jn_cyc_cascade_release(&c, g->nodes[k].obj);
     }
     for (size_t k = 0; k < c.freed.n && !c.hit && !c.failed; k++) jn_cyc_cascade_release(&c, c.freed.items[k]);
     int result = c.hit || c.failed;
@@ -3140,6 +3149,14 @@ static void jn_cyc_requeue(void** roots, size_t n) {
     }
 }
 
+static void jn_cyc_restore(void** roots, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (i % JN_RC_SCAN_BATCH == 0) jn_mutex_lock(&jn_weak_mutex);
+        if (!jn_cyc_push_locked(roots[i])) jn_cyc_unbuffer(roots[i]);
+        if ((i + 1) % JN_RC_SCAN_BATCH == 0 || i + 1 == n) jn_mutex_unlock(&jn_weak_mutex);
+    }
+}
+
 static void jn_cyc_graph_reset(JnCycGraph* g) {
     if (g->index != NULL && g->n != 0) {
         if (g->n * 8 < g->mask + 1) {
@@ -3162,15 +3179,16 @@ static int jn_cyc_trial(JnCycGraph* g, JnCycWalk* walk, void** roots, size_t cou
     for (size_t i = 0; i < count && !g->failed; i++) {
         void* p = roots[i];
         uint32_t* word = jn_cyc_word(p);
-        if (word == NULL || jn_cyc_set_has(walk->opaque, p) || jn_cyc_find(g, p) >= 0) continue;
+        if (word == NULL || jn_cyc_find(g, p) >= 0) continue;
         uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
         if (!(w & JN_RC_COUNT) || (w & (JN_RC_RETIRED | JN_RC_STACK | JN_RC_BUFFERED))) continue;
-        long k = jn_cyc_add(g, p, w);
+        long k = jn_cyc_add(g, p, w, 0);
         if (k >= 0) jn_cyc_push(walk, (size_t)k);
+        else g->failed = 1;
     }
     while (walk->stack_n > 0 && !g->failed) {
         size_t k = walk->stack[--walk->stack_n];
-        jn_cyc_edges(g->nodes[k].obj, jn_cyc_gray_edge, walk);
+        jn_cyc_trial_edges(g, k, jn_cyc_gray_edge, jn_cyc_gray_array, walk);
     }
     if (g->failed) return 0;
     if (g->n == 0) return 1;
@@ -3186,7 +3204,7 @@ static int jn_cyc_trial(JnCycGraph* g, JnCycWalk* walk, void** roots, size_t cou
     }
     while (walk->stack_n > 0 && !g->failed) {
         size_t k = walk->stack[--walk->stack_n];
-        jn_cyc_edges(g->nodes[k].obj, jn_cyc_black_edge, walk);
+        jn_cyc_trial_edges(g, k, jn_cyc_black_edge, jn_cyc_black_array, walk);
     }
     if (g->failed) {
         jn_mutex_unlock(&jn_weak_mutex);
@@ -3195,12 +3213,20 @@ static int jn_cyc_trial(JnCycGraph* g, JnCycWalk* walk, void** roots, size_t cou
     size_t white_count = 0;
     for (size_t k = 0; k < g->n; k++) {
         if (g->nodes[k].black) continue;
-        uint32_t* word = jn_cyc_word(g->nodes[k].obj);
-        if (word == NULL || __atomic_load_n(word, __ATOMIC_SEQ_CST) != g->nodes[k].word) {
+        uint32_t now = 0;
+        int live;
+        if (g->nodes[k].array) {
+            live = jn_cyc_array_word(g->nodes[k].obj, &now);
+        } else {
+            uint32_t* word = jn_cyc_word(g->nodes[k].obj);
+            live = word != NULL;
+            if (live) now = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        }
+        if (!live || now != g->nodes[k].word) {
             jn_mutex_unlock(&jn_weak_mutex);
             return -1;
         }
-        white_count++;
+        if (!g->nodes[k].array) white_count++;
     }
     if (white_count != 0 && jn_cyc_cascade_hits(g, &jn_cyc_stack)) {
         jn_mutex_unlock(&jn_weak_mutex);
@@ -3211,7 +3237,7 @@ static int jn_cyc_trial(JnCycGraph* g, JnCycWalk* walk, void** roots, size_t cou
         return -1;
     }
     for (size_t k = 0; k < g->n; k++) {
-        if (g->nodes[k].black) continue;
+        if (g->nodes[k].black || g->nodes[k].array) continue;
         __atomic_store_n(jn_cyc_word(g->nodes[k].obj), JN_RC_STACK, __ATOMIC_SEQ_CST);
         jn_weak_clear_locked(g->nodes[k].obj);
         whites->items[whites->n++] = g->nodes[k].obj;
@@ -3229,26 +3255,19 @@ static void jn_rc_collect_cycles(void) {
     memset(jn_cyc_roots, 0, sizeof(jn_cyc_roots));
     __atomic_store_n(&jn_cyc_roots_n, 0, __ATOMIC_RELAXED);
     jn_mutex_unlock(&jn_weak_mutex);
-    /* Compact in private shard storage. No allocation, and no global lock
-     * while unbuffering or scanning the old root set. */
+    size_t total = 0;
     for (size_t i = 0; i < JN_CYC_SHARDS; i++) {
         JnCycRoots* roots = &snapshot[i];
         size_t n = 0;
         for (size_t j = 0; j < roots->capacity; j++) {
-            void* p = roots->slots[j];
-            if (p) {
-                roots->slots[n++] = p;
-                jn_cyc_unbuffer(p);
-            }
+            if (roots->slots[j]) roots->slots[n++] = roots->slots[j];
         }
+        total += n;
     }
-
-    size_t total = 0;
-    for (size_t i = 0; i < JN_CYC_SHARDS; i++) total += snapshot[i].live;
     void** roots = total == 0 ? NULL : (void**)malloc(total * sizeof(void*));
     if (roots == NULL) {
         for (size_t i = 0; i < JN_CYC_SHARDS; i++) {
-            if (total != 0) jn_cyc_requeue(snapshot[i].slots, snapshot[i].live);
+            jn_cyc_restore(snapshot[i].slots, snapshot[i].live);
             free(snapshot[i].slots);
         }
         return;
@@ -3261,58 +3280,44 @@ static void jn_rc_collect_cycles(void) {
     }
 
     JnCycGraph g = {0};
-    g.limit = __atomic_load_n(&jn_cyc_max_nodes, __ATOMIC_RELAXED);
-    JnCycSet opaque = {0};
+    g.limit = JN_CYC_MAX_NODES;
     JnCycWalk walk = {0};
     walk.g = &g;
-    walk.opaque = &opaque;
     JnCycList whites = {0};
-    JnCycList deferred = {0};
-    int deferred_failed = 0;
-    int oversized = 0;
     size_t start = 0;
-    size_t batch = total;
+    size_t unbuffered = 0;
+    size_t deferred = 0;
     size_t work = 0;
     size_t budget = g.limit * JN_CYC_ROUND_LIMITS;
+    size_t widest = g.limit / 2;
+    size_t batch = widest;
     while (start < total && work < budget) {
         size_t count = total - start < batch ? total - start : batch;
+        for (; unbuffered < start + count; unbuffered++) jn_cyc_unbuffer(roots[unbuffered]);
         int r = jn_cyc_trial(&g, &walk, roots + start, count, &whites);
         work += g.n;
-        if (r == 0) {
-            int sealed = g.n != 0;
-            for (size_t k = 0; k < g.n && sealed; k++) {
-                if (!jn_cyc_set_add(&opaque, g.nodes[k].obj)) sealed = 0;
-            }
-            if (sealed && count > 1) {
-                batch = count / 2;
-                continue;
-            }
-            if (sealed) {
-                oversized = 1;
-                continue;
-            }
+        if (r <= 0 && count > JN_CYC_SPLIT_MIN) {
+            batch = count / 2;
+            continue;
         }
-        for (size_t k = 0; k < count && !deferred_failed; k++) {
-            void* p = roots[start + k];
-            if (r <= 0 || jn_cyc_set_has(&opaque, p)) {
-                if (!jn_cyc_list_add(&deferred, p)) deferred_failed = 1;
-            }
+        if (r <= 0) {
+            jn_cyc_requeue(roots + start, count);
+            deferred += count;
         }
         start += count;
-        if (r > 0 && batch < total) batch = batch > total / 2 ? total : batch * 2;
+        if (r > 0 && batch < widest) batch = batch > widest / 2 ? widest : batch * 2;
+        if (start == unbuffered && start < total && jn_rc_over(1)) jn_rc_reclaim_pending();
     }
-    for (size_t k = start; k < total && !deferred_failed; k++) {
-        if (!jn_cyc_list_add(&deferred, roots[k])) deferred_failed = 1;
+    if (unbuffered > start) {
+        jn_cyc_requeue(roots + start, unbuffered - start);
+        deferred += unbuffered - start;
     }
-
-    if (deferred_failed) jn_cyc_requeue(roots, total);
-    else jn_cyc_requeue(deferred.items, deferred.n);
+    if (total > unbuffered) {
+        jn_cyc_restore(roots + unbuffered, total - unbuffered);
+        deferred += total - unbuffered;
+    }
     size_t paid = work / JN_CYC_WORK_RATIO > JN_CYC_SCAN_AT ? work / JN_CYC_WORK_RATIO : JN_CYC_SCAN_AT;
-    size_t next_at = (deferred_failed ? total : deferred.n) + paid;
-    __atomic_store_n(&jn_cyc_scan_at, next_at, __ATOMIC_RELAXED);
-    if (oversized && g.limit < JN_CYC_MAX_NODES_CAP) {
-        __atomic_store_n(&jn_cyc_max_nodes, g.limit * 2, __ATOMIC_RELAXED);
-    }
+    __atomic_store_n(&jn_cyc_scan_at, deferred + paid, __ATOMIC_RELAXED);
 
     for (size_t k = 0; k < whites.n; k++) {
         jnative_release_storage(whites.items[k]);
@@ -3320,8 +3325,6 @@ static void jn_rc_collect_cycles(void) {
     }
     for (size_t k = 0; k < whites.n; k++) jn_free_raw(whites.items[k]);
     free(whites.items);
-    free(deferred.items);
-    free(opaque.slots);
     free(roots);
     free(walk.stack);
     free(g.index);
