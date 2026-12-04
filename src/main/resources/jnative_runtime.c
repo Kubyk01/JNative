@@ -615,6 +615,8 @@ static void jnative_containers_init(void) {
 
 static void jnative_free_array_rc(void* arr);
 static void jnative_rc_release_fields(void* obj);
+static void jn_cyc_reading_begin(void);
+static void jn_cyc_reading_end(void);
 
 static void jnative_free_array_storage(void* arr) {
     if (arr == NULL) return;
@@ -2820,13 +2822,14 @@ static __attribute__((noinline)) int jn_cyc_capture_self(JnHoldThread* t, JnCycS
     setjmp(regs);
     uintptr_t lo = (uintptr_t)&regs & ~(uintptr_t)(sizeof(uintptr_t) - 1);
     if (lo >= t->stack_hi) return -1;
-    size_t words = (t->stack_hi - lo) / sizeof(uintptr_t) + sizeof(regs) / sizeof(uintptr_t) + jn_cyc_hold_words(t);
+    const size_t reg_words = sizeof(regs) / (sizeof(uintptr_t));
+    size_t words = (t->stack_hi - lo) / sizeof(uintptr_t) + reg_words + jn_cyc_hold_words(t);
     if (s->n + words > s->cap) {
         *need = s->n + words;
         return 0;
     }
-    memcpy(s->words + s->n, &regs, (sizeof(regs) / sizeof(uintptr_t)) * sizeof(uintptr_t));
-    s->n += sizeof(regs) / sizeof(uintptr_t);
+    memcpy(s->words + s->n, &regs, reg_words * sizeof(uintptr_t));
+    s->n += reg_words;
     jn_cyc_stack_copy(s, lo, t->stack_hi);
     jn_cyc_hold_copy(t, s);
     return 1;
@@ -3279,6 +3282,7 @@ static void jn_rc_collect_cycles(void) {
         free(snapshot[i].slots);
     }
 
+    jn_cyc_reading_begin();
     JnCycGraph g = {0};
     g.limit = JN_CYC_MAX_NODES;
     JnCycWalk walk = {0};
@@ -3308,6 +3312,7 @@ static void jn_rc_collect_cycles(void) {
         if (r > 0 && batch < widest) batch = batch > widest / 2 ? widest : batch * 2;
         if (start == unbuffered && start < total && jn_rc_over(1)) jn_rc_reclaim_pending();
     }
+    jn_cyc_reading_end();
     if (unbuffered > start) {
         jn_cyc_requeue(roots + start, unbuffered - start);
         deferred += unbuffered - start;
@@ -3399,6 +3404,58 @@ static void jnative_rc_release_elements(void* arr) {
     }
 }
 
+static int    jn_cyc_reading;
+static int    jn_cyc_quarantine_lock;
+static void** jn_cyc_quarantine;
+static size_t jn_cyc_quarantine_n;
+static size_t jn_cyc_quarantine_cap;
+
+static int jn_cyc_quarantine_add(void* arr) {
+    if (jn_rc_in_scan) return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&jn_cyc_reading, __ATOMIC_SEQ_CST)) return 0;
+    for (;;) {
+        jn_spin_lock(&jn_cyc_quarantine_lock);
+        if (!__atomic_load_n(&jn_cyc_reading, __ATOMIC_SEQ_CST)) {
+            jn_spin_unlock(&jn_cyc_quarantine_lock);
+            return 0;
+        }
+        if (jn_cyc_quarantine_n == jn_cyc_quarantine_cap) {
+            size_t cap = jn_cyc_quarantine_cap == 0 ? 256 : jn_cyc_quarantine_cap * 2;
+            void** grown = (void**)realloc(jn_cyc_quarantine, cap * sizeof(void*));
+            if (grown != NULL) {
+                jn_cyc_quarantine = grown;
+                jn_cyc_quarantine_cap = cap;
+            }
+        }
+        if (jn_cyc_quarantine_n < jn_cyc_quarantine_cap) {
+            jn_cyc_quarantine[jn_cyc_quarantine_n++] = arr;
+            jn_spin_unlock(&jn_cyc_quarantine_lock);
+            return 1;
+        }
+        jn_spin_unlock(&jn_cyc_quarantine_lock);
+        while (__atomic_load_n(&jn_cyc_reading, __ATOMIC_SEQ_CST)) jn_yield();
+    }
+}
+
+static void jn_cyc_reading_begin(void) {
+    __atomic_store_n(&jn_cyc_reading, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void jn_cyc_reading_end(void) {
+    __atomic_store_n(&jn_cyc_reading, 0, __ATOMIC_SEQ_CST);
+    jn_spin_lock(&jn_cyc_quarantine_lock);
+    void** items = jn_cyc_quarantine;
+    size_t n = jn_cyc_quarantine_n;
+    jn_cyc_quarantine = NULL;
+    jn_cyc_quarantine_n = 0;
+    jn_cyc_quarantine_cap = 0;
+    jn_spin_unlock(&jn_cyc_quarantine_lock);
+    for (size_t i = 0; i < n; i++) jn_free_raw(items[i]);
+    free(items);
+}
+
 static void jnative_free_array_rc(void* arr) {
     if (arr == NULL || jn_rc_in_static(arr)) return;
     if (jn_rc_managed_array(arr)) {
@@ -3406,6 +3463,7 @@ static void jnative_free_array_rc(void* arr) {
         return;
     }
     jnative_rc_release_elements(arr);
+    if (jn_cyc_quarantine_add(arr)) return;
     jn_free_raw(arr);
 }
 
