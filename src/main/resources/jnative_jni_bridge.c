@@ -1042,9 +1042,7 @@ static void jn_SetObjectField(void* env, jobject obj, jfieldID fid, jobject v) {
     ENV_UNUSED;
     JNIFieldID* f = (JNIFieldID*)fid;
     if (f == NULL || obj == NULL) return;
-    __jnative_rc_inc(v);
-    void* old = __atomic_exchange_n((void**)((char*)obj + f->rf->offset), v, __ATOMIC_ACQ_REL);
-    __jnative_rc_dec(old);
+    __jnative_ref_store(obj, (void**)((char*)obj + f->rf->offset), v);
 }
 static void jn_SetStaticObjectField(void* env, jclass cls, jfieldID fid, jobject v) {
     ENV_UNUSED; (void)cls;
@@ -1197,7 +1195,7 @@ static jarray jn_NewObjectArray(void* env, jsize len, jclass cls, jobject init) 
     if (arr != NULL && init != NULL) {
         void** slots = (void**)jnative_array_data(arr);
         for (jsize i = 0; i < len; i++) {
-            __jnative_rc_inc(init);
+            __jnative_ref_acquire(arr, init);
             slots[i] = init;
         }
     }
@@ -1214,9 +1212,7 @@ static void jn_SetObjectArrayElement(void* env, jobjectArray arr, jsize i,
                                       jobject v) {
     ENV_UNUSED;
     if (arr == NULL) return;
-    __jnative_rc_inc(v);
-    void* old = __atomic_exchange_n(&((void**)jnative_array_data(arr))[i], v, __ATOMIC_ACQ_REL);
-    __jnative_rc_dec(old);
+    __jnative_ref_store(arr, &((void**)jnative_array_data(arr))[i], v);
 }
 
 #define IMPL_ELEMS(Type, ELEM_SIZE)                                                 \

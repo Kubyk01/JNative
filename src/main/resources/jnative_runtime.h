@@ -962,7 +962,6 @@ extern void    __jnative_rc_hold(void** hold, void* object);
 extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
-extern void    __jnative_rc_cas(int32_t ok, void* x, void* expected);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
 extern void*   __jnative_rc_load(void** addr, void** hold);
@@ -975,6 +974,15 @@ extern void**  __jnative_referent_slot(void* ref);
 extern void    __jnative_weak_forget(void* ref);
 extern void    __jnative_weak_store(void** slot, void* referent);
 extern void*   __jnative_weak_load(void** slot, void** hold);
+extern int32_t __jnative_weak_cas(void** slot, void* expected, void* x);
+extern void*   __jnative_weak_exchange(void** slot, void* expected, void* x, int32_t conditional, void** hold);
+extern int32_t __jnative_ref_slot_weak(void* obj, void** slot);
+extern void    __jnative_ref_store(void* obj, void** slot, void* x);
+extern void    __jnative_ref_acquire(void* self, void* v);
+extern void    __jnative_ref_release(void* self, void* v);
+extern int32_t __jnative_rc_cas_in(void** addr, void* expected, void* desired, void* self);
+extern void*   __jnative_rc_swap_in(void** addr, void* value, void** hold, void* self);
+extern void    __jnative_array_born(void* arr);
 extern void    __jnative_rc_cloned(void* copy);
 extern int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t destPos, int32_t length);
 extern void    __jnative_borrow_enter(void* owner);
@@ -1431,6 +1439,7 @@ static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
     *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET) = cls;
     *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
     *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      = elem_size;
+    __jnative_array_born(arr);
     return arr;
 }
 

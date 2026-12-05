@@ -2189,24 +2189,38 @@ public class LlvmGlobalEmitter {
         }
         for (String cls : plan.getCyclicClasses()) {
             ClassNode node = resolver.getClassNode(cls);
-            if (node == null || node.isExternal()) continue;
-            String sym = "__jnative_rccyclic_" + RefCountPlan.symbolName(cls);
+            if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
+            String sym = "__jnative_arb_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
-            Set<String> owned = plan.getOwnedArrayFields().get(cls);
-            if (owned == null || owned.isEmpty()) continue;
-            Set<Integer> offsets = new TreeSet<>();
-            for (String key : owned) {
-                int dot = key.lastIndexOf('.');
-                ClassNode ownerNode = resolver.getClassNode(key.substring(0, dot));
-                if (ownerNode == null || ownerNode.isExternal()) continue;
-                offsets.add(getFieldOffset(key.substring(0, dot), key.substring(dot + 1)));
+        }
+        for (String desc : plan.getTrackedArrays()) {
+            String sym = "__jnative_arbarray_" + RefCountPlan.symbolName(desc);
+            lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
+        }
+        if (!plan.getWeakFields().isEmpty()) {
+            for (String cls : plan.getCountedClasses()) {
+                ClassNode node = resolver.getClassNode(cls);
+                if (node == null || node.isExternal()) continue;
+                Set<Integer> offsets = new TreeSet<>();
+                Set<String> seen = new HashSet<>();
+                for (String c = cls; c != null && seen.add(c); ) {
+                    ClassNode cn = resolver.getClassNode(c);
+                    if (cn == null) break;
+                    if (cn.getFields() != null) {
+                        for (FieldNode f : cn.getFields()) {
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            if (plan.getWeakFields().contains(c + "." + f.getName())) offsets.add(getFieldOffset(c, f.getName()));
+                        }
+                    }
+                    c = cn.getSuperName();
+                }
+                if (offsets.isEmpty()) continue;
+                StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
+                for (int off : offsets) arr.append(", i32 ").append(off);
+                String sym = "__jnative_rcweak_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(sym, k -> new ArrayList<>())
+                    .add("@" + sym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
             }
-            if (offsets.isEmpty()) continue;
-            StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
-            for (int off : offsets) arr.append(", i32 ").append(off);
-            String ownedSym = "__jnative_rcowned_" + RefCountPlan.symbolName(cls);
-            lines.computeIfAbsent(ownedSym, k -> new ArrayList<>())
-                .add("@" + ownedSym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
         }
         StringBuilder sb = new StringBuilder("\n; ----- Reference counting tables -----\n");
         for (List<String> defs : lines.values()) {
@@ -2224,8 +2238,10 @@ public class LlvmGlobalEmitter {
                     }
                 }
                 if (references.isEmpty()) continue;
-                sb.append("@__jnative_rccyclic_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
-                    .append(" = constant i32 1\n");
+                if (capturesTracked(plan, lambda.capturedTypes)) {
+                    sb.append("@__jnative_arb_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
+                        .append(" = constant i32 1\n");
+                }
                 sb.append("@__jnative_rcfields_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                     .append(" = constant [").append(references.size() + 1).append(" x i32] [i32 ")
                     .append(references.size());
@@ -2234,6 +2250,23 @@ public class LlvmGlobalEmitter {
             }
         }
         return sb.toString();
+    }
+
+    private static boolean capturesTracked(RefCountPlan plan, List<Type> types) {
+        if (plan.getCyclicClasses().isEmpty()) return false;
+        for (Type t : types) {
+            if (t == null || t.isUnknown()) return true;
+            if (t.isArray()) {
+                String desc = RefCountPlan.arrayDescriptorOf(t);
+                if (desc != null && plan.getTrackedArrays().contains(desc)) return true;
+                continue;
+            }
+            if (!t.isReference()) continue;
+            String name = t.getClassName();
+            if (name == null || plan.getTrackedSupertypes().contains(name) || plan.getCyclicClasses().contains(name)
+                    || plan.getTrackedArrays().contains(name)) return true;
+        }
+        return false;
     }
 
     boolean countsLambdaCaptures() {

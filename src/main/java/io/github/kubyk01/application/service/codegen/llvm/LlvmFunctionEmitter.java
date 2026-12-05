@@ -2802,7 +2802,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                             .append(" to ").append(llvmType).append("*\n");
                     if (inst.isRcStore() && "i8*".equals(llvmType)) {
-                        emitCountedStore(sb, "i8** " + ptrCast, valConverted);
+                        emitCountedStore(sb, "i8** " + ptrCast, valConverted, arrPtr);
                         break;
                     }
                     sb.append("  store ").append(llvmType).append(" ").append(valConverted)
@@ -3137,18 +3137,23 @@ public class LlvmFunctionEmitter {
             sb.append("  store atomic ").append(memTy).append(" ").append(v).append(", ")
                     .append(memTy).append("* ").append(ptr).append(" ").append(storeOrder)
                     .append(", align ").append(align).append("\n");
+        } else if (casSuccess != null && "i8*".equals(casTy)) {
+            String ptr = vhTypedPointer(sb, slot, casTy);
+            String expected = vhMemoryToCas(sb, vhToMemory(sb, values.get(0), vt), memTy, casTy);
+            String desired = vhMemoryToCas(sb, vhToMemory(sb, values.get(1), vt), memTy, casTy);
+            String ok32 = newAux("vh_ok32");
+            sb.append("  ").append(ok32).append(" = call i32 @__jnative_rc_cas_in(i8** ").append(ptr)
+                    .append(", i8* ").append(expected).append(", i8* ").append(desired)
+                    .append(", i8* ").append(selfBase == null ? "null" : selfBase).append(")\n");
+            String ok = newAux("vh_ok");
+            sb.append("  ").append(ok).append(" = icmp ne i32 ").append(ok32).append(", 0\n");
+            out = ok;
+            outType = Type.BOOLEAN;
         } else if (casSuccess != null) {
             String ptr = vhTypedPointer(sb, slot, casTy);
             String expected = vhMemoryToCas(sb, vhToMemory(sb, values.get(0), vt), memTy, casTy);
             String desired = vhMemoryToCas(sb, vhToMemory(sb, values.get(1), vt), memTy, casTy);
             String pair = newAux("vh_cas");
-            String countedDesired = desired;
-            String countedExpected = expected;
-            if ("i8*".equals(casTy)) {
-                countedDesired = unlessSelf(sb, desired, selfBase);
-                countedExpected = unlessSelf(sb, expected, selfBase);
-                sb.append("  call void @__jnative_rc_inc(i8* ").append(countedDesired).append(")\n");
-            }
             sb.append("  ").append(pair).append(" = cmpxchg ");
             if (weak) sb.append("weak ");
             sb.append(casTy).append("* ").append(ptr)
@@ -3156,15 +3161,6 @@ public class LlvmFunctionEmitter {
                     .append(", ").append(casTy).append(" ").append(desired)
                     .append(" ").append(casSuccess).append(" ").append(casFailure)
                     .append(", align ").append(align).append("\n");
-            if ("i8*".equals(casTy)) {
-                String swapped = newAux("vh_swapped");
-                sb.append("  ").append(swapped).append(" = extractvalue { ").append(casTy)
-                        .append(", i1 } ").append(pair).append(", 1\n");
-                String swappedI32 = newAux("vh_swapped32");
-                sb.append("  ").append(swappedI32).append(" = zext i1 ").append(swapped).append(" to i32\n");
-                sb.append("  call void @__jnative_rc_cas(i32 ").append(swappedI32).append(", i8* ").append(countedDesired)
-                        .append(", i8* ").append(countedExpected).append(")\n");
-            }
             if (exchange) {
                 String witness = newAux("vh_witness");
                 sb.append("  ").append(witness).append(" = extractvalue { ").append(casTy)
@@ -3177,26 +3173,23 @@ public class LlvmFunctionEmitter {
                 out = ok;
                 outType = Type.BOOLEAN;
             }
+        } else if ("i8*".equals(memTy)) {
+            String ptr = vhTypedPointer(sb, slot, memTy);
+            String v = vhToMemory(sb, values.getFirst(), vt);
+            String old = newAux("vh_old");
+            String hp = holdPointer(sb, inst);
+            sb.append("  ").append(old).append(" = call i8* @__jnative_rc_swap_in(i8** ").append(ptr)
+                    .append(", i8* ").append(v).append(", i8** ").append(hp == null ? "null" : hp)
+                    .append(", i8* ").append(selfBase == null ? "null" : selfBase).append(")\n");
+            if (hp != null) heldInline.add(inst);
+            out = vhFromMemory(sb, old, vt);
         } else {
             String ptr = vhTypedPointer(sb, slot, memTy);
             String v = vhToMemory(sb, values.getFirst(), vt);
             String old = newAux("vh_old");
-            if ("i8*".equals(memTy)) {
-                String countedValue = unlessSelf(sb, v, selfBase);
-                sb.append("  call void @__jnative_rc_inc(i8* ").append(countedValue).append(")\n");
-            }
             sb.append("  ").append(old).append(" = atomicrmw ").append(rmwOp).append(" ")
                     .append(memTy).append("* ").append(ptr).append(", ").append(memTy).append(" ").append(v)
                     .append(" ").append(rmwOrder).append(", align ").append(align).append("\n");
-            if ("i8*".equals(memTy)) {
-                String hp = holdPointer(sb, inst);
-                if (hp != null) {
-                    sb.append("  call void @__jnative_rc_hold(i8** ").append(hp).append(", i8* ").append(old).append(")\n");
-                    heldInline.add(inst);
-                }
-                String countedOld = unlessSelf(sb, old, selfBase);
-                sb.append("  call void @__jnative_rc_dec(i8* ").append(countedOld).append(")\n");
-            }
             out = vhFromMemory(sb, old, vt);
         }
 
@@ -3204,16 +3197,6 @@ public class LlvmFunctionEmitter {
             valueMapper.setValue(inst.getResult(), castValueToType(sb, out, outType, retType));
         }
         return true;
-    }
-
-    private String unlessSelf(StringBuilder sb, String value, String self) {
-        if (self == null) return value;
-        String same = newAux("rc_self");
-        sb.append("  ").append(same).append(" = icmp eq i8* ").append(value).append(", ").append(self).append("\n");
-        String counted = newAux("rc_counted");
-        sb.append("  ").append(counted).append(" = select i1 ").append(same).append(", i8* null, i8* ")
-                .append(value).append("\n");
-        return counted;
     }
 
     private void emitCountedStore(StringBuilder sb, String typedPointer, String value) {

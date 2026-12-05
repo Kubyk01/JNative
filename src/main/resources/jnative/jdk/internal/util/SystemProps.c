@@ -378,11 +378,11 @@ static void* make_string_array(int32_t len) {
 static void string_array_set(void* arr, int32_t index, const char* value) {
     if (arr == NULL || value == NULL || index < 0) return;
     void* str = __jnative_make_string_obj(value, (int32_t)strlen(value));
-    __jnative_rc_inc(str);
+    __jnative_ref_acquire(arr, str);
     void** slot = (void**)((char*)arr + JAVA_ARR_HDR + (size_t)index * sizeof(void*));
     void* old = *slot;
     *slot = str;
-    __jnative_rc_dec(old);
+    __jnative_ref_release(arr, old);
 }
 
 static int32_t jnative_string_hash(const char* s, int32_t len) {
@@ -469,13 +469,16 @@ static void cmd_props_put(void* table, int table_size, void* node_vtable,
     *(int32_t*)((char*)node + NODE_HASH_OFFSET) = (int32_t)spread;
     void* key = __jnative_make_string_obj(key_cstr, klen);
     void* val = __jnative_make_string_obj(val_cstr, (int32_t)strlen(val_cstr));
-    __jnative_rc_inc(key);
-    __jnative_rc_inc(val);
-    __jnative_rc_inc(node);
+    void* head = *slot;
+    __jnative_ref_acquire(node, key);
+    __jnative_ref_acquire(node, val);
+    __jnative_ref_acquire(node, head);
+    __jnative_ref_acquire(table, node);
     *(void**)((char*)node + NODE_KEY_OFFSET) = key;
     *(void**)((char*)node + NODE_VAL_OFFSET) = val;
-    *(void**)((char*)node + NODE_NEXT_OFFSET) = *slot;
+    *(void**)((char*)node + NODE_NEXT_OFFSET) = head;
     *slot = node;
+    __jnative_ref_release(table, head);
 }
 
 void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_HashMap_(
@@ -531,7 +534,7 @@ void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_
     *(void**)((char*)map + 8)  = NULL;
     *(void**)((char*)map + 16) = NULL;
 
-    __jnative_rc_inc(table);
+    __jnative_ref_acquire(map, table);
     *(void**)((char*)map + HASHMAP_TABLE_OFF)      = table;
     *(void**)((char*)map + HASHMAP_ENTRYSET_OFF)   = NULL;
     *(int32_t*)((char*)map + HASHMAP_SIZE_OFF)     = cmd_count;
@@ -710,7 +713,7 @@ void* __jnative_make_bootstrap_props(
 
     *(void**)((char*)chm + 8)  = NULL;
     *(void**)((char*)chm + 16) = NULL;
-    __jnative_rc_inc(chm_table);
+    __jnative_ref_acquire(chm, chm_table);
     *(void**)((char*)chm + chm_table_off)        = chm_table;
     *(void**)((char*)chm + CHM_NEXTTABLE_OFFSET) = NULL;
     *(int64_t*)((char*)chm + chm_basecount_off)  = 0;
@@ -734,7 +737,7 @@ void* __jnative_make_bootstrap_props(
     *(float*)((char*)props + props_loadfactor_off)  = 0.75f;
     *(int32_t*)((char*)props + props_modcount_off)  = 0;
     *(void**)((char*)props + props_defaults_off)    = NULL;
-    __jnative_rc_inc(chm);
+    __jnative_ref_acquire(props, chm);
     *(void**)((char*)props + props_map_off)         = chm;
 
     void** slots = (void**)((char*)chm_table + JAVA_ARR_HDR);
@@ -753,19 +756,20 @@ void* __jnative_make_bootstrap_props(
         if (_node) {                                                                      \
             *(void**)((char*)_node + 0) = node_vtable;                                   \
             *(int32_t*)((char*)_node + NODE_HASH_OFFSET) = (int32_t)_h;                  \
-            __jnative_rc_inc(_k);                                                        \
-            __jnative_rc_inc(_v);                                                        \
-            __jnative_rc_inc(_node);                                                     \
+            __jnative_ref_acquire(_node, _k);                                            \
+            __jnative_ref_acquire(_node, _v);                                            \
             *(void**)((char*)_node + NODE_KEY_OFFSET) = _k;                              \
             *(void**)((char*)_node + NODE_VAL_OFFSET) = _v;                              \
             *(void**)((char*)_node + NODE_NEXT_OFFSET) = NULL;                           \
             if (slots[_idx] == NULL) {                                                    \
+                __jnative_ref_acquire(chm_table, _node);                                  \
                 slots[_idx] = _node;                                                      \
             } else {                                                                      \
                 void* _cur = slots[_idx];                                                 \
                 while (*(void**)((char*)_cur + NODE_NEXT_OFFSET) != NULL) {              \
                     _cur = *(void**)((char*)_cur + NODE_NEXT_OFFSET);                     \
                 }                                                                         \
+                __jnative_ref_acquire(_cur, _node);                                       \
                 *(void**)((char*)_cur + NODE_NEXT_OFFSET) = _node;                        \
             }                                                                             \
             entry_count++;                                                                \

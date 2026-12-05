@@ -67,7 +67,7 @@ static void* make_java_string_array(int count, char** strings) {
     void** slots = (void**)((char*)arr + JAVA_ARR_HDR);
     for (int i = 0; i < count; i++) {
         slots[i] = strings[i] ? __jnative_make_string_obj(strings[i], (int32_t)strlen(strings[i])) : NULL;
-        __jnative_rc_inc(slots[i]);
+        __jnative_ref_acquire(arr, slots[i]);
     }
     return arr;
 }
@@ -103,9 +103,9 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     }
     if (o_sif >= 0 && o_sif_set >= 0) {
         void* old_sif = *(void**)((char*)holder6 + o_sif);
-        __jnative_rc_inc(iface);
+        __jnative_ref_acquire(holder6, iface);
         *(void**)((char*)holder6 + o_sif) = iface;
-        __jnative_rc_dec(old_sif);
+        __jnative_ref_release(holder6, old_sif);
         *(int8_t*)((char*)holder6 + o_sif_set) = 1;
     }
     return ia;
@@ -146,20 +146,20 @@ static void* allocate_network_interface(const char* name, const char* display_na
     if (!vt) { free(obj); return NULL; }
     *(void**)obj = vt;
     *(void**)((char*)obj + 8)  = __jnative_make_string_obj(name, (int32_t)strlen(name));
-    __jnative_rc_inc(*(void**)((char*)obj + 8));
+    __jnative_ref_acquire(obj, *(void**)((char*)obj + 8));
     *(void**)((char*)obj + 16) = __jnative_make_string_obj(display_name, (int32_t)strlen(display_name));
-    __jnative_rc_inc(*(void**)((char*)obj + 16));
+    __jnative_ref_acquire(obj, *(void**)((char*)obj + 16));
     *(int32_t*)((char*)obj + 24) = index;
 #if defined(_WIN32)
     *(void**)((char*)obj + 32) = jnative_empty_ref_array();
 #else
     *(void**)((char*)obj + 32) = collect_iface_addrs(name, obj);
 #endif
-    __jnative_rc_inc(*(void**)((char*)obj + 32));
+    __jnative_ref_acquire(obj, *(void**)((char*)obj + 32));
     *(void**)((char*)obj + 40) = jnative_empty_ref_array();
-    __jnative_rc_inc(*(void**)((char*)obj + 40));
+    __jnative_ref_acquire(obj, *(void**)((char*)obj + 40));
     *(void**)((char*)obj + 48) = jnative_empty_ref_array();
-    __jnative_rc_inc(*(void**)((char*)obj + 48));
+    __jnative_ref_acquire(obj, *(void**)((char*)obj + 48));
     return obj;
 }
 
@@ -376,7 +376,7 @@ void* __jnative_fn_java_net_NetworkInterface_getAll____Ljava_net_NetworkInterfac
         const char* nm  = nameSlots[i]    ? __jnative_read_string_bytes(nameSlots[i], NULL)    : "";
         const char* dsp = displaySlots[i] ? __jnative_read_string_bytes(displaySlots[i], NULL) : "";
         slots[i] = allocate_network_interface(nm ? nm : "", dsp ? dsp : "", idxSlots[i]);
-        __jnative_rc_inc(slots[i]);
+        __jnative_ref_acquire(arr, slots[i]);
     }
     return arr;
 }

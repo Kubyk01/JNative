@@ -9,6 +9,7 @@ import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeAnalysisResult;
+import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeStatus;
 import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
@@ -18,6 +19,11 @@ import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Instruction;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
+import io.github.kubyk01.domain.ir.Parameter;
+import io.github.kubyk01.domain.ir.ReturnTerminator;
+import io.github.kubyk01.domain.ir.Terminator;
+import io.github.kubyk01.domain.ir.ThrowTerminator;
+import io.github.kubyk01.domain.ir.CondBranchTerminator;
 import io.github.kubyk01.domain.ir.Temporary;
 import io.github.kubyk01.domain.ir.Type;
 import io.github.kubyk01.domain.ir.Value;
@@ -33,6 +39,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -66,6 +73,8 @@ final class RefCountPlanner {
     private final Set<String> relatedTypes = new HashSet<>();
     private final BitSet birthDrop = new BitSet();
     private boolean countsClosures;
+    private final Map<String, String> fieldKeys = new java.util.concurrent.ConcurrentHashMap<>();
+    private int borrowedLoads;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
                     EscapeAnalysisResult escape, Scheduler scheduler,
@@ -162,23 +171,19 @@ final class RefCountPlanner {
         countsClosures = !plan.getCountedClasses().isEmpty();
         if (countsClosures) markClosureSites(n);
         markBirthDrops(n, freed);
-        for (AllocationSite site : lifetime.getCyclicSites()) {
-            int id = site.getId();
-            Type t = site.getType();
-            if (id >= 0 && id < n && counted.get(id) && t != null && t.isReference() && !t.isArray()
-                    && t.getClassName() != null && plan.isCounted(t.getClassName())) {
-                plan.getCyclicClasses().add(t.getClassName());
-            }
-        }
+        inferBackEdges();
         plan.getCyclicClasses().addAll(fieldGraphCyclicClasses());
+        trackCyclicArrays(n);
         collectArrayTypes();
         collectHolders(n);
+        collectTrackedHolders();
         int stores = markStores();
         module.setRefCountPlan(plan);
         System.out.println("RefCount: " + leaking.size() + " counted class(es), " + counted.cardinality() + " site(s), "
             + stores + " counted store(s), " + weakStores + " weak store(s), " + pinned.size() + " function(s) with hold slots, "
             + plan.getCountedFields().size() + " holder class(es), " + plan.getCountedArrayTypes().size() + " holder array type(s), "
-            + plan.getCyclicClasses().size() + " cyclic class(es) in "
+            + plan.getCyclicClasses().size() + " cyclic class(es), " + plan.getWeakFields().size() + " weak back-edge field(s), "
+            + borrowedLoads + " borrowed load(s) in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
     }
 
@@ -554,7 +559,11 @@ final class RefCountPlanner {
 
     private boolean maybeCountedType(Type t) {
         if (t == null || t.isUnknown()) return true;
-        if (t.isArray()) return managesArrays && t.getElementType().isPrimitive();
+        if (t.isArray()) {
+            if (managesArrays && t.getElementType().isPrimitive()) return true;
+            String desc = arrayDescriptor(t);
+            return desc != null && plan.getTrackedArrays().contains(desc);
+        }
         if (t.isNull() || !t.isReference()) return false;
         String cls = t.getClassName();
         if (cls == null) return true;
@@ -700,6 +709,20 @@ final class RefCountPlanner {
     }
 
     private String instanceReferenceField(String raw) {
+        String key = fieldKey(raw);
+        return key == null || plan.getWeakFields().contains(key) ? null : key;
+    }
+
+    private String fieldKey(String raw) {
+        if (raw == null) return null;
+        String key = fieldKeys.computeIfAbsent(raw, r -> {
+            String resolved = resolvedReferenceField(r);
+            return resolved == null ? "" : resolved;
+        });
+        return key.isEmpty() ? null : key;
+    }
+
+    private String resolvedReferenceField(String raw) {
         if (raw == null) return null;
         int dot = raw.lastIndexOf('.');
         if (dot <= 0) return null;
@@ -735,6 +758,7 @@ final class RefCountPlanner {
             int[] c = counts.get(i);
             marked += c[0];
             weakStores += c[1];
+            borrowedLoads += c[3];
             if (c[2] > 0) pinned.add(functions.get(i));
         }
         return marked;
@@ -747,10 +771,17 @@ final class RefCountPlanner {
         Map<Integer, Integer> localHolds = new java.util.HashMap<>();
         for (BasicBlock block : f.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
-                Value res = inst.getResult();
-                if (inst.getOpcode() == Opcode.GET_FIELD && isWeakReferent(extractFieldName(inst))) {
+                if (inst.getOpcode() == Opcode.GET_FIELD && isWeakField(extractFieldName(inst))) {
                     inst.setRcWeak(true);
                 }
+                if (markStore(inst, weak)) marked++;
+            }
+        }
+        Set<Instruction> borrowed = borrowedLoads(f);
+        for (BasicBlock block : f.getBlocks()) {
+            for (Instruction inst : block.getInstructions()) {
+                Value res = inst.getResult();
+                if (borrowed.contains(inst)) continue;
                 if (inst.getOpcode() == Opcode.STORE) {
                     Value stored = inst.getOperands().isEmpty() ? null : inst.getOperands().getFirst();
                     if (inst.getLocalIndex() >= 0 && isReference(stored) && maybeCounted(stored)) {
@@ -774,11 +805,10 @@ final class RefCountPlanner {
                 if (countsClosures && res != null && LlvmUtil.isLambdaCreation(inst)) {
                     inst.setRcBirthDrop(true);
                 }
-                if (markStore(inst, weak)) marked++;
             }
         }
         f.setRcHolds(next);
-        return new int[]{marked, weak[0], next};
+        return new int[]{marked, weak[0], next, borrowed.size()};
     }
 
     private boolean markStore(Instruction inst, int[] weak) {
@@ -793,7 +823,7 @@ final class RefCountPlanner {
                     return true;
                 }
                 String raw = extractFieldName(inst);
-                if (isWeakReferent(raw)) {
+                if (isWeakField(raw)) {
                     inst.setRcWeak(true);
                     weak[0]++;
                     return false;
@@ -850,5 +880,357 @@ final class RefCountPlanner {
         if (v == null || v.getType() == null) return false;
         Type t = v.getType();
         return t.isReference() || t.isArray() || t.isNull() || t.isUnknown();
+    }
+
+    private boolean isWeakField(String raw) {
+        if (isWeakReferent(raw)) return true;
+        String key = fieldKey(raw);
+        return key != null && plan.getWeakFields().contains(key);
+    }
+
+    private record Use(BasicBlock block, int index, Instruction inst) {}
+
+    private Set<Instruction> borrowedLoads(Function f) {
+        Map<Value, List<Use>> uses = new IdentityHashMap<>();
+        for (BasicBlock b : f.getBlocks()) {
+            List<Instruction> insts = b.getInstructions();
+            for (int i = 0; i < insts.size(); i++) {
+                Instruction inst = insts.get(i);
+                for (Value v : inst.getOperands()) {
+                    if (v instanceof Temporary) uses.computeIfAbsent(v, k -> new ArrayList<>()).add(new Use(b, i, inst));
+                }
+            }
+            Value tv = terminatorValue(b.getTerminator());
+            if (tv instanceof Temporary) uses.computeIfAbsent(tv, k -> new ArrayList<>()).add(new Use(b, insts.size(), null));
+        }
+        Map<Instruction, Integer> windows = new IdentityHashMap<>();
+        for (BasicBlock b : f.getBlocks()) {
+            List<Instruction> insts = b.getInstructions();
+            for (int i = 0; i < insts.size(); i++) {
+                Instruction inst = insts.get(i);
+                if (!isBorrowCandidate(inst)) continue;
+                List<Use> us = uses.getOrDefault(inst.getResult(), List.of());
+                int last = i;
+                boolean ok = true;
+                for (Use u : us) {
+                    if (u.block() != b || u.index() <= i) {
+                        ok = false;
+                        break;
+                    }
+                    last = Math.max(last, u.index());
+                }
+                if (!ok) continue;
+                boolean stable = isFinalFieldLoad(inst);
+                if (!stable) {
+                    if (!threadConfined(inst.getOperands().getFirst())) continue;
+                    if (!quietWindow(insts, i, last, inst)) continue;
+                }
+                windows.put(inst, last);
+            }
+        }
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (Iterator<Map.Entry<Instruction, Integer>> it = windows.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<Instruction, Integer> e = it.next();
+                if (!ownerProtected(e.getKey().getOperands().getFirst(), e.getValue(), windows)) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+        }
+        return windows.keySet();
+    }
+
+    private static Value terminatorValue(Terminator t) {
+        if (t instanceof ReturnTerminator r) return r.getValue();
+        if (t instanceof ThrowTerminator th) return th.getException();
+        if (t instanceof CondBranchTerminator c) return c.getCondition();
+        return null;
+    }
+
+    private boolean isBorrowCandidate(Instruction inst) {
+        if (inst.isRcWeak() || inst.isRcManagedArray() || !isReference(inst.getResult())) return false;
+        List<Value> ops = inst.getOperands();
+        return switch (inst.getOpcode()) {
+            case GET_FIELD -> ops.size() >= 2 && !(ops.get(1) instanceof Constant c && c.getType() == Type.INT)
+                && fieldKey(extractFieldName(inst)) != null;
+            case ALOAD -> ops.size() >= 2;
+            default -> false;
+        };
+    }
+
+    private boolean isFinalFieldLoad(Instruction inst) {
+        if (inst.getOpcode() != Opcode.GET_FIELD) return false;
+        String key = fieldKey(extractFieldName(inst));
+        if (key == null) return false;
+        int dot = key.lastIndexOf('.');
+        FieldNode field = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+        return field != null && (field.getAccess() & Opcodes.ACC_FINAL) != 0 && (field.getAccess() & Opcodes.ACC_STATIC) == 0;
+    }
+
+    private boolean threadConfined(Value owner) {
+        PointsToSet pts = alias.getPointsTo(owner);
+        if (pts == null || pts.isEmpty() || pts.containsUnknown()) return false;
+        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+            EscapeStatus status = escape.getSiteStatus(AllocationSite.byId(pts.id(c)));
+            if (status != EscapeStatus.STACK && status != EscapeStatus.HEAP && status != EscapeStatus.RETURN) return false;
+        }
+        return true;
+    }
+
+    private boolean quietWindow(List<Instruction> insts, int def, int last, Instruction load) {
+        int end = Math.min(last, insts.size() - 1);
+        for (int k = def + 1; k <= end; k++) {
+            Instruction x = insts.get(k);
+            switch (x.getOpcode()) {
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL, INVOKEDYNAMIC,
+                     MONITOR_ENTER, MONITOR_EXIT, FREE -> {
+                    return false;
+                }
+                case PUT_FIELD -> {
+                    if (x.isRcStore() && load.getOpcode() == Opcode.GET_FIELD && mayOverwrite(x, load)) return false;
+                }
+                case ASTORE -> {
+                    if (x.isRcStore() && load.getOpcode() == Opcode.ALOAD
+                            && mayAlias(x.getOperands().getFirst(), load.getOperands().getFirst())) return false;
+                }
+                default -> { }
+            }
+        }
+        return true;
+    }
+
+    private boolean mayOverwrite(Instruction put, Instruction load) {
+        List<Value> ops = put.getOperands();
+        if (ops.size() >= 2 && ops.get(1) instanceof Constant c && c.getType() == Type.INT) return true;
+        String a = fieldKey(extractFieldName(put));
+        String b = fieldKey(extractFieldName(load));
+        if (a == null || b == null) return true;
+        return a.equals(b) && mayAlias(ops.getFirst(), load.getOperands().getFirst());
+    }
+
+    private boolean mayAlias(Value a, Value b) {
+        PointsToSet pa = alias.getPointsTo(a);
+        PointsToSet pb = alias.getPointsTo(b);
+        if (pa == null || pb == null || pa.isEmpty() || pb.isEmpty() || pa.containsUnknown() || pb.containsUnknown()) return true;
+        return pa.intersects(pb);
+    }
+
+    private boolean ownerProtected(Value owner, int last, Map<Instruction, Integer> windows) {
+        if (owner instanceof Parameter) return true;
+        if (owner instanceof Constant) return true;
+        if (!(owner instanceof Temporary t)) return false;
+        Instruction def = t.getDefiningInstruction();
+        if (def == null) return false;
+        Integer window = windows.get(def);
+        if (window != null) return window >= last;
+        if (def.isStackAllocated()) return true;
+        if (def.getOpcode() == Opcode.STORE) return false;
+        Value res = def.getResult();
+        return isReference(res) && (def.isRcManagedArray() || def.isRcWeak() || maybeCounted(res));
+    }
+
+    private static final String RAW_OFFSET = "";
+
+    private void inferBackEdges() {
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() != null) functions.add(f);
+        }
+        List<Map<String, List<PointsToSet[]>>> parts = LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            Map<String, List<PointsToSet[]>> part = new HashMap<>();
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.getOpcode() != Opcode.PUT_FIELD) continue;
+                    List<Value> ops = inst.getOperands();
+                    if (ops.size() < 3 || !isReference(ops.get(2))) continue;
+                    PointsToSet receiver = alias.getPointsTo(ops.getFirst());
+                    if (ops.get(1) instanceof Constant c && c.getType() == Type.INT) {
+                        part.computeIfAbsent(RAW_OFFSET, k -> new ArrayList<>()).add(new PointsToSet[]{receiver, null});
+                        continue;
+                    }
+                    String key = fieldKey(extractFieldName(inst));
+                    if (key == null) continue;
+                    Value value = ops.get(2);
+                    if (value instanceof Constant k && k.getValue() == null) continue;
+                    part.computeIfAbsent(key, k -> new ArrayList<>()).add(new PointsToSet[]{receiver, alias.getPointsTo(value)});
+                }
+            }
+            return part;
+        });
+        Map<String, List<PointsToSet[]>> stores = new HashMap<>();
+        for (Map<String, List<PointsToSet[]>> part : parts) {
+            part.forEach((k, v) -> stores.computeIfAbsent(k, x -> new ArrayList<>()).addAll(v));
+        }
+        BitSet rawWritten = new BitSet();
+        for (PointsToSet[] store : stores.getOrDefault(RAW_OFFSET, List.of())) {
+            if (store[0] == null || store[0].containsUnknown()) return;
+            addAll(rawWritten, store[0]);
+        }
+        stores.remove(RAW_OFFSET);
+        List<String> candidates = new ArrayList<>();
+        for (Map.Entry<String, List<PointsToSet[]>> e : stores.entrySet()) {
+            if (backEdgeCandidate(e.getKey(), e.getValue(), rawWritten)) candidates.add(e.getKey());
+        }
+        Collections.sort(candidates);
+        if (candidates.isEmpty()) return;
+        OwnershipGraph ownership = OwnershipGraph.build(alias.getGraph(), AllocationSite.count(),
+            AllocationSite.UNKNOWN.getId(), this::fieldKey, this::isWeakReferent, scheduler);
+        System.out.println(ownership.summary());
+        List<Map<Integer, BitSet>> goalList = LlvmUtil.parallelMapOrdered(candidates, scheduler,
+            key -> ownershipGoals(stores.get(key)));
+        Map<String, Map<Integer, BitSet>> goals = new HashMap<>();
+        for (int i = 0; i < candidates.size(); i++) goals.put(candidates.get(i), goalList.get(i));
+        Set<String> weak = new LinkedHashSet<>();
+        List<String> pending = candidates;
+        int window = pending.size();
+        int speculation = Math.max(1, Runtime.getRuntime().availableProcessors() * 2);
+        while (!pending.isEmpty()) {
+            BitSet base = ownership.labelsOf(weak);
+            List<String> batch = pending.subList(0, Math.min(window, pending.size()));
+            List<OwnershipGraph.Result> results = LlvmUtil.parallelMapOrdered(batch, scheduler, key -> {
+                BitSet excluded = (BitSet) base.clone();
+                ownership.addLabel(excluded, key);
+                return ownership.evaluate(goals.get(key), excluded);
+            });
+            BitSet accepted = new BitSet();
+            boolean ordered = true;
+            List<String> rest = new ArrayList<>();
+            for (int i = 0; i < batch.size(); i++) {
+                OwnershipGraph.Result r = results.get(i);
+                if (!r.owned()) continue;
+                String key = batch.get(i);
+                if (ordered && !r.traversed().intersects(accepted)) {
+                    weak.add(key);
+                    ownership.addLabel(accepted, key);
+                } else {
+                    ordered = false;
+                    rest.add(key);
+                }
+            }
+            rest.addAll(pending.subList(batch.size(), pending.size()));
+            pending = rest;
+            window = ordered ? Math.max(speculation, window * 2) : Math.max(speculation, accepted.cardinality() * 2);
+        }
+        while (!weak.isEmpty()) {
+            List<String> current = new ArrayList<>(weak);
+            BitSet all = ownership.labelsOf(weak);
+            List<OwnershipGraph.Result> results = LlvmUtil.parallelMapOrdered(current, scheduler,
+                key -> ownership.evaluate(goals.get(key), all));
+            BitSet removed = new BitSet();
+            boolean ordered = true;
+            boolean changed = false;
+            for (int i = 0; i < current.size() && ordered; i++) {
+                OwnershipGraph.Result r = results.get(i);
+                if (r.owned()) continue;
+                if (r.blocked().intersects(removed)) {
+                    ordered = false;
+                    continue;
+                }
+                String key = current.get(i);
+                weak.remove(key);
+                ownership.addLabel(removed, key);
+                changed = true;
+            }
+            if (!changed) break;
+        }
+        plan.getWeakFields().addAll(weak);
+        for (String key : weak) System.out.println("RefCount: weak back-edge " + key);
+    }
+
+    private boolean backEdgeCandidate(String key, List<PointsToSet[]> stores, BitSet rawWritten) {
+        int dot = key.lastIndexOf('.');
+        FieldNode field = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+        if (field == null || (field.getAccess() & (Opcodes.ACC_STATIC | Opcodes.ACC_VOLATILE)) != 0) return false;
+        ClassNode owner = resolver.getClassNode(field.getOwner());
+        if (owner == null || owner.isExternal()) return false;
+        for (PointsToSet[] store : stores) {
+            if (!allCountedObjects(store[0]) || !allCountedObjects(store[1])) return false;
+            for (long c = store[0].cursor(); store[0].has(c); c = store[0].next(c)) {
+                if (rawWritten.get(store[0].id(c))) return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean allCountedObjects(PointsToSet pts) {
+        if (pts == null || pts.isEmpty() || pts.containsUnknown()) return false;
+        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+            int id = pts.id(c);
+            Type t = AllocationSite.byId(id).getType();
+            if (t != null && t.isNull()) continue;
+            if (!counted.get(id) || !isCountedType(t)) return false;
+        }
+        return true;
+    }
+
+    private Map<Integer, BitSet> ownershipGoals(List<PointsToSet[]> stores) {
+        Map<Integer, BitSet> goals = new HashMap<>();
+        for (PointsToSet[] store : stores) {
+            for (long t = store[1].cursor(); store[1].has(t); t = store[1].next(t)) {
+                int target = store[1].id(t);
+                Type tt = AllocationSite.byId(target).getType();
+                if (tt != null && tt.isNull()) continue;
+                addAll(goals.computeIfAbsent(target, k -> new BitSet()), store[0]);
+            }
+        }
+        return goals;
+    }
+
+    private void trackCyclicArrays(int n) {
+        if (plan.getCyclicClasses().isEmpty()) return;
+        Set<String> supers = new HashSet<>();
+        for (String cls : plan.getCyclicClasses()) supers.addAll(ancestors(cls));
+        supers.add("java/lang/Cloneable");
+        supers.add("java/io/Serializable");
+        plan.getTrackedSupertypes().addAll(supers);
+        Set<String> arrays = new HashSet<>();
+        for (String s : supers) arrays.add("[L" + s + ";");
+        for (String d : new ArrayList<>(arrays)) arrays.add("[" + d);
+        plan.getTrackedArrays().addAll(arrays);
+        for (int id = 0; id < n; id++) {
+            String desc = siteArrayDescriptor(AllocationSite.byId(id).getType());
+            if (desc != null && arrays.contains(desc)) counted.set(id);
+        }
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() != null) functions.add(f);
+        }
+        LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.getOpcode() != Opcode.NEW_ARRAY || inst.getResult() == null || inst.isStackAllocated()) continue;
+                    String desc = siteArrayDescriptor(inst.getResult().getType());
+                    if (desc != null && arrays.contains(desc)) inst.setRcManagedArray(true);
+                }
+            }
+            return null;
+        });
+    }
+
+    private static String siteArrayDescriptor(Type t) {
+        if (t == null) return null;
+        if (t.isArray()) return arrayDescriptor(t);
+        if (t.isReference() && t.getClassName() != null && t.getClassName().startsWith("[")) return t.getClassName();
+        return null;
+    }
+
+    private void collectTrackedHolders() {
+        for (String cls : plan.getCyclicClasses()) {
+            Set<String> seen = new HashSet<>();
+            for (String c = cls; c != null && seen.add(c); ) {
+                ClassNode node = resolver.getClassNode(c);
+                if (node == null || node.isExternal()) break;
+                if (node.getFields() != null) {
+                    for (FieldNode f : node.getFields()) {
+                        if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                        String key = instanceReferenceField(c + "." + f.getName());
+                        if (key != null) plan.getCountedFields().computeIfAbsent(cls, k -> new HashSet<>()).add(key);
+                    }
+                }
+                c = node.getSuperName();
+            }
+        }
     }
 }

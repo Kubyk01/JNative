@@ -122,7 +122,8 @@ void* __jnative_fn_java_net_Inet6AddressImpl_lookupAllHostAddr__Ljava_lang_Strin
             continue;
         }
         slots[i] = make_inet_address(bytes, java_family, host);
-        __jnative_rc_inc(slots[i++]);
+        __jnative_ref_acquire(array, slots[i]);
+        i++;
     }
 
     freeaddrinfo(res);
