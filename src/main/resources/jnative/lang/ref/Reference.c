@@ -26,7 +26,7 @@ void __jnative_fn_java_lang_ref_Reference_clear0___V(void* this_ref) {
         __jnative_throw_null_pointer_exception();
         return;
     }
-    __jnative_weak_store(__jnative_referent_slot(this_ref), NULL);
+    __jnative_referent_store(this_ref, NULL);
 }
 
 int32_t __jnative_fn_java_lang_ref_Reference_hasReferencePendingList___Z(void) {

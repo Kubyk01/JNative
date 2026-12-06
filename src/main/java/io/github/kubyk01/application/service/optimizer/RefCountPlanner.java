@@ -75,10 +75,14 @@ final class RefCountPlanner {
     private boolean countsClosures;
     private final Map<String, String> fieldKeys = new java.util.concurrent.ConcurrentHashMap<>();
     private int borrowedLoads;
+    private final Set<String> trackedHolderFields = new HashSet<>();
+    private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
                     EscapeAnalysisResult escape, Scheduler scheduler,
-                    BiPredicate<AllocationSite, DestructionPoint> canPlaceHeapDestructor) {
+                    BiPredicate<AllocationSite, DestructionPoint> canPlaceHeapDestructor,
+                    io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo) {
+        this.reflectInfo = reflectInfo;
         this.module = module;
         this.scheduler = scheduler;
         this.resolver = resolver;
@@ -174,6 +178,7 @@ final class RefCountPlanner {
         inferBackEdges();
         plan.getCyclicClasses().addAll(fieldGraphCyclicClasses());
         trackCyclicArrays(n);
+        markCyclicAllocations(n);
         collectArrayTypes();
         collectHolders(n);
         collectTrackedHolders();
@@ -583,6 +588,8 @@ final class RefCountPlanner {
 
     private boolean maybeCounted(Value v) {
         if (v == null) return false;
+        Type declared = v.getType();
+        if (declared != null && declared.isArray() && maybeCountedType(declared)) return true;
         PointsToSet pts = alias.getPointsTo(v);
         if (holdsCounted(pts)) return true;
         return (pts.isEmpty() || pts.containsUnknown()) && maybeCountedType(v.getType());
@@ -828,6 +835,11 @@ final class RefCountPlanner {
                     weak[0]++;
                     return false;
                 }
+                String holderKey = fieldKey(raw);
+                if (holderKey != null && trackedHolderFields.contains(holderKey)) {
+                    inst.setRcStore(true);
+                    return true;
+                }
                 PointsToSet old = alias.getFieldPointsToForSites(alias.getPointsTo(ops.getFirst()), raw);
                 Type type = fieldType(raw);
                 if (!maybeCounted(ops.get(2)) && !maybeCountedContents(old, type)
@@ -837,6 +849,10 @@ final class RefCountPlanner {
             }
             case ASTORE -> {
                 if (ops.size() < 3 || !isReference(ops.get(2))) return false;
+                if (maybeCounted(ops.getFirst())) {
+                    inst.setRcStore(true);
+                    return true;
+                }
                 PointsToSet old = alias.getFieldPointsToForSites(alias.getPointsTo(ops.getFirst()), PointsToGraph.ARRAY_ELEMENT_FIELD);
                 Type arr = ops.getFirst().getType();
                 Type element = arr != null && arr.isArray() ? arr.getElementType() : null;
@@ -1075,6 +1091,9 @@ final class RefCountPlanner {
         }
         Collections.sort(candidates);
         if (candidates.isEmpty()) return;
+        candidates = new WeakFieldSafety(new ArrayList<>(module.getFunctions()), alias, this::fieldKey,
+            this::isWeakReferent, this::ancestors, reflectInfo, scheduler).filter(stores, candidates);
+        if (candidates.isEmpty()) return;
         OwnershipGraph ownership = OwnershipGraph.build(alias.getGraph(), AllocationSite.count(),
             AllocationSite.UNKNOWN.getId(), this::fieldKey, this::isWeakReferent, scheduler);
         System.out.println(ownership.summary());
@@ -1178,6 +1197,51 @@ final class RefCountPlanner {
         return goals;
     }
 
+    private void markCyclicAllocations(int n) {
+        if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
+        BitSet cyclic = OwnershipGraph.cyclicSites(alias.getGraph(), n, scheduler);
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() != null) functions.add(f);
+        }
+        List<int[]> counts = LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            int marked = 0;
+            int total = 0;
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    Opcode op = inst.getOpcode();
+                    if (op != Opcode.NEW && op != Opcode.NEW_ARRAY && op != Opcode.MULTI_NEW_ARRAY
+                            && op != Opcode.INVOKEDYNAMIC) continue;
+                    if (inst.getResult() == null) continue;
+                    total++;
+                    PointsToSet pts = alias.getPointsTo(inst.getResult());
+                    boolean mark = pts == null || pts.isEmpty() || pts.containsUnknown();
+                    if (!mark) {
+                        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                            if (cyclic.get(pts.id(c))) {
+                                mark = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (mark) {
+                        inst.setRcCyclic(true);
+                        marked++;
+                    }
+                }
+            }
+            return new int[]{marked, total};
+        });
+        int marked = 0;
+        int total = 0;
+        for (int[] c : counts) {
+            marked += c[0];
+            total += c[1];
+        }
+        System.out.println("RefCount: " + cyclic.cardinality() + " cyclic allocation site(s) of " + n
+            + ", " + marked + " of " + total + " allocation(s) tracked by the cycle collector");
+    }
+
     private void trackCyclicArrays(int n) {
         if (plan.getCyclicClasses().isEmpty()) return;
         Set<String> supers = new HashSet<>();
@@ -1190,8 +1254,9 @@ final class RefCountPlanner {
         for (String d : new ArrayList<>(arrays)) arrays.add("[" + d);
         plan.getTrackedArrays().addAll(arrays);
         for (int id = 0; id < n; id++) {
-            String desc = siteArrayDescriptor(AllocationSite.byId(id).getType());
-            if (desc != null && arrays.contains(desc)) counted.set(id);
+            Type type = AllocationSite.byId(id).getType();
+            String desc = siteArrayDescriptor(type);
+            if (desc != null ? arrays.contains(desc) : unknownReferenceArray(type)) counted.set(id);
         }
         List<Function> functions = new ArrayList<>();
         for (Function f : module.getFunctions()) {
@@ -1207,6 +1272,12 @@ final class RefCountPlanner {
             }
             return null;
         });
+    }
+
+    private static boolean unknownReferenceArray(Type t) {
+        if (t == null || !t.isArray()) return false;
+        Type e = t.getElementType();
+        return e == null || e.isUnknown() || (e.isArray() && unknownReferenceArray(e));
     }
 
     private static String siteArrayDescriptor(Type t) {
@@ -1226,7 +1297,10 @@ final class RefCountPlanner {
                     for (FieldNode f : node.getFields()) {
                         if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
                         String key = instanceReferenceField(c + "." + f.getName());
-                        if (key != null) plan.getCountedFields().computeIfAbsent(cls, k -> new HashSet<>()).add(key);
+                        if (key != null) {
+                            plan.getCountedFields().computeIfAbsent(cls, k -> new HashSet<>()).add(key);
+                            trackedHolderFields.add(key);
+                        }
                     }
                 }
                 c = node.getSuperName();

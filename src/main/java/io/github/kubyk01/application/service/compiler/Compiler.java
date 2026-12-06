@@ -280,6 +280,7 @@ public class Compiler implements CompilerPort {
                     .toLowerCase(Locale.ROOT).contains("-msvc");
 
             linkCmd.add("-g");
+            linkCmd.addAll(extraFlags("JNATIVE_EXTRA_LDFLAGS"));
 
             if (msvcLinker) {
                 if (!isAvailable("lld-link")) {
@@ -1375,6 +1376,7 @@ public class Compiler implements CompilerPort {
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
         } else {
+            command.addAll(extraFlags("JNATIVE_EXTRA_CFLAGS"));
             command.add("-I" + includeDir.toString());
             Path portability = includeDir.resolve("jnative_portability");
             if (Files.isDirectory(portability)) {
@@ -1632,6 +1634,7 @@ public class Compiler implements CompilerPort {
                 || g.startsWith("__jnative_rcweak_")
                 || g.startsWith("__jnative_arb_")
                 || g.startsWith("__jnative_arbarray_")
+                || g.startsWith("__jnative_arbslot_")
                 || g.startsWith("__jnative_rcarray_")) {
                 exports.add(g);
             }
@@ -2199,5 +2202,11 @@ public class Compiler implements CompilerPort {
             }
         }
         return sb.toString();
+    }
+
+    private static List<String> extraFlags(String variable) {
+        String value = System.getenv(variable);
+        if (value == null || value.isBlank()) return List.of();
+        return List.of(value.trim().split("\\s+"));
     }
 }

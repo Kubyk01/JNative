@@ -76,7 +76,7 @@ public class DestructorInserter {
 
     public void insert() {
         refCounts = new RefCountPlanner(module, resolver, aliasResult, lifetimeResult, escapeResult, scheduler,
-                this::destroysAt);
+                this::destroysAt, reflectInfo);
         refCounts.compute();
         this.allocatedTypes = collectAllocatedTypes();
         log.debug("DestructorInserter: {} distinct allocated type(s)",

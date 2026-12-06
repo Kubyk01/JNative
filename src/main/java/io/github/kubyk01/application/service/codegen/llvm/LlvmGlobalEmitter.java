@@ -2115,7 +2115,10 @@ public class LlvmGlobalEmitter {
     private List<FieldNode> collectInstanceFields(ClassNode cls) {
         List<FieldNode> result = collectDeclaredInstanceFields(cls);
         RefCountPlan plan = module.getRefCountPlan();
-        if (plan != null && plan.declaresCount(cls.getName())) result.add(countField(cls.getName()));
+        if (plan != null && plan.declaresCount(cls.getName())) {
+            result.add(countField(cls.getName()));
+            if (hasArbSlot(plan, cls.getName())) result.add(arbField(cls.getName()));
+        }
         return result;
     }
 
@@ -2139,6 +2142,25 @@ public class LlvmGlobalEmitter {
     }
 
     private final Map<String, FieldNode> countFields = new ConcurrentHashMap<>();
+    private final Map<String, FieldNode> arbFields = new ConcurrentHashMap<>();
+
+    private static boolean hasArbSlot(RefCountPlan plan, String cls) {
+        return plan.declaresCount(cls) && plan.isCounted(cls) && plan.getCyclicClasses().contains(cls);
+    }
+
+    private FieldNode arbField(String owner) {
+        return arbFields.computeIfAbsent(owner, o -> {
+            FieldNode f = FieldNode.builder()
+                .name(RefCountPlan.ARB_FIELD)
+                .descriptor("J")
+                .type(Type.LONG)
+                .access(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC)
+                .owner(o)
+                .build();
+            phantomNodes.add(f);
+            return f;
+        });
+    }
 
     private FieldNode countField(String owner) {
         return countFields.computeIfAbsent(owner, o -> {
@@ -2192,6 +2214,11 @@ public class LlvmGlobalEmitter {
             if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
             String sym = "__jnative_arb_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
+            if (hasArbSlot(plan, cls)) {
+                String slot = "__jnative_arbslot_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(slot, k -> new ArrayList<>())
+                    .add("@" + slot + " = constant i32 " + getFieldOffset(cls, RefCountPlan.ARB_FIELD));
+            }
         }
         for (String desc : plan.getTrackedArrays()) {
             String sym = "__jnative_arbarray_" + RefCountPlan.symbolName(desc);

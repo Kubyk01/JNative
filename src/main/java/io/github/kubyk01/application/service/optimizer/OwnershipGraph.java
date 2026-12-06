@@ -247,6 +247,101 @@ final class OwnershipGraph {
         return new OwnershipGraph(n, total, comp, edgeStart, edgeLabel, edgeArray, arrays, labels, summary);
     }
 
+    static BitSet cyclicSites(PointsToGraph graph, int n, Scheduler scheduler) {
+        ConcurrentHashMap<PointsToSet, Integer> setIds = new ConcurrentHashMap<>();
+        AtomicInteger setCount = new AtomicInteger();
+        int[][] rawSet = new int[n][];
+        int[] none = new int[0];
+        forRanges(n, scheduler, (lo, hi) -> {
+            for (int s = lo; s < hi; s++) {
+                FieldCell[] cells = graph.fieldCells(s);
+                int[] set = new int[cells.length];
+                int k = 0;
+                for (FieldCell cell : cells) {
+                    PointsToSet pts = cell.get();
+                    if (pts == null || pts.isEmpty()) continue;
+                    set[k++] = setIds.computeIfAbsent(pts, x -> setCount.getAndIncrement());
+                }
+                rawSet[s] = k == 0 ? none : Arrays.copyOf(set, k);
+            }
+        });
+        int setTotal = setCount.get();
+        PointsToSet[] setById = new PointsToSet[setTotal];
+        setIds.forEach((k, v) -> setById[v] = k);
+        setIds.clear();
+        int[][] rawTargets = new int[setTotal][];
+        forRanges(setTotal, scheduler, (lo, hi) -> {
+            for (int a = lo; a < hi; a++) {
+                PointsToSet pts = setById[a];
+                int count = 0;
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                    int id = pts.id(c);
+                    if (id >= 0 && id < n) count++;
+                }
+                int[] targets = new int[count];
+                int k = 0;
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                    int id = pts.id(c);
+                    if (id >= 0 && id < n) targets[k++] = id;
+                }
+                rawTargets[a] = targets;
+                setById[a] = null;
+            }
+        });
+        int total = n + setTotal;
+        int[] outStart = new int[total + 1];
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) outStart[v + 1] = v < n ? rawSet[v].length : rawTargets[v - n].length;
+        });
+        prefix(outStart);
+        int[] out = new int[outStart[total]];
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) {
+                int p = outStart[v];
+                if (v < n) {
+                    for (int a : rawSet[v]) out[p++] = n + a;
+                } else {
+                    for (int x : rawTargets[v - n]) out[p++] = x;
+                }
+            }
+        });
+        AtomicIntegerArray inCount = new AtomicIntegerArray(total);
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) {
+                for (int e = outStart[v]; e < outStart[v + 1]; e++) inCount.incrementAndGet(out[e]);
+            }
+        });
+        int[] inStart = new int[total + 1];
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) inStart[v + 1] = inCount.get(v);
+        });
+        prefix(inStart);
+        AtomicIntegerArray cursor = new AtomicIntegerArray(total);
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) cursor.set(v, inStart[v]);
+        });
+        int[] in = new int[inStart[total]];
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) {
+                for (int e = outStart[v]; e < outStart[v + 1]; e++) in[cursor.getAndIncrement(out[e])] = v;
+            }
+        });
+        Scc scc = new Scc(total, outStart, out, inStart, in, scheduler);
+        int[] all = scc.run();
+        AtomicIntegerArray size = new AtomicIntegerArray(scc.ids.get());
+        forRanges(total, scheduler, (lo, hi) -> {
+            for (int v = lo; v < hi; v++) size.incrementAndGet(all[v]);
+        });
+        List<BitSet> parts = mapRanges(n, scheduler, (lo, hi) -> {
+            BitSet part = new BitSet();
+            for (int s = lo; s < hi; s++) if (size.get(all[s]) > 1) part.set(s);
+            return part;
+        });
+        BitSet cyclic = new BitSet(n);
+        for (BitSet part : parts) cyclic.or(part);
+        return cyclic;
+    }
+
     Result evaluate(Map<Integer, BitSet> goals, BitSet excluded) {
         BitSet traversed = new BitSet();
         BitSet blocked = new BitSet();

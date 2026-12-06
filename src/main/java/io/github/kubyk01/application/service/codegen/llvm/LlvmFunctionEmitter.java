@@ -1280,7 +1280,10 @@ public class LlvmFunctionEmitter {
                         .append(" to ").append(fieldLlvm).append("*\n");
                 boolean volatileField = globalEmitter.isVolatileField(owner, fieldName);
                 if (volatileField) sb.append("  fence release\n");
-                if (inst.isRcWeak()) {
+                if (inst.isRcWeak() && "referent".equals(fieldName) && "java/lang/ref/Reference".equals(owner)) {
+                    sb.append("  call void @__jnative_referent_store(i8* ").append(baseI8)
+                            .append(", i8* ").append(rhsConverted).append(")\n");
+                } else if (inst.isRcWeak()) {
                     sb.append("  call void @__jnative_weak_store(i8** ").append(ptrCast)
                             .append(", i8* ").append(rhsConverted).append(")\n");
                 } else if (inst.isRcStore() && "i8*".equals(fieldLlvm)) {
@@ -2375,6 +2378,7 @@ public class LlvmFunctionEmitter {
                             .append(cleanup).append(" to i8**\n");
                     sb.append("  call void @__jnative_rc_stack_push(i8* ").append(i8Ptr)
                             .append(", i8** ").append(cleanupPtr).append(")\n");
+                    if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(i8Ptr).append(")\n");
                     break;
                 }
 
@@ -2434,6 +2438,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  store i8* ").append(vtablePtr).append(", i8** ")
                             .append(objPtrCast).append("\n");
                 }
+                if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(allocReg).append(")\n");
                 break;
             }
 
@@ -2456,6 +2461,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_new_array(")
                             .append("i8* bitcast (%ReflectionClass* ").append(arrClassRef).append(" to i8*), i32 ")
                             .append(sizeRef).append(", i32 ").append(elemSize).append(", i8** ").append(hold).append(")\n");
+                    if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(resultName).append(")\n");
                     break;
                 }
 
@@ -3466,6 +3472,7 @@ public class LlvmFunctionEmitter {
                 .append("* ").append(objPtr).append(" to i8**\n");
         sb.append("  store i8* ").append(vtablePtr).append(", i8** ")
                 .append(objVtableSlot).append("\n");
+        if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(alloc).append(")\n");
 
         int[] offsets = LlvmGlobalEmitter.lambdaCaptureOffsets(capturedTypes);
         boolean countCaptures = globalEmitter.countsLambdaCaptures();

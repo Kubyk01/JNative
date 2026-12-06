@@ -350,7 +350,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         memcpy((char*)clone + tail, (char*)obj + tail, (size_t)size - tail);
         void** dest = (void**)((char*)clone + offset);
         *dest = NULL;
-        __jnative_weak_store(dest, value);
+        __jnative_referent_store(clone, value);
     } else {
         memcpy(clone, obj, (size_t)size);
     }

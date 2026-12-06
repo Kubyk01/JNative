@@ -964,6 +964,10 @@ extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
+extern int32_t __jnative_rc_native_enter(void);
+extern void    __jnative_referent_store(void* ref, void* value);
+extern int32_t __jnative_referent_is_soft(void* ref);
+extern void    __jnative_rc_native_exit(int32_t depth, void* ret);
 extern void*   __jnative_rc_load(void** addr, void** hold);
 extern void*   __jnative_rc_load_ret(void** addr);
 extern void    __jnative_rc_store(void** addr, void* value, void* self);
@@ -1374,6 +1378,9 @@ static inline void* jnative_lookup_class_vtable(ReflectionClass* cls)
 
 /* ---- Object allocation ---------------------------------------------- */
 
+extern void __jnative_native_born(void* obj);
+extern void __jnative_rc_conservative(void* obj);
+
 static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
                                                   size_t min_size)
 {
@@ -1392,6 +1399,8 @@ static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
         return NULL;
     }
     *(void**)obj = vt;
+    __jnative_rc_conservative(obj);
+    __jnative_native_born(obj);
     return obj;
 }
 
@@ -1440,6 +1449,7 @@ static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
     *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
     *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      = elem_size;
     __jnative_array_born(arr);
+    __jnative_native_born(arr);
     return arr;
 }
 

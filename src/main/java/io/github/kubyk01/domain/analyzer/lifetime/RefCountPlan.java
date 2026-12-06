@@ -12,6 +12,7 @@ import java.util.Set;
 public final class RefCountPlan {
 
     public static final String COUNT_FIELD = "$jnrc";
+    public static final String ARB_FIELD = "$jnarb";
 
     private final Set<String> countedClasses = new LinkedHashSet<>();
     private final Set<String> countDeclarers = new HashSet<>();

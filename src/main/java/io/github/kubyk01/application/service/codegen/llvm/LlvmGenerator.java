@@ -400,6 +400,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     String body = unit.body() != null ? unit.body() : readSpool(unit.spool());
                     if (unit.spool() != null) Files.deleteIfExists(unit.spool());
                     String externs = buildExterns(body, knownGlobals, module);
+                    String[] wrapped = wrapNativeCalls(body, externs);
+                    body = wrapped[0];
+                    externs = wrapped[1];
                     String prelude = buildFilteredPrelude(body, externs, preludeDefs, preludeKeys);
                     writeLl(outputDir.resolve(unit.name()), prelude, externs, body);
                     return unit.name();
@@ -429,6 +432,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             try {
                 String body = readClassBodies(unit.bodies());
                 String externs = buildExterns(body, knownGlobals, module);
+                String[] wrapped = wrapNativeCalls(body, externs);
+                body = wrapped[0];
+                externs = wrapped[1];
                 String prelude = buildFilteredPrelude(body, externs, preludeDefs, preludeKeys);
                 Path out = outputDir.resolve(unit.name() + ".ll");
                 if (out.getParent() != null) Files.createDirectories(out.getParent());
@@ -978,6 +984,123 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
         } }
         return sb.toString();
+    }
+
+    private static final String NATIVE_PREFIX = "__jnative_fn_";
+    private static final String NATIVE_WRAP_PREFIX = "__jnrc_fn_";
+
+    private static String[] wrapNativeCalls(String body, String externs) {
+        Map<String, String[]> sigs = new HashMap<>();
+        for (String line : externs.split("\n")) {
+            String l = line.trim();
+            String head = l.startsWith("declare ") ? "declare " : l.startsWith("define weak ") ? "define weak " : null;
+            if (head == null) continue;
+            int at = l.indexOf(" @" + NATIVE_PREFIX);
+            if (at < 0) continue;
+            int open = l.indexOf('(', at);
+            if (open < 0) continue;
+            int close = matchingParen(l, open);
+            if (close < 0) continue;
+            String params = l.substring(open + 1, close);
+            if (params.contains("...")) continue;
+            sigs.put(l.substring(at + 2, open), new String[]{l.substring(head.length(), at).trim(), params});
+        }
+        if (sigs.isEmpty()) return new String[]{body, externs};
+        StringBuilder out = new StringBuilder(body.length() + 64);
+        java.util.TreeSet<String> used = new java.util.TreeSet<>();
+        int n = body.length();
+        int i = 0;
+        while (i < n) {
+            int at = body.indexOf('@', i);
+            if (at < 0) {
+                out.append(body, i, n);
+                break;
+            }
+            out.append(body, i, at + 1);
+            int j = at + 1;
+            while (j < n && isSymbolChar(body.charAt(j))) j++;
+            String name = body.substring(at + 1, j);
+            if (sigs.containsKey(name)) {
+                out.append(NATIVE_WRAP_PREFIX).append(name, NATIVE_PREFIX.length(), name.length());
+                used.add(name);
+            } else {
+                out.append(name);
+            }
+            i = j;
+        }
+        if (used.isEmpty()) return new String[]{body, externs};
+        StringBuilder wrappers = new StringBuilder(externs);
+        for (String name : used) {
+            String[] sig = sigs.get(name);
+            String ret = sig[0];
+            List<String> types = splitTopLevel(sig[1]);
+            StringBuilder formals = new StringBuilder();
+            StringBuilder actuals = new StringBuilder();
+            for (int k = 0; k < types.size(); k++) {
+                if (k > 0) {
+                    formals.append(", ");
+                    actuals.append(", ");
+                }
+                String ty = types.get(k);
+                int sp = ty.indexOf(' ');
+                if (sp > 0 && !ty.startsWith("{") && !ty.startsWith("<") && !ty.startsWith("[")) ty = ty.substring(0, sp);
+                formals.append(ty).append(" %a").append(k);
+                actuals.append(ty).append(" %a").append(k);
+            }
+            String wrapped = NATIVE_WRAP_PREFIX + name.substring(NATIVE_PREFIX.length());
+            wrappers.append("define linkonce_odr hidden ").append(ret).append(" @").append(wrapped)
+                .append("(").append(formals).append(") {\n");
+            wrappers.append("  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
+            boolean isVoid = "void".equals(ret);
+            wrappers.append("  ").append(isVoid ? "" : "%jn_r = ").append("call ").append(ret).append(" @").append(name)
+                .append("(").append(actuals).append(")\n");
+            String retRef = "null";
+            if (!isVoid && ret.endsWith("*")) {
+                if ("i8*".equals(ret)) {
+                    retRef = "%jn_r";
+                } else {
+                    wrappers.append("  %jn_rp = bitcast ").append(ret).append(" %jn_r to i8*\n");
+                    retRef = "%jn_rp";
+                }
+            }
+            wrappers.append("  call void @__jnative_rc_native_exit(i32 %jn_nf, i8* ").append(retRef).append(")\n");
+            wrappers.append(isVoid ? "  ret void\n" : "  ret " + ret + " %jn_r\n").append("}\n");
+        }
+        return new String[]{out.toString(), wrappers.toString()};
+    }
+
+    private static boolean isSymbolChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '$' || c == '-';
+    }
+
+    private static int matchingParen(String s, int open) {
+        int depth = 0;
+        for (int k = open; k < s.length(); k++) {
+            char c = s.charAt(k);
+            if (c == '(') depth++;
+            else if (c == ')' && --depth == 0) return k;
+        }
+        return -1;
+    }
+
+    private static List<String> splitTopLevel(String s) {
+        List<String> out = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int k = 0; k < s.length(); k++) {
+            char c = s.charAt(k);
+            if (c == '(' || c == '[' || c == '{' || c == '<') depth++;
+            else if (c == ')' || c == ']' || c == '}' || c == '>') depth--;
+            else if (c == ',' && depth == 0) {
+                String part = s.substring(start, k).trim();
+                if (!part.isEmpty()) out.add(part);
+                start = k + 1;
+            }
+        }
+        String last = s.substring(start).trim();
+        if (!last.isEmpty()) out.add(last);
+        return out;
     }
 
     /** Unique {@code @symbol} names in the text, sorted. */
