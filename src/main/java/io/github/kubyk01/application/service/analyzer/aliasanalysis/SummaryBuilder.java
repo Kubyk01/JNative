@@ -1,5 +1,7 @@
 package io.github.kubyk01.application.service.analyzer.aliasanalysis;
 
+import io.github.kubyk01.application.service.analyzer.ssa.GraphUtils;
+
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FunctionSummary;
 import io.github.kubyk01.domain.ir.BasicBlock;
@@ -16,13 +18,11 @@ import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.scheduler.Scheduler;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -179,11 +179,16 @@ public class SummaryBuilder {
         int totalProcessed = 0;
         for (int lv = 0; lv <= maxLevel; lv++) {
             List<Integer> counts = LlvmUtil.parallelMapOrdered(
-                singlesByLevel.get(lv), scheduler, s -> processSCC(sccs.get(s), callers));
+                singlesByLevel.get(lv), scheduler, s -> processSCC(sccs.get(s), callers, false));
             for (int c : counts) totalProcessed += c;
+            List<Integer> small = new ArrayList<>();
             for (int s : groupsByLevel.get(lv)) {
-                totalProcessed += processSCC(sccs.get(s), callers);
+                if (sccs.get(s).size() >= PARALLEL_SCC_SIZE) totalProcessed += processSCC(sccs.get(s), callers, true);
+                else small.add(s);
             }
+            List<Integer> smallCounts = LlvmUtil.parallelMapOrdered(
+                small, scheduler, s -> processSCC(sccs.get(s), callers, false));
+            for (int c : smallCounts) totalProcessed += c;
         }
 
         System.out.println("SummaryBuilder: converged after " + sccs.size()
@@ -205,7 +210,9 @@ public class SummaryBuilder {
      *
      * @return the number of {@link #analyzeFunction} invocations performed.
      */
-    private int processSCC(List<Function> scc, Map<String, Set<Function>> callers) {
+    private static final int PARALLEL_SCC_SIZE = 64;
+
+    private int processSCC(List<Function> scc, Map<String, Set<Function>> callers, boolean innerParallel) {
         if (scc.isEmpty()) {
             return 0;
         }
@@ -273,8 +280,13 @@ public class SummaryBuilder {
             pending.clear();
             totalProcessed += batch.size();
 
-            List<FunctionSummary> fresh = LlvmUtil.parallelMapOrdered(
-                batch, scheduler, this::analyzeFunction);
+            List<FunctionSummary> fresh;
+            if (innerParallel) {
+                fresh = LlvmUtil.parallelMapOrdered(batch, scheduler, this::analyzeFunction);
+            } else {
+                fresh = new ArrayList<>(batch.size());
+                for (Function f : batch) fresh.add(analyzeFunction(f));
+            }
             // parallelMapOrdered already validates the result size.
 
             // ---- Sequential commit with monotone merge --------------------
@@ -330,25 +342,9 @@ public class SummaryBuilder {
     // =====================================================================
 
     /**
-     * One level of the explicit DFS stack used in place of the call stack.
-     * The iterator field holds the position within the current node's
-     * successor list so that a resumed frame picks up exactly where it left
-     * off.
-     */
-    private static final class SCCFrame {
-        final Function node;
-        Iterator<Function> iter;
-
-        SCCFrame(Function node) {
-            this.node = node;
-        }
-    }
-
-    /**
      * Tarjan's strongly-connected-components algorithm in its iterative
-     * form. The recursion is emulated with an explicit {@link Deque} of
-     * {@link SCCFrame}s so that call graphs deeper than the JVM's default
-     * call stack do not overflow — a full JDK dependency graph routinely
+     * form over int adjacency arrays so that call graphs deeper than the
+     * JVM's default call stack do not overflow — a full JDK dependency graph routinely
      * exceeds 10&nbsp;000 frames of depth.
      *
      * <p>The output order is the reverse topological order of the
@@ -359,78 +355,35 @@ public class SummaryBuilder {
      */
     private List<List<Function>> computeSCCs(List<Function> functions,
                                              Map<Function, List<Function>> callees) {
-        Map<Function, Integer> index = new HashMap<>(functions.size() * 2);
-        Map<Function, Integer> lowlink = new HashMap<>(functions.size() * 2);
-        Deque<Function> sccStack = new ArrayDeque<>();
-        Set<Function> onStack = new HashSet<>();
-        List<List<Function>> sccs = new ArrayList<>();
-        int[] counter = {0};
-
-        {
-            for (int jnIdx7 = 0; jnIdx7 < functions.size(); jnIdx7++) { Function start = ((List<? extends Function>) functions).get(jnIdx7);
-            if (index.containsKey(start)) {
-                continue;
+        List<Function> nodes = new ArrayList<>(functions.size());
+        Map<Function, Integer> ids = new IdentityHashMap<>(functions.size() * 2);
+        for (Function f : functions) {
+            if (ids.putIfAbsent(f, nodes.size()) == null) nodes.add(f);
+        }
+        int roots = nodes.size();
+        List<int[]> adjList = new ArrayList<>(roots);
+        for (int i = 0; i < nodes.size(); i++) {
+            List<Function> out = callees.getOrDefault(nodes.get(i), Collections.emptyList());
+            int[] e = new int[out.size()];
+            for (int k = 0; k < e.length; k++) {
+                Function w = out.get(k);
+                Integer id = ids.get(w);
+                if (id == null) {
+                    id = nodes.size();
+                    ids.put(w, id);
+                    nodes.add(w);
+                }
+                e[k] = id;
             }
-
-            Deque<SCCFrame> dfsStack = new ArrayDeque<>();
-            dfsStack.push(new SCCFrame(start));
-
-            while (!dfsStack.isEmpty()) {
-                SCCFrame frame = dfsStack.peek();
-                Function v = frame.node;
-
-                if (frame.iter == null) {
-                    // First visit: assign the pre-order index and lowlink,
-                    // push onto the SCC stack, and start walking successors.
-                    index.put(v, counter[0]);
-                    lowlink.put(v, counter[0]);
-                    counter[0]++;
-                    sccStack.push(v);
-                    onStack.add(v);
-                    frame.iter = callees.getOrDefault(v, Collections.emptyList())
-                        .iterator();
-                }
-
-                boolean descended = false;
-                while (frame.iter.hasNext()) {
-                    Function w = frame.iter.next();
-                    if (!index.containsKey(w)) {
-                        dfsStack.push(new SCCFrame(w));
-                        descended = true;
-                        break;
-                    }
-                    if (onStack.contains(w)) {
-                        int newLow = Math.min(lowlink.get(v), index.get(w));
-                        lowlink.put(v, newLow);
-                    }
-                }
-                if (descended) {
-                    continue;
-                }
-
-                // All successors visited: finish v. Propagate its lowlink
-                // up to the parent frame, then check whether v is the root
-                // of a new SCC.
-                dfsStack.pop();
-                if (!dfsStack.isEmpty()) {
-                    Function parent = dfsStack.peek().node;
-                    int newLow = Math.min(lowlink.get(parent), lowlink.get(v));
-                    lowlink.put(parent, newLow);
-                }
-
-                if (lowlink.get(v).equals(index.get(v))) {
-                    List<Function> scc = new ArrayList<>();
-                    Function w;
-                    do {
-                        w = sccStack.pop();
-                        onStack.remove(w);
-                        scc.add(w);
-                    } while (w != v);
-                    sccs.add(scc);
-                }
-            }
-        } }
-
+            adjList.add(e);
+        }
+        List<int[]> raw = GraphUtils.tarjan(adjList.toArray(new int[0][]), roots);
+        List<List<Function>> sccs = new ArrayList<>(raw.size());
+        for (int[] c : raw) {
+            List<Function> scc = new ArrayList<>(c.length);
+            for (int v : c) scc.add(nodes.get(v));
+            sccs.add(scc);
+        }
         return sccs;
     }
 

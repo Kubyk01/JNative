@@ -2419,7 +2419,7 @@ public class LlvmFunctionEmitter {
 
                 String allocReg = newAux("alloc");
                 sb.append("  ").append(allocReg)
-                        .append(" = call i8* @calloc(i64 1, i64 ").append(sizeReg).append(")\n");
+                        .append(" = call i8* @__jnative_obj_alloc(i64 ").append(sizeReg).append(")\n");
 
                 sb.append("  ").append(resultName).append(" = bitcast i8* ").append(allocReg)
                         .append(" to ").append(structType).append("*\n");
@@ -2499,7 +2499,7 @@ public class LlvmFunctionEmitter {
                             .append(", i64 ").append(ownerSize).append("\n");
                 } else {
                     sb.append("  ").append(allocReg)
-                            .append(" = call i8* @calloc(i64 1, i64 ")
+                            .append(" = call i8* @__jnative_obj_alloc(i64 ")
                             .append(allocSize).append(")\n");
                 }
 
@@ -3455,7 +3455,7 @@ public class LlvmFunctionEmitter {
                 .append(structName).append("* ").append(gepReg).append(" to i64\n");
 
         String alloc = newAux("lambda_alloc");
-        sb.append("  ").append(alloc).append(" = call i8* @calloc(i64 1, i64 ")
+        sb.append("  ").append(alloc).append(" = call i8* @__jnative_obj_alloc(i64 ")
                 .append(sizeReg).append(")\n");
 
         String objPtr = Objects.requireNonNullElseGet(resultName, () -> newAux("lambda_obj"));

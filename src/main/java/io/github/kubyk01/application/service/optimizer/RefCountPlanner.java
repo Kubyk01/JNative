@@ -759,23 +759,23 @@ final class RefCountPlanner {
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() != null) functions.add(f);
         }
+        List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
+        writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
         List<int[]> counts = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStores);
         int marked = 0;
         for (int i = 0; i < functions.size(); i++) {
             int[] c = counts.get(i);
-            marked += c[0];
-            weakStores += c[1];
+            marked += stores.get(i)[0];
+            weakStores += stores.get(i)[1];
             borrowedLoads += c[3];
             if (c[2] > 0) pinned.add(functions.get(i));
         }
         return marked;
     }
 
-    private int[] markFunctionStores(Function f) {
+    private int[] markFunctionStoreFlags(Function f) {
         int marked = 0;
         int[] weak = new int[1];
-        int next = 0;
-        Map<Integer, Integer> localHolds = new java.util.HashMap<>();
         for (BasicBlock block : f.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
                 if (inst.getOpcode() == Opcode.GET_FIELD && isWeakField(extractFieldName(inst))) {
@@ -784,6 +784,12 @@ final class RefCountPlanner {
                 if (markStore(inst, weak)) marked++;
             }
         }
+        return new int[]{marked, weak[0]};
+    }
+
+    private int[] markFunctionStores(Function f) {
+        int next = 0;
+        Map<Integer, Integer> localHolds = new java.util.HashMap<>();
         Set<Instruction> borrowed = borrowedLoads(f);
         for (BasicBlock block : f.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
@@ -815,7 +821,7 @@ final class RefCountPlanner {
             }
         }
         f.setRcHolds(next);
-        return new int[]{marked, weak[0], next, borrowed.size()};
+        return new int[]{0, 0, next, borrowed.size()};
     }
 
     private boolean markStore(Instruction inst, int[] weak) {
@@ -1000,8 +1006,12 @@ final class RefCountPlanner {
         for (int k = def + 1; k <= end; k++) {
             Instruction x = insts.get(k);
             switch (x.getOpcode()) {
-                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL, INVOKEDYNAMIC,
-                     MONITOR_ENTER, MONITOR_EXIT, FREE -> {
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> {
+                    boolean arrayLoad = load.getOpcode() == Opcode.ALOAD;
+                    String key = arrayLoad ? null : fieldKey(extractFieldName(load));
+                    if (writeSummary == null || writeSummary.mayWrite(x, key, arrayLoad)) return false;
+                }
+                case INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT, FREE -> {
                     return false;
                 }
                 case PUT_FIELD -> {
@@ -1048,6 +1058,7 @@ final class RefCountPlanner {
     }
 
     private static final String RAW_OFFSET = "";
+    private FieldWriteSummary writeSummary;
 
     private void inferBackEdges() {
         List<Function> functions = new ArrayList<>();

@@ -49,6 +49,7 @@ public class BytecodeToIr {
 
     /** Mangling of a Java method -> the C override that replaces it. */
     private final Map<String, NativeOverride> overrides = new HashMap<>();
+    private final Map<String, List<NativeOverride>> overridesByMember = new HashMap<>();
 
     public BytecodeToIr(DependencyResolver resolver,
                         ClassAnalysis reachability,
@@ -59,6 +60,9 @@ public class BytecodeToIr {
             for (int jnIdx1 = 0; jnIdx1 < nativeOverrides.size(); jnIdx1++) { NativeOverride o = ((List<? extends NativeOverride>) nativeOverrides).get(jnIdx1);
             overrides.put(mangledKey(o), o);
         } }
+        for (NativeOverride o : overrides.values()) {
+            overridesByMember.computeIfAbsent(o.getClassName() + '.' + o.getMethodName(), k -> new ArrayList<>()).add(o);
+        }
     }
 
     public void setScheduler(Scheduler scheduler) {
@@ -142,62 +146,79 @@ public class BytecodeToIr {
      */
     public void closeOverIrCallees() {
         Module module = builder.getModule();
-        var worklist = new java.util.ArrayDeque<>(module.getFunctions());
-        var processed = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        ThreadLocal<IrBuilder> builders = ThreadLocal.withInitial(() -> new IrBuilder(module));
+        int done = 0;
+        while (true) {
+            List<Function> frontier = new ArrayList<>();
+            List<Function> all = module.getFunctions();
+            int size = all.size();
+            for (int i = done; i < size; i++) {
+                Function f = all.get(i);
+                if (f.getEntryBlock() != null) frontier.add(f);
+            }
+            done = size;
+            if (frontier.isEmpty()) return;
 
-        while (!worklist.isEmpty()) {
-            Function func = worklist.poll();
-            if (!processed.add(func) || func.getEntryBlock() == null) continue;
-
-            for (BasicBlock block : func.getBlocks()) {
-                for (Instruction inst : block.getInstructions()) {
-                    Opcode op = inst.getOpcode();
-                    if (op != Opcode.CALL && op != Opcode.STATIC_CALL
-                        && op != Opcode.VIRTUAL_CALL && op != Opcode.INTERFACE_CALL
-                        && op != Opcode.SPECIAL_CALL) continue;
-
-                    String callee = extractCalleeName(inst);
-                    if (callee == null) continue;
-
-                    int dotIdx = callee.lastIndexOf('.');
-                    int parenIdx = callee.indexOf('(');
-                    if (dotIdx <= 0 || parenIdx <= dotIdx) continue;
-
-                    String owner = callee.substring(0, dotIdx);
-                    String methodPart = callee.substring(dotIdx + 1);
-                    int localParen = parenIdx - dotIdx - 1;
-                    String name = methodPart.substring(0, localParen);
-                    String desc = methodPart.substring(localParen);
-
-                    String mangled = LlvmRuntime.mangleMethod(owner, name, desc);
-                    if (isResolved(module.getFunction(mangled), mangled)) continue;
-
-                    ClassNode cn = resolver.getClassNode(owner);
-                    if (cn == null || cn.isExternal() || resolver.getClassBytes(owner) == null) {
-                        resolver.forceLoadSystemClass(owner);
-                        cn = resolver.getClassNode(owner);
-                    }
-                    if (cn == null || cn.isExternal()) continue;
-                    if (isResolved(module.getFunction(mangled), mangled)) continue;
-
-                    MethodReference ref = new MethodReference(owner, name, desc);
-
-                    NativeOverride match = findOverride(ref);
-                    if (match != null) {
-                        Function target = module.getFunction(match.getCFunctionName());
-                        if (target != null) module.registerAlias(mangled, target);
-                        continue;
-                    }
-
-                    int before = module.getFunctions().size();
-                    translateMethod(ref);
-                    int after = module.getFunctions().size();
-                    for (int i = before; i < after; i++) {
-                        Function f = module.getFunctions().get(i);
-                        if (f.getEntryBlock() != null && !processed.contains(f)) worklist.add(f);
+            List<List<MethodReference>> found = LlvmUtil.parallelMapOrdered(frontier, scheduler, func -> {
+                List<MethodReference> out = new ArrayList<>();
+                for (BasicBlock block : func.getBlocks()) {
+                    for (Instruction inst : block.getInstructions()) {
+                        Opcode op = inst.getOpcode();
+                        if (op != Opcode.CALL && op != Opcode.STATIC_CALL
+                            && op != Opcode.VIRTUAL_CALL && op != Opcode.INTERFACE_CALL
+                            && op != Opcode.SPECIAL_CALL) continue;
+                        String callee = extractCalleeName(inst);
+                        if (callee == null) continue;
+                        int dotIdx = callee.lastIndexOf('.');
+                        int parenIdx = callee.indexOf('(');
+                        if (dotIdx <= 0 || parenIdx <= dotIdx) continue;
+                        String owner = callee.substring(0, dotIdx);
+                        String methodPart = callee.substring(dotIdx + 1);
+                        int localParen = parenIdx - dotIdx - 1;
+                        String name = methodPart.substring(0, localParen);
+                        String desc = methodPart.substring(localParen);
+                        String mangled = LlvmRuntime.mangleMethod(owner, name, desc);
+                        if (isResolved(module.getFunction(mangled), mangled)) continue;
+                        out.add(new MethodReference(owner, name, desc));
                     }
                 }
+                return out;
+            });
+
+            Map<String, MethodReference> missing = new LinkedHashMap<>();
+            for (List<MethodReference> refs : found) {
+                for (MethodReference ref : refs) {
+                    missing.putIfAbsent(LlvmRuntime.mangleMethod(ref.getOwner(), ref.getName(), ref.getDescriptor()), ref);
+                }
             }
+
+            Map<String, List<MethodReference>> byOwner = new LinkedHashMap<>();
+            for (Map.Entry<String, MethodReference> e : missing.entrySet()) {
+                String mangled = e.getKey();
+                MethodReference ref = e.getValue();
+                String owner = ref.getOwner();
+                if (isResolved(module.getFunction(mangled), mangled)) continue;
+                ClassNode cn = resolver.getClassNode(owner);
+                if (cn == null || cn.isExternal() || resolver.getClassBytes(owner) == null) {
+                    resolver.forceLoadSystemClass(owner);
+                    cn = resolver.getClassNode(owner);
+                }
+                if (cn == null || cn.isExternal()) continue;
+                if (isResolved(module.getFunction(mangled), mangled)) continue;
+                NativeOverride match = findOverride(ref);
+                if (match != null) {
+                    Function target = module.getFunction(match.getCFunctionName());
+                    if (target != null) module.registerAlias(mangled, target);
+                    continue;
+                }
+                byOwner.computeIfAbsent(owner, k -> new ArrayList<>()).add(ref);
+            }
+            if (byOwner.isEmpty() && module.getFunctions().size() == done) return;
+
+            LlvmUtil.parallelMapOrdered(new ArrayList<>(byOwner.entrySet()), scheduler, e -> {
+                translateMethods(e.getKey(), e.getValue(), builders.get());
+                return null;
+            });
         }
     }
 
@@ -250,25 +271,29 @@ public class BytecodeToIr {
 
         closeOverIrCallees();
 
-        SSATransformer ssa = new SSATransformer();
+        List<Function> fresh = new ArrayList<>();
         List<? extends Function> jnLoop5 = builder.getModule().getFunctions();
         for (Function f : jnLoop5) {
             if (preexisting.contains(f.getName())) continue;
             if (f.getEntryBlock() == null) continue;
+            fresh.add(f);
+        }
+        LlvmUtil.parallelMapOrdered(fresh, scheduler, f -> {
             try {
-                ssa.transform(f);
+                new SSATransformer().transform(f);
             } catch (Exception e) {
                 log.warn("SSA transform failed for callee {} translated "
                         + "by closeOverIrCalleesWithSsa: {}",
                     f.getName(), e.getMessage());
             }
-        }
+            return null;
+        });
     }
 
     private NativeOverride findOverride(MethodReference ref) {
-        for (NativeOverride o : overrides.values()) {
-            if (!o.getClassName().equals(ref.getOwner()))       continue;
-            if (!o.getMethodName().equals(ref.getName()))       continue;
+        List<NativeOverride> candidates = overridesByMember.get(ref.getOwner() + '.' + ref.getName());
+        if (candidates == null) return null;
+        for (NativeOverride o : candidates) {
             if (o.getDescriptor() != null
                 && !LlvmRuntime.mangleMethod(ref.getOwner(), ref.getName(), o.getDescriptor())
                     .equals(LlvmRuntime.mangleMethod(ref.getOwner(), ref.getName(), ref.getDescriptor()))) continue;

@@ -509,6 +509,7 @@ struct JNativeVTable {
     void**           methods;
     JNativeIfaceMap* ifacemap;
     const char*      name;
+    void*            rc_cache;
 };
 
 /* ========================================================================
@@ -1380,6 +1381,8 @@ static inline void* jnative_lookup_class_vtable(ReflectionClass* cls)
 
 extern void __jnative_native_born(void* obj);
 extern void __jnative_rc_conservative(void* obj);
+extern void* __jnative_obj_alloc(size_t size);
+extern void __jnative_obj_free(void* p);
 
 static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
                                                   size_t min_size)
@@ -1390,12 +1393,12 @@ static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
     if (size < min_size) size = min_size;
     if (size < OBJECT_HEADER_SIZE) size = OBJECT_HEADER_SIZE;
 
-    void* obj = calloc(1, size);
+    void* obj = __jnative_obj_alloc(size);
     if (obj == NULL) return NULL;
 
     void* vt = jnative_lookup_class_vtable(cls);
     if (vt == NULL) {
-        free(obj);
+        __jnative_obj_free(obj);
         return NULL;
     }
     *(void**)obj = vt;
@@ -1442,7 +1445,7 @@ static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
 {
     if (length < 0) length = 0;
     size_t total = (size_t)JAVA_ARR_HDR + (size_t)length * (size_t)elem_size;
-    void* arr = calloc(1, total);
+    void* arr = __jnative_obj_alloc(total);
     if (arr == NULL) return NULL;
 
     *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET) = cls;

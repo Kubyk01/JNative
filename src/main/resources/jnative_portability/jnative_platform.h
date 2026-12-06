@@ -359,6 +359,24 @@ extern void* jn_dlsym_default;
 
 #endif
 
+#ifdef _WIN32
+static inline void* jn_vm_reserve(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+static inline int jn_vm_commit(void* p, size_t size) {
+    return VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+#else
+#include <sys/mman.h>
+static inline void* jn_vm_reserve(size_t size) {
+    void* p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static inline int jn_vm_commit(void* p, size_t size) {
+    return mprotect(p, size, PROT_READ | PROT_WRITE) == 0;
+}
+#endif
+
 #if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)
 static inline jn_thread_t jn_thread_none(void) {
     jn_thread_t t;

@@ -115,6 +115,7 @@ public class LlvmRuntime {
             declare void @__jnative_run_parallel(i8**, i32)
             declare i8* @malloc(i64)
             declare i8* @calloc(i64, i64)
+            declare i8* @__jnative_obj_alloc(i64)
             declare void @free(i8*)
             declare void @__jnative_free(i8*)
             declare void @__jnative_free_fast(i8*)
@@ -276,7 +277,7 @@ public class LlvmRuntime {
         return """
             %JNativeIfaceMapEntry = type { i32, i8** }
             %JNativeIfaceMap      = type { i32, %JNativeIfaceMapEntry* }
-            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8* }
+            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8* }
             """;
     }
 

@@ -1476,8 +1476,8 @@ public class LlvmGlobalEmitter {
             vtableNames.put(iface, vtableName);
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
-                .append(" = constant %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(" }\n");
+                .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
+                .append(ifaceNameRef).append(", i8* null }\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1598,11 +1598,12 @@ public class LlvmGlobalEmitter {
 
             String vtableName = "@vtable_" + LlvmTypeMapper.sanitizeIdentifier(className);
             String classNameRef = ensureStringConstantPtr(sb, className);
-            sb.append(vtableName).append(" = constant %JNativeVTable {\n")
+            sb.append(vtableName).append(" = global %JNativeVTable {\n")
                 .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                 .append(methodsName).append(" to i8**),\n")
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
-                .append("  i8* ").append(classNameRef).append("\n")
+                .append("  i8* ").append(classNameRef).append(",\n")
+                .append("  i8* null\n")
                 .append("}\n");
 
             vtableNames.put(className, vtableName);
@@ -2037,11 +2038,12 @@ public class LlvmGlobalEmitter {
 
             String vtableName = vtableNames.get(lambdaClassName);
             String lambdaNameRef = ensureStringConstantPtr(sb, lambdaClassName);
-            sb.append(vtableName).append(" = constant %JNativeVTable {\n")
+            sb.append(vtableName).append(" = global %JNativeVTable {\n")
                     .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                     .append(methodsName).append(" to i8**),\n")
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
-                    .append("  i8* ").append(lambdaNameRef).append("\n")
+                    .append("  i8* ").append(lambdaNameRef).append(",\n")
+                    .append("  i8* null\n")
                     .append("}\n");
 
             vtableLengths.put(lambdaClassName, methodLen);
@@ -5186,7 +5188,7 @@ public class LlvmGlobalEmitter {
 
         StringBuilder sb = new StringBuilder();
         sb.append("define i8* @").append(adaptorName).append("(i8** %args) {\n");
-        sb.append("  %obj = call i8* @calloc(i64 1, i64 ").append(objectSize).append(")\n");
+        sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
 
         String vtableName = getVtableName(className);
         if (vtableName != null) {

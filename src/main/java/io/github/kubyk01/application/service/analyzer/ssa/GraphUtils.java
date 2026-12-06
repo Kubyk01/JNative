@@ -60,4 +60,61 @@ public final class GraphUtils {
         }
         return result;
     }
+
+    public static List<int[]> tarjan(int[][] adj, int roots) {
+        int n = adj.length;
+        int[] index = new int[n];
+        Arrays.fill(index, -1);
+        int[] low = new int[n];
+        boolean[] on = new boolean[n];
+        int[] stack = new int[n];
+        int[] call = new int[n];
+        int[] pos = new int[n];
+        int sp = 0;
+        int counter = 0;
+        List<int[]> sccs = new ArrayList<>();
+        for (int r = 0; r < roots; r++) {
+            if (index[r] >= 0) continue;
+            int cp = 0;
+            index[r] = low[r] = counter++;
+            stack[sp++] = r;
+            on[r] = true;
+            call[cp] = r;
+            pos[cp++] = 0;
+            while (cp > 0) {
+                int u = call[cp - 1];
+                int[] e = adj[u];
+                if (pos[cp - 1] < e.length) {
+                    int w = e[pos[cp - 1]++];
+                    if (index[w] < 0) {
+                        index[w] = low[w] = counter++;
+                        stack[sp++] = w;
+                        on[w] = true;
+                        call[cp] = w;
+                        pos[cp++] = 0;
+                    } else if (on[w] && index[w] < low[u]) {
+                        low[u] = index[w];
+                    }
+                    continue;
+                }
+                cp--;
+                if (cp > 0) {
+                    int p = call[cp - 1];
+                    if (low[u] < low[p]) low[p] = low[u];
+                }
+                if (low[u] == index[u]) {
+                    int start = sp - 1;
+                    while (stack[start] != u) start--;
+                    int[] scc = new int[sp - start];
+                    for (int k = 0; k < scc.length; k++) {
+                        scc[k] = stack[sp - 1 - k];
+                        on[scc[k]] = false;
+                    }
+                    sp = start;
+                    sccs.add(scc);
+                }
+            }
+        }
+        return sccs;
+    }
 }

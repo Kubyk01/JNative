@@ -1,5 +1,6 @@
 package io.github.kubyk01.application.service.analyzer;
 
+import io.github.kubyk01.application.service.analyzer.ssa.GraphUtils;
 import io.github.kubyk01.domain.analyzer.reflection.ReflectInfo;
 
 import io.github.kubyk01.application.service.analyzer.aliasanalysis.AliasAnalyzer;
@@ -290,8 +291,6 @@ public class Analyzer {
         }
         IntArrayList[] edges = new IntArrayList[nodes.size()];
         for (int i = 0; i < edges.length; i++) edges[i] = new IntArrayList();
-        IntArrayList[] fieldWriters = new IntArrayList[g.fields().size()];
-        IntArrayList[] fieldReaders = new IntArrayList[g.fields().size()];
 
         boolean[] cut = new boolean[g.live().size()];
         List<Integer> roots = new ArrayList<>();
@@ -302,10 +301,17 @@ public class Analyzer {
             if (clinitNameToClassName.containsKey(name)) roots.add(idx);
         }
         InitFacts[] facts = closeOverInitializers(g, cut, roots);
-        for (int idx : roots) {
+        final int[] rootSelf = new int[roots.size()];
+        final long[][] rootWrites = new long[roots.size()][];
+        final long[][] readsOfNode = new long[nodes.size()][];
+        forEachIndexParallel(roots.size(), ri -> {
+            int idx = roots.get(ri);
             String className = clinitNameToClassName.get(g.live().get(idx).getName());
             int self = nodeId.get(className);
+            rootSelf[ri] = self;
             InitFacts f = facts[idx];
+            rootWrites[ri] = f.writes();
+            readsOfNode[self] = f.reads();
             IntArrayList out = edges[self];
             forEachBit(f.trig(), c -> {
                 int dep = graphClassToNode[c];
@@ -325,35 +331,34 @@ public class Analyzer {
                 Integer nested = nodeId.get(clinitNameToClassName.get(g.live().get(n).getName()));
                 if (nested != null && nested != self) out.add(nested);
             }
-            forEachBit(f.writes(), fld -> {
-                if (fieldWriters[fld] == null) fieldWriters[fld] = new IntArrayList();
-                fieldWriters[fld].add(self);
-            });
-            forEachBit(f.reads(), fld -> {
-                if (fieldReaders[fld] == null) fieldReaders[fld] = new IntArrayList();
-                fieldReaders[fld].add(self);
-            });
-        }
+        });
 
         final int nodeWords = (nodes.size() + 63) >>> 6;
-        final long[][] writerMask = new long[fieldReaders.length][];
-        final IntArrayList[] readerFields = new IntArrayList[nodes.size()];
-        for (int fld = 0; fld < fieldReaders.length; fld++) {
-            if (fieldReaders[fld] == null || fieldWriters[fld] == null) continue;
-            long[] mask = new long[nodeWords];
-            IntArrayList writers = fieldWriters[fld];
-            for (int w = 0; w < writers.size(); w++) {
-                int writer = writers.get(w);
+        final int fieldCount = g.fields().size();
+        final long[][] writerMask = new long[fieldCount][];
+        forEachIndexParallel(fieldCount, fld -> {
+            int word = fld >>> 6;
+            long bit = 1L << fld;
+            long[] mask = null;
+            for (int ri = 0; ri < rootWrites.length; ri++) {
+                long[] writes = rootWrites[ri];
+                if (writes == null || word >= writes.length || (writes[word] & bit) == 0) continue;
+                if (mask == null) mask = new long[nodeWords];
+                int writer = rootSelf[ri];
                 mask[writer >>> 6] |= 1L << writer;
             }
             writerMask[fld] = mask;
-            IntArrayList readers = fieldReaders[fld];
-            for (int r = 0; r < readers.size(); r++) {
-                int reader = readers.get(r);
-                if (readerFields[reader] == null) readerFields[reader] = new IntArrayList();
-                readerFields[reader].add(fld);
-            }
-        }
+        });
+        final IntArrayList[] readerFields = new IntArrayList[nodes.size()];
+        forEachIndexParallel(nodes.size(), reader -> {
+            long[] reads = readsOfNode[reader];
+            if (reads == null) return;
+            IntArrayList fields = new IntArrayList();
+            forEachBit(reads, fld -> {
+                if (fld < fieldCount && writerMask[fld] != null) fields.add(fld);
+            });
+            if (!fields.isEmpty()) readerFields[reader] = fields;
+        });
         forEachIndexParallel(nodes.size(), reader -> {
             IntArrayList fields = readerFields[reader];
             if (fields == null) return;
@@ -1928,179 +1933,127 @@ public class Analyzer {
         return out.toArray();
     }
 
+    private record FnGraph(List<Function> nodes, Map<Function, Integer> ids, int roots, int[][] adj) {
+        static FnGraph of(List<Function> roots, Map<Function, Set<Function>> deps) {
+            List<Function> nodes = new ArrayList<>(roots.size());
+            Map<Function, Integer> ids = new IdentityHashMap<>(roots.size() * 2);
+            for (Function f : roots) {
+                if (ids.putIfAbsent(f, nodes.size()) == null) nodes.add(f);
+            }
+            int r = nodes.size();
+            List<int[]> adj = new ArrayList<>(r);
+            for (int i = 0; i < nodes.size(); i++) {
+                Set<Function> out = deps.get(nodes.get(i));
+                int[] e = new int[out == null ? 0 : out.size()];
+                if (out != null) {
+                    int k = 0;
+                    for (Function w : out) {
+                        Integer id = ids.get(w);
+                        if (id == null) {
+                            id = nodes.size();
+                            ids.put(w, id);
+                            nodes.add(w);
+                        }
+                        e[k++] = id;
+                    }
+                }
+                adj.add(e);
+            }
+            return new FnGraph(nodes, ids, r, adj.toArray(new int[0][]));
+        }
+
+        int[] sccOf(List<int[]> sccs) {
+            int[] sccOf = new int[nodes.size()];
+            for (int i = 0; i < sccs.size(); i++) {
+                for (int v : sccs.get(i)) sccOf[v] = i;
+            }
+            return sccOf;
+        }
+    }
+
     private static void computeClinitLevelsAndCyclic(
         List<Function> clinitOrder,
         Map<Function, Set<Function>> clinitDeps,
         Map<Function, Integer> outLevels,
         Set<Function> outCyclic) {
 
-        Map<Function, Integer> index   = new HashMap<>();
-        Map<Function, Integer> lowlink = new HashMap<>();
-        Deque<Function> stack   = new ArrayDeque<>();
-        Set<Function> onStack   = new HashSet<>();
-        List<List<Function>> sccs = new ArrayList<>();
-        int[] counter = {0};
-
-        for (Function c : clinitOrder) {
-            if (!index.containsKey(c)) {
-                strongConnect(c, clinitDeps, index, lowlink, stack, onStack, sccs, counter);
-            }
-        }
-
-        Map<Function, Integer> clinitToScc = new HashMap<>();
+        FnGraph g = FnGraph.of(clinitOrder, clinitDeps);
+        List<int[]> sccs = GraphUtils.tarjan(g.adj(), g.roots());
+        int[] sccOf = g.sccOf(sccs);
+        int[] level = new int[sccs.size()];
         for (int i = 0; i < sccs.size(); i++) {
-            for (Function f : sccs.get(i)) clinitToScc.put(f, i);
-        }
-
-        Map<Integer, Integer> sccLevels = new HashMap<>();
-        for (int i = 0; i < sccs.size(); i++) {
-            int level = 0;
-            List<? extends Function> jnLoop66 = sccs.get(i);
-            for (Function c : jnLoop66) {
-                Set<Function> deps = clinitDeps.get(c);
-                if (deps == null) continue;
-                for (Function d : deps) {
-                    Integer dScc = clinitToScc.get(d);
-                    if (dScc == null || dScc == i) continue;
-                    Integer dLevel = sccLevels.get(dScc);
-                    if (dLevel != null) level = Math.max(level, dLevel + 1);
+            int lv = 0;
+            for (int v : sccs.get(i)) {
+                for (int d : g.adj()[v]) {
+                    int ds = sccOf[d];
+                    if (ds < i && level[ds] + 1 > lv) lv = level[ds] + 1;
                 }
             }
-            sccLevels.put(i, level);
+            level[i] = lv;
         }
 
         for (Function c : clinitOrder) {
-            Integer scc = clinitToScc.get(c);
-            outLevels.put(c, scc != null ? sccLevels.getOrDefault(scc, 0) : 0);
+            outLevels.put(c, level[sccOf[g.ids().get(c)]]);
         }
-        for (List<Function> scc : sccs) {
-            if (scc.size() > 1) outCyclic.addAll(scc);
-        }
-    }
-
-    private static void strongConnect(Function v,
-                                      Map<Function, Set<Function>> deps,
-                                      Map<Function, Integer> index,
-                                      Map<Function, Integer> lowlink,
-                                      Deque<Function> stack,
-                                      Set<Function> onStack,
-                                      List<List<Function>> sccs,
-                                      int[] counter) {
-        Deque<Function> callStack = new ArrayDeque<>();
-        Deque<Iterator<Function>> iterStack = new ArrayDeque<>();
-        enterNode(v, deps, index, lowlink, stack, onStack, counter, callStack, iterStack);
-
-        while (!callStack.isEmpty()) {
-            Function u = callStack.peek();
-            Iterator<Function> it = iterStack.peek();
-            if (it.hasNext()) {
-                Function w = it.next();
-                if (!index.containsKey(w)) {
-                    enterNode(w, deps, index, lowlink, stack, onStack, counter, callStack, iterStack);
-                } else if (onStack.contains(w)) {
-                    lowlink.put(u, Math.min(lowlink.get(u), index.get(w)));
-                }
-                continue;
-            }
-
-            callStack.pop();
-            iterStack.pop();
-            if (lowlink.get(u).equals(index.get(u))) {
-                List<Function> scc = new ArrayList<>();
-                Function w;
-                do {
-                    w = stack.pop();
-                    onStack.remove(w);
-                    scc.add(w);
-                } while (w != u);
-                sccs.add(scc);
-            }
-            Function parent = callStack.peek();
-            if (parent != null) {
-                lowlink.put(parent, Math.min(lowlink.get(parent), lowlink.get(u)));
+        for (int[] scc : sccs) {
+            if (scc.length > 1) {
+                for (int v : scc) outCyclic.add(g.nodes().get(v));
             }
         }
-    }
-
-    private static void enterNode(Function v,
-                                  Map<Function, Set<Function>> deps,
-                                  Map<Function, Integer> index,
-                                  Map<Function, Integer> lowlink,
-                                  Deque<Function> stack,
-                                  Set<Function> onStack,
-                                  int[] counter,
-                                  Deque<Function> callStack,
-                                  Deque<Iterator<Function>> iterStack) {
-        int idx = counter[0]++;
-        index.put(v, idx);
-        lowlink.put(v, idx);
-        stack.push(v);
-        onStack.add(v);
-        Set<Function> successors = deps.get(v);
-        callStack.push(v);
-        iterStack.push(successors != null ? successors.iterator() : Collections.emptyIterator());
     }
 
     private static List<Function> tarjanLinearize(List<Function> nodes,
                                                   Map<Function, Set<Function>> deps,
                                                   Map<String, Integer> activationDepth) {
-        Map<Function, Integer> index   = new HashMap<>();
-        Map<Function, Integer> lowlink = new HashMap<>();
-        Deque<Function> stack = new ArrayDeque<>();
-        Set<Function> onStack = new HashSet<>();
-        List<List<Function>> sccs = new ArrayList<>();
-        int[] counter = {0};
-
-        for (Function node : nodes) {
-            if (!index.containsKey(node)) {
-                strongConnect(node, deps, index, lowlink, stack, onStack, sccs, counter);
-            }
+        FnGraph g = FnGraph.of(nodes, deps);
+        List<int[]> sccs = GraphUtils.tarjan(g.adj(), g.roots());
+        int[] sccOf = g.sccOf(sccs);
+        boolean[] visited = new boolean[g.nodes().size()];
+        int[] pos = new int[g.nodes().size()];
+        List<Function> result = new ArrayList<>(g.nodes().size());
+        for (int i = 0; i < sccs.size(); i++) {
+            orderScc(g, sccs.get(i), i, sccOf, visited, pos, activationDepth, result);
         }
-
-        List<Function> result = new ArrayList<>(nodes.size());
-        for (List<Function> scc : sccs) result.addAll(orderScc(scc, deps, activationDepth));
         return result;
     }
 
-    private static List<Function> orderScc(List<Function> scc,
-                                           Map<Function, Set<Function>> deps,
-                                           Map<String, Integer> activationDepth) {
-        if (scc.size() == 1) return scc;
-
-        Set<Function> members = new HashSet<>(scc);
-        Function entry = scc.getFirst();
-        for (Function candidate : scc) {
-            if (compareActivation(candidate, entry, activationDepth) < 0) entry = candidate;
+    private static void orderScc(FnGraph g, int[] scc, int id, int[] sccOf,
+                                 boolean[] visited, int[] pos,
+                                 Map<String, Integer> activationDepth,
+                                 List<Function> result) {
+        List<Function> nodes = g.nodes();
+        if (scc.length == 1) {
+            result.add(nodes.get(scc[0]));
+            return;
         }
-
-        List<Function> ordered = new ArrayList<>(scc.size());
-        Set<Function> visited = new HashSet<>();
-        Deque<Function> stack = new ArrayDeque<>();
-        stack.push(entry);
-        visited.add(entry);
-
-        while (!stack.isEmpty()) {
-            Function v = stack.peek();
+        int entry = scc[0];
+        for (int c : scc) {
+            if (compareActivation(nodes.get(c), nodes.get(entry), activationDepth) < 0) entry = c;
+        }
+        int[] stack = new int[scc.length];
+        int sp = 0;
+        stack[sp++] = entry;
+        visited[entry] = true;
+        while (sp > 0) {
+            int v = stack[sp - 1];
+            int[] e = g.adj()[v];
             boolean descended = false;
-            Set<Function> successors = deps.get(v);
-            if (successors != null) {
-                for (Function w : successors) {
-                    if (!members.contains(w) || !visited.add(w)) continue;
-                    stack.push(w);
-                    descended = true;
-                    break;
-                }
+            while (pos[v] < e.length) {
+                int w = e[pos[v]++];
+                if (sccOf[w] != id || visited[w]) continue;
+                stack[sp++] = w;
+                visited[w] = true;
+                descended = true;
+                break;
             }
             if (descended) continue;
-            stack.pop();
-            ordered.add(v);
+            sp--;
+            result.add(nodes.get(v));
         }
-
         List<Function> rest = new ArrayList<>();
-        for (Function f : scc) if (!visited.contains(f)) rest.add(f);
+        for (int c : scc) if (!visited[c]) rest.add(nodes.get(c));
         rest.sort(Comparator.comparing(Function::getName));
-        ordered.addAll(rest);
-        return ordered;
+        result.addAll(rest);
     }
 
     private static int compareActivation(Function a, Function b,

@@ -292,7 +292,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         uint64_t payload = (uint64_t)(uint32_t)length * (uint64_t)(uint32_t)elem_size;
         uint64_t total   = (uint64_t)JAVA_ARR_HDR + payload;
 
-        void *copy = malloc((size_t)total);
+        void *copy = __jnative_obj_alloc((size_t)total);
         if (!copy) {
             __jnative_throw_out_of_memory_error_ctx("Object.clone");
             return NULL;
@@ -327,7 +327,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         return NULL;
     }
 
-    void *clone = malloc((size_t)size);
+    void *clone = __jnative_obj_alloc((size_t)size);
     if (!clone) {
         __jnative_throw_out_of_memory_error_ctx("Object.clone");
         return NULL;
