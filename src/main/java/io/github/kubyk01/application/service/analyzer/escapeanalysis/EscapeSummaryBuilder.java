@@ -96,6 +96,15 @@ public class EscapeSummaryBuilder {
      * fixed point inside each component. See the class-level javadoc for
      * the full reasoning.</p>
      */
+    private static final int PARALLEL_SCC_SIZE = 64;
+
+    private record CallGraph(List<Function> fns, int[][] callees, int[] callerStart, int[] callers, int[] sccOf) {
+        boolean calls(int from, int to) {
+            for (int c : callees[from]) if (c == to) return true;
+            return false;
+        }
+    }
+
     public Map<String, EscapeSummary> build() {
         List<Function> live = new ArrayList<>();
         List<? extends Function> jnLoop1 = module.getFunctions();
@@ -106,63 +115,68 @@ public class EscapeSummaryBuilder {
 
         System.out.println("EscapeSummaryBuilder: building call graph for " + live.size() + " functions");
 
-        // ---- Call graph ------------------------------------------------
-        Map<String, Function> byName = new HashMap<>(live.size() * 2);
-        for (Function f : live) {
-            byName.put(f.getName(), f);
-        }
+        int n = live.size();
+        Map<String, Integer> idOf = new HashMap<>(n * 2);
+        for (int i = 0; i < n; i++) idOf.putIfAbsent(live.get(i).getName(), i);
 
-        Map<Function, List<Function>> callees = new HashMap<>(live.size() * 2);
-        Map<String, Set<Function>> callersOf = new HashMap<>(live.size() * 2);
-
-        List<List<String>> calleeKeys = LlvmUtil.parallelMapOrdered(live, scheduler, f -> {
-            Set<String> seen = new LinkedHashSet<>();
+        List<int[]> calleeIds = LlvmUtil.parallelMapOrdered(live, scheduler, f -> {
+            Set<String> seen = new HashSet<>();
             Set<String> dispatched = new HashSet<>();
+            BitSet hit = new BitSet();
+            int[] out = new int[8];
+            int k = 0;
             for (BasicBlock b : f.getBlocks()) {
                 for (Instruction inst : b.getInstructions()) {
                     String callee = extractCalleeName(inst);
                     if (callee == null) continue;
                     String calleeKey = canonicalCalleeKey(callee);
                     if (isLazyClinitWrapper(calleeKey)) continue;
-                    seen.add(calleeKey);
+                    List<String> keys = new ArrayList<>(1);
+                    if (seen.add(calleeKey)) keys.add(calleeKey);
                     Opcode op = inst.getOpcode();
                     if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
-                        for (String method : resolver.dispatchTargets(callee)) seen.add(canonicalCalleeKey(method));
+                        for (String method : resolver.dispatchTargets(callee)) {
+                            String mk = canonicalCalleeKey(method);
+                            if (seen.add(mk)) keys.add(mk);
+                        }
+                    }
+                    for (String key : keys) {
+                        Integer id = idOf.get(key);
+                        if (id == null || hit.get(id)) continue;
+                        hit.set(id);
+                        if (k == out.length) out = Arrays.copyOf(out, k * 2);
+                        out[k++] = id;
                     }
                 }
             }
-            return new ArrayList<>(seen);
+            return Arrays.copyOf(out, k);
         });
-        for (int i = 0; i < live.size(); i++) {
-            Function f = live.get(i);
-            List<Function> out = new ArrayList<>();
-            for (String calleeKey : calleeKeys.get(i)) {
-                Function calleeFunc = byName.get(calleeKey);
-                if (calleeFunc == null) continue;
-                out.add(calleeFunc);
-                callersOf.computeIfAbsent(calleeKey, k -> new HashSet<>(4)).add(f);
-            }
-            callees.put(f, out);
-        }
+        int[][] callees = calleeIds.toArray(new int[0][]);
+        calleeIds = null;
+        int[] callerStart = new int[n + 1];
+        for (int[] cs : callees) for (int c : cs) callerStart[c + 1]++;
+        for (int i = 0; i < n; i++) callerStart[i + 1] += callerStart[i];
+        int[] callers = new int[callerStart[n]];
+        int[] fill = Arrays.copyOf(callerStart, n);
+        for (int i = 0; i < n; i++) for (int c : callees[i]) callers[fill[c]++] = i;
 
         System.out.println("EscapeSummaryBuilder: computing strongly connected components");
-        List<List<Function>> sccs = computeSCCs(live, callees);
+        List<int[]> sccs = io.github.kubyk01.application.service.analyzer.ssa.GraphUtils.tarjan(callees, n);
+        int[] sccOf = new int[n];
+        for (int s = 0; s < sccs.size(); s++) for (int v : sccs.get(s)) sccOf[v] = s;
+        CallGraph g = new CallGraph(live, callees, callerStart, callers, sccOf);
 
-        Map<Function, Integer> sccOf = new HashMap<>(live.size() * 2);
-        for (int s = 0; s < sccs.size(); s++) {
-            for (Function f : sccs.get(s)) sccOf.put(f, s);
-        }
         int[] level = new int[sccs.size()];
         int maxLevel = 0;
         int maxSccSize = 0;
         for (int s = 0; s < sccs.size(); s++) {
-            List<Function> scc = sccs.get(s);
-            if (scc.size() > maxSccSize) maxSccSize = scc.size();
+            int[] scc = sccs.get(s);
+            if (scc.length > maxSccSize) maxSccSize = scc.length;
             int lv = 0;
-            for (Function f : scc) {
-                for (Function callee : callees.get(f)) {
-                    Integer cs = sccOf.get(callee);
-                    if (cs != null && cs != s) lv = Math.max(lv, level[cs] + 1);
+            for (int f : scc) {
+                for (int c : callees[f]) {
+                    int cs = sccOf[c];
+                    if (cs != s && level[cs] + 1 > lv) lv = level[cs] + 1;
                 }
             }
             level[s] = lv;
@@ -170,28 +184,29 @@ public class EscapeSummaryBuilder {
         }
         List<List<Integer>> singlesByLevel = new ArrayList<>(maxLevel + 1);
         List<List<Integer>> groupsByLevel = new ArrayList<>(maxLevel + 1);
+        List<List<Integer>> bigByLevel = new ArrayList<>(maxLevel + 1);
         for (int lv = 0; lv <= maxLevel; lv++) {
             singlesByLevel.add(new ArrayList<>());
             groupsByLevel.add(new ArrayList<>());
+            bigByLevel.add(new ArrayList<>());
         }
         for (int s = 0; s < sccs.size(); s++) {
-            (sccs.get(s).size() == 1 ? singlesByLevel : groupsByLevel).get(level[s]).add(s);
+            int size = sccs.get(s).length;
+            (size == 1 ? singlesByLevel : size >= PARALLEL_SCC_SIZE ? bigByLevel : groupsByLevel).get(level[s]).add(s);
         }
 
         System.out.println("EscapeSummaryBuilder: solving " + sccs.size() + " components, largest " + maxSccSize);
+        boolean[] queued = new boolean[n];
         int totalProcessed = 0;
         for (int lv = 0; lv <= maxLevel; lv++) {
             Map<String, EscapeSummary> levelDispatch = new ConcurrentHashMap<>();
+            List<Integer> small = new ArrayList<>(singlesByLevel.get(lv));
+            small.addAll(groupsByLevel.get(lv));
             List<Integer> counts = LlvmUtil.parallelMapOrdered(
-                    singlesByLevel.get(lv), scheduler, s -> processSCC(sccs.get(s), callersOf, true, levelDispatch));
+                    small, scheduler, s -> processSCC(g, s, sccs.get(s), queued, true, levelDispatch));
             for (int c : counts) totalProcessed += c;
-            List<Integer> groups = groupsByLevel.get(lv);
-            if (groups.size() == 1) {
-                totalProcessed += processSCC(sccs.get(groups.getFirst()), callersOf, false, levelDispatch);
-            } else {
-                List<Integer> groupCounts = LlvmUtil.parallelMapOrdered(
-                        groups, scheduler, s -> processSCC(sccs.get(s), callersOf, true, levelDispatch));
-                for (int c : groupCounts) totalProcessed += c;
+            for (int s : bigByLevel.get(lv)) {
+                totalProcessed += processSCC(g, s, sccs.get(s), queued, false, levelDispatch);
             }
         }
 
@@ -206,47 +221,50 @@ public class EscapeSummaryBuilder {
     //  Per-SCC fixed point
     // =====================================================================
 
-    private int processSCC(List<Function> scc, Map<String, Set<Function>> callersOf, boolean inline,
+    private int processSCC(CallGraph g, int s, int[] scc, boolean[] queued, boolean inline,
                            Map<String, EscapeSummary> levelDispatch) {
-        if (scc.isEmpty()) {
+        if (scc.length == 0) {
             return 0;
         }
 
-        Function first = scc.getFirst();
-        if (scc.size() == 1 && !callersOf.getOrDefault(first.getName(), Set.of()).contains(first)) {
-            EscapeSummary newSum = analyzeFunction(first, levelDispatch);
-            EscapeSummary oldSum = summaries.get(first.getName());
+        List<Function> fns = g.fns();
+        int first = scc[0];
+        if (scc.length == 1 && !g.calls(first, first)) {
+            Function f = fns.get(first);
+            EscapeSummary newSum = analyzeFunction(f, levelDispatch);
+            EscapeSummary oldSum = summaries.get(f.getName());
             if (oldSum != null) newSum.merge(oldSum);
             if (oldSum == null || !oldSum.equals(newSum)) {
-                summaries.put(first.getName(), newSum);
+                summaries.put(f.getName(), newSum);
             }
             return 1;
         }
 
-        Set<Function> sccSet = new HashSet<>(scc);
-        Deque<Function> pending = new ArrayDeque<>(scc);
-        Set<Function> queued = new HashSet<>(scc);
+        ArrayDeque<Integer> pending = new ArrayDeque<>(scc.length);
+        for (int v : scc) {
+            pending.addLast(v);
+            queued[v] = true;
+        }
         int totalProcessed = 0;
 
-        for (Function f : scc) {
-            summaries.putIfAbsent(f.getName(), EscapeSummary.builder().build());
+        for (int v : scc) {
+            summaries.putIfAbsent(fns.get(v).getName(), EscapeSummary.builder().build());
         }
 
-        // A changed summary requeues its callers. An unchanged batch can
-        // still leave other callers on the worklist.
         while (!pending.isEmpty()) {
             List<Function> batch = new ArrayList<>(Math.min(EVAL_BATCH_SIZE, pending.size()));
+            int[] batchIds = new int[Math.min(EVAL_BATCH_SIZE, pending.size())];
             while (!pending.isEmpty() && batch.size() < EVAL_BATCH_SIZE) {
-                Function f = pending.removeFirst();
-                queued.remove(f);
-                batch.add(f);
+                int v = pending.removeFirst();
+                queued[v] = false;
+                batchIds[batch.size()] = v;
+                batch.add(fns.get(v));
             }
-            if (scc.size() >= EVAL_BATCH_SIZE && (totalProcessed >>> 16) != ((totalProcessed + batch.size()) >>> 16)) {
+            if (scc.length >= EVAL_BATCH_SIZE && (totalProcessed >>> 16) != ((totalProcessed + batch.size()) >>> 16)) {
                 System.out.println("EscapeSummaryBuilder: " + (totalProcessed + batch.size())
-                        + " evaluations in component of " + scc.size() + " functions, " + pending.size() + " pending");
+                        + " evaluations in component of " + scc.length + " functions, " + pending.size() + " pending");
             }
             totalProcessed += batch.size();
-            // No member of this SCC commits a new summary until every batch reader returns.
             Map<String, EscapeSummary> dispatch = new ConcurrentHashMap<>();
 
             List<EscapeSummary> fresh;
@@ -268,104 +286,19 @@ public class EscapeSummaryBuilder {
 
                 if (oldSum == null || !oldSum.equals(newSum)) {
                     summaries.put(f.getName(), newSum);
-                    Set<Function> funcCallers = callersOf.get(f.getName());
-                    if (funcCallers != null) {
-                        for (Function caller : funcCallers) {
-                            if (sccSet.contains(caller) && queued.add(caller)) {
-                                pending.addLast(caller);
-                            }
+                    int v = batchIds[i];
+                    for (int k = g.callerStart()[v]; k < g.callerStart()[v + 1]; k++) {
+                        int caller = g.callers()[k];
+                        if (g.sccOf()[caller] == s && !queued[caller]) {
+                            queued[caller] = true;
+                            pending.addLast(caller);
                         }
                     }
                 }
             }
-
         }
 
         return totalProcessed;
-    }
-
-    // =====================================================================
-    //  Tarjan's SCC algorithm — iterative, to survive deep JDK hierarchies
-    // =====================================================================
-
-    private static final class SCCFrame {
-        final Function node;
-        Iterator<Function> iter;
-
-        SCCFrame(Function node) {
-            this.node = node;
-        }
-    }
-
-    private List<List<Function>> computeSCCs(List<Function> functions,
-                                             Map<Function, List<Function>> callees) {
-        Map<Function, Integer> index = new HashMap<>(functions.size() * 2);
-        Map<Function, Integer> lowlink = new HashMap<>(functions.size() * 2);
-        Deque<Function> sccStack = new ArrayDeque<>();
-        Set<Function> onStack = new HashSet<>();
-        List<List<Function>> sccs = new ArrayList<>();
-        int[] counter = {0};
-
-        for (Function start : functions) {
-            if (index.containsKey(start)) {
-                continue;
-            }
-
-            Deque<SCCFrame> dfsStack = new ArrayDeque<>();
-            dfsStack.push(new SCCFrame(start));
-
-            while (!dfsStack.isEmpty()) {
-                SCCFrame frame = dfsStack.peek();
-                Function v = frame.node;
-
-                if (frame.iter == null) {
-                    index.put(v, counter[0]);
-                    lowlink.put(v, counter[0]);
-                    counter[0]++;
-                    sccStack.push(v);
-                    onStack.add(v);
-                    frame.iter = callees.getOrDefault(v, Collections.emptyList())
-                            .iterator();
-                }
-
-                boolean descended = false;
-                while (frame.iter.hasNext()) {
-                    Function w = frame.iter.next();
-                    if (!index.containsKey(w)) {
-                        dfsStack.push(new SCCFrame(w));
-                        descended = true;
-                        break;
-                    }
-                    if (onStack.contains(w)) {
-                        int newLow = Math.min(lowlink.get(v), index.get(w));
-                        lowlink.put(v, newLow);
-                    }
-                }
-                if (descended) {
-                    continue;
-                }
-
-                dfsStack.pop();
-                if (!dfsStack.isEmpty()) {
-                    Function parent = dfsStack.peek().node;
-                    int newLow = Math.min(lowlink.get(parent), lowlink.get(v));
-                    lowlink.put(parent, newLow);
-                }
-
-                if (lowlink.get(v).equals(index.get(v))) {
-                    List<Function> scc = new ArrayList<>();
-                    Function w;
-                    do {
-                        w = sccStack.pop();
-                        onStack.remove(w);
-                        scc.add(w);
-                    } while (w != v);
-                    sccs.add(scc);
-                }
-            }
-        }
-
-        return sccs;
     }
 
     // =====================================================================

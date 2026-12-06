@@ -172,7 +172,7 @@ public class LlvmFunctionEmitter {
                 || funcName.endsWith(CLINIT_SUFFIX)) {
             signature.append(" noinline");
         }
-        signature.append(" {\n");
+        signature.append(" \"frame-pointer\"=\"all\" {\n");
 
         for (int i = 0; i < params.size(); i++) {
             valueMapper.setValue(params.get(i), "%param_" + i);

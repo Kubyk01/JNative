@@ -1347,18 +1347,22 @@ public class Analyzer {
             g, clinitNames,
             entryRoots(entryClass, entryMethod, entryDescriptor));
 
-        Map<Function, Set<Function>> clinitDeps = new LinkedHashMap<>();
-        for (Function c : clinitFunctions) {
-            Set<Function> filtered = new LinkedHashSet<>();
-            Integer idxObj = funcIndex.get(c.getName());
-            if (idxObj != null) {
-                for (int depIdx : deps[idxObj]) {
-                    Function d = liveFunctions.get(depIdx);
-                    if (clinitNames.contains(d.getName())) filtered.add(d);
-                }
-            }
-            clinitDeps.put(c, filtered);
+        boolean[] isClinitIdx = new boolean[liveFunctions.size()];
+        for (String name : clinitNames) {
+            Integer idx = funcIndex.get(name);
+            if (idx != null) isClinitIdx[idx] = true;
         }
+        int[][] clinitAdj = new int[liveFunctions.size()][];
+        for (Function c : clinitFunctions) {
+            Integer idxObj = funcIndex.get(c.getName());
+            if (idxObj == null || clinitAdj[idxObj] != null) continue;
+            int[] all = deps[idxObj];
+            int[] out = new int[all.length];
+            int k = 0;
+            for (int depIdx : all) if (isClinitIdx[depIdx]) out[k++] = depIdx;
+            clinitAdj[idxObj] = Arrays.copyOf(out, k);
+        }
+        ClinitGraph clinitDeps = new ClinitGraph(funcIndex, clinitAdj, liveFunctions);
         List<Function> clinitOrder = tarjanLinearize(clinitFunctions, clinitDeps, activationDepth);
 
         List<Function> phaseOrder = new ArrayList<>(phaseFunctions);
@@ -1933,29 +1937,43 @@ public class Analyzer {
         return out.toArray();
     }
 
+    private record ClinitGraph(Map<String, Integer> funcIndex, int[][] adj, List<Function> live) {}
+
     private record FnGraph(List<Function> nodes, Map<Function, Integer> ids, int roots, int[][] adj) {
-        static FnGraph of(List<Function> roots, Map<Function, Set<Function>> deps) {
+        static FnGraph of(List<Function> roots, ClinitGraph deps) {
+            List<Function> live = deps.live();
             List<Function> nodes = new ArrayList<>(roots.size());
             Map<Function, Integer> ids = new IdentityHashMap<>(roots.size() * 2);
+            IntArrayList gidx = new IntArrayList();
+            int[] local = new int[live.size()];
+            Arrays.fill(local, -1);
             for (Function f : roots) {
-                if (ids.putIfAbsent(f, nodes.size()) == null) nodes.add(f);
+                if (ids.containsKey(f)) continue;
+                Integer gi = deps.funcIndex().get(f.getName());
+                int id = nodes.size();
+                ids.put(f, id);
+                nodes.add(f);
+                gidx.add(gi == null ? -1 : gi);
+                if (gi != null && local[gi] < 0) local[gi] = id;
             }
             int r = nodes.size();
             List<int[]> adj = new ArrayList<>(r);
             for (int i = 0; i < nodes.size(); i++) {
-                Set<Function> out = deps.get(nodes.get(i));
-                int[] e = new int[out == null ? 0 : out.size()];
-                if (out != null) {
-                    int k = 0;
-                    for (Function w : out) {
-                        Integer id = ids.get(w);
-                        if (id == null) {
-                            id = nodes.size();
-                            ids.put(w, id);
-                            nodes.add(w);
-                        }
-                        e[k++] = id;
+                int gi = gidx.get(i);
+                int[] out = gi < 0 || deps.adj()[gi] == null ? new int[0] : deps.adj()[gi];
+                int[] e = new int[out.length];
+                for (int k = 0; k < out.length; k++) {
+                    int w = out[k];
+                    int id = local[w];
+                    if (id < 0) {
+                        id = nodes.size();
+                        local[w] = id;
+                        Function wf = live.get(w);
+                        ids.putIfAbsent(wf, id);
+                        nodes.add(wf);
+                        gidx.add(w);
                     }
+                    e[k] = id;
                 }
                 adj.add(e);
             }
@@ -1973,7 +1991,7 @@ public class Analyzer {
 
     private static void computeClinitLevelsAndCyclic(
         List<Function> clinitOrder,
-        Map<Function, Set<Function>> clinitDeps,
+        ClinitGraph clinitDeps,
         Map<Function, Integer> outLevels,
         Set<Function> outCyclic) {
 
@@ -2003,7 +2021,7 @@ public class Analyzer {
     }
 
     private static List<Function> tarjanLinearize(List<Function> nodes,
-                                                  Map<Function, Set<Function>> deps,
+                                                  ClinitGraph deps,
                                                   Map<String, Integer> activationDepth) {
         FnGraph g = FnGraph.of(nodes, deps);
         List<int[]> sccs = GraphUtils.tarjan(g.adj(), g.roots());
@@ -2116,22 +2134,21 @@ public class Analyzer {
         return roots;
     }
 
-    private static int countBrokenCycleEdges(List<Function> sorted,
-                                             Map<Function, Set<Function>> deps) {
-        int n = sorted.size();
-        Map<Function, Integer> position = new HashMap<>(n * 2);
-        for (int i = 0; i < n; i++) position.put(sorted.get(i), i);
-
+    private static int countBrokenCycleEdges(List<Function> sorted, ClinitGraph deps) {
+        int[] position = new int[deps.live().size()];
+        Arrays.fill(position, -1);
+        int[] idxs = new int[sorted.size()];
+        for (int i = 0; i < sorted.size(); i++) {
+            Integer idx = deps.funcIndex().get(sorted.get(i).getName());
+            idxs[i] = idx == null ? -1 : idx;
+            if (idx != null && position[idx] < 0) position[idx] = i;
+        }
         int broken = 0;
-        for (Function f : sorted) {
-            Set<Function> successors = deps.get(f);
-            if (successors == null || successors.isEmpty()) continue;
-            Integer fPos = position.get(f);
-            if (fPos == null) continue;
-            int fPosInt = fPos;
-            for (Function dep : successors) {
-                Integer depPos = position.get(dep);
-                if (depPos != null && depPos > fPosInt) broken++;
+        for (int i = 0; i < sorted.size(); i++) {
+            int idx = idxs[i];
+            if (idx < 0 || position[idx] != i || deps.adj()[idx] == null) continue;
+            for (int dep : deps.adj()[idx]) {
+                if (position[dep] > i) broken++;
             }
         }
         return broken;

@@ -8,6 +8,10 @@
 #include <stdio.h>
 #include <time.h>
 
+void* __jnative_block_begin(void);
+void  __jnative_block_end(void* token);
+#define JN_BLOCKING(expr) __extension__ ({ void* jn_bt__ = __jnative_block_begin(); __typeof__(expr) jn_br__ = (expr); __jnative_block_end(jn_bt__); jn_br__; })
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -148,8 +152,8 @@ typedef pthread_cond_t  jn_cond_t;
 #  define jn_mutex_destroy(m)   pthread_mutex_destroy(m)
 
 #  define jn_cond_init(c, a)    pthread_cond_init((c), (const pthread_condattr_t*)(a))
-#  define jn_cond_wait(c, m)    pthread_cond_wait((c), (m))
-#  define jn_cond_timedwait(c, m, ts) pthread_cond_timedwait((c), (m), (ts))
+#  define jn_cond_wait(c, m)    JN_BLOCKING(pthread_cond_wait((c), (m)))
+#  define jn_cond_timedwait(c, m, ts) JN_BLOCKING(pthread_cond_timedwait((c), (m), (ts)))
 #  define jn_cond_signal(c)     pthread_cond_signal(c)
 #  define jn_cond_broadcast(c)  pthread_cond_broadcast(c)
 
@@ -232,8 +236,8 @@ typedef pthread_cond_t  jn_cond_t;
 #  define jn_recmutex_init(m)   pthread_mutex_init((m), NULL)
 
 #  define jn_cond_init(c, a)    pthread_cond_init((c), (a))
-#  define jn_cond_wait(c, m)    pthread_cond_wait((c), (m))
-#  define jn_cond_timedwait(c, m, ts) pthread_cond_timedwait((c), (m), (ts))
+#  define jn_cond_wait(c, m)    JN_BLOCKING(pthread_cond_wait((c), (m)))
+#  define jn_cond_timedwait(c, m, ts) JN_BLOCKING(pthread_cond_timedwait((c), (m), (ts)))
 #  define jn_cond_signal(c)     pthread_cond_signal(c)
 #  define jn_cond_broadcast(c)  pthread_cond_broadcast(c)
 
@@ -250,7 +254,7 @@ int jn_sleep_ns_ns_win(const struct timespec* req, struct timespec* rem);
 
 #define jn_now_realtime(ts)      jn_now_realtime_win(ts)
 #define jn_now_monotonic(ts)     jn_now_monotonic_win(ts)
-#define jn_sleep_ns_ns(req, rem) jn_sleep_ns_ns_win((req), (rem))
+#define jn_sleep_ns_ns(req, rem) JN_BLOCKING(jn_sleep_ns_ns_win((req), (rem)))
 
 extern void* jn_dlsym_default;
 #define jn_dlsym_default(name) dlsym(jn_dlsym_default, name)
@@ -318,8 +322,8 @@ typedef pthread_cond_t  jn_cond_t;
 #define jn_mutex_destroy(m)   pthread_mutex_destroy(m)
 
 #define jn_cond_init(c, a)    pthread_cond_init((c), (const pthread_condattr_t*)(a))
-#define jn_cond_wait(c, m)    pthread_cond_wait((c), (m))
-#define jn_cond_timedwait(c, m, ts) pthread_cond_timedwait((c), (m), (ts))
+#define jn_cond_wait(c, m)    JN_BLOCKING(pthread_cond_wait((c), (m)))
+#define jn_cond_timedwait(c, m, ts) JN_BLOCKING(pthread_cond_timedwait((c), (m), (ts)))
 #define jn_cond_signal(c)     pthread_cond_signal(c)
 #define jn_cond_broadcast(c)  pthread_cond_broadcast(c)
 
@@ -350,7 +354,7 @@ static inline int jn_now_monotonic(struct timespec* ts) {
     return clock_gettime(CLOCK_MONOTONIC, ts);
 }
 static inline int jn_sleep_ns_ns(const struct timespec* req, struct timespec* rem) {
-    return nanosleep(req, rem);
+    return JN_BLOCKING(nanosleep(req, rem));
 }
 static inline void jn_yield(void) { sched_yield(); }
 
