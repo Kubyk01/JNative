@@ -2934,8 +2934,13 @@ static void jnative_rc_release_elements(void* arr) {
 
 typedef struct JnArbNode JnArbNode;
 
-typedef struct {
+typedef struct JnArbRef {
     JnArbNode* from;
+    JnArbNode* to;
+    struct JnArbRef* next_in;
+    struct JnArbRef** prev_in;
+    struct JnArbRef* next_out;
+    struct JnArbRef** prev_out;
     uint32_t   n;
 } JnArbRef;
 
@@ -2943,18 +2948,14 @@ struct JnArbNode {
     void*      obj;
     JnArbNode* parent;
     int64_t    rank;
-    union {
-        JnArbRef* heap;
-        JnArbRef  one;
-    } r;
+    JnArbRef*  incoming;
+    JnArbRef*  outgoing;
     uint32_t   children;
     uint32_t   nrefs;
-    uint32_t   caprefs;
     uint8_t    state;
     uint8_t    lock;
 };
 
-#define JN_ARB_REFS(n) ((n)->caprefs <= 1 ? &(n)->r.one : (n)->r.heap)
 _Static_assert(sizeof(JnArbNode) == 56, "JnArbNode layout");
 
 #define JN_ARB_SHARD_BITS 10
@@ -3216,7 +3217,6 @@ static JnArbNode* jn_arb_new_node(void* obj) {
     JnArbNode* n = jn_arb_slab_alloc();
     if (n == NULL) return NULL;
     n->obj = obj;
-    n->caprefs = 1;
     n->rank = __atomic_sub_fetch(&jn_arb_birth_rank, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
     return n;
@@ -3242,7 +3242,7 @@ static JnArbNode* jn_arb_node(void* obj) {
         JnArbNode* found = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         if (found != NULL) return found;
         JnArbNode* fresh = jn_arb_new_node(obj);
-        if (fresh == NULL) __jnative_throw_out_of_memory_error_ctx("arborescent node");
+        if (fresh == NULL) return NULL;
         JnArbNode* expected = NULL;
         if (__atomic_compare_exchange_n(slot, &expected, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
         jn_arb_node_free(fresh);
@@ -3259,12 +3259,12 @@ static JnArbNode* jn_arb_node(void* obj) {
     }
     if ((s->used + 1) * 2 > s->cap && !jn_arb_shard_grow(s)) {
         jn_spin_unlock(&s->lock);
-        __jnative_throw_out_of_memory_error_ctx("arborescent node table");
+        return NULL;
     }
     JnArbNode* n = jn_arb_new_node(obj);
     if (n == NULL) {
         jn_spin_unlock(&s->lock);
-        __jnative_throw_out_of_memory_error_ctx("arborescent node");
+        return NULL;
     }
     size_t mask = s->cap - 1;
     size_t j = (size_t)h & mask;
@@ -3295,7 +3295,6 @@ static void jn_arb_unmap(JnArbNode* n) {
 }
 
 static void jn_arb_node_free(JnArbNode* n) {
-    if (n->caprefs > 1) free(n->r.heap);
     __atomic_sub_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
     jn_arb_slab_free(n);
 }
@@ -3316,46 +3315,40 @@ static int jn_arb_claim(JnArbNode* n) {
     return jn_rc_claim_zero(n->obj, word);
 }
 
-static long jn_arb_ref_index(JnArbNode* n, JnArbNode* from) {
-    JnArbRef* refs = JN_ARB_REFS(n);
-    for (uint32_t i = 0; i < n->nrefs; i++) {
-        if (refs[i].from == from) return (long)i;
+static JnArbRef* jn_arb_ref_find(JnArbNode* from, JnArbNode* to) {
+    for (JnArbRef* ref = to->incoming; ref != NULL; ref = ref->next_in) {
+        if (ref->from == from) return ref;
     }
-    return -1;
+    return NULL;
 }
 
-static void jn_arb_ref_add(JnArbNode* n, JnArbNode* from) {
-    long i = jn_arb_ref_index(n, from);
-    if (i >= 0) {
-        JN_ARB_REFS(n)[i].n++;
-        return;
-    }
-    if (n->nrefs == n->caprefs) {
-        uint32_t cap = n->caprefs * 2;
-        JnArbRef* grown;
-        if (n->caprefs <= 1) {
-            grown = (JnArbRef*)malloc((size_t)cap * sizeof(JnArbRef));
-            if (grown != NULL) grown[0] = n->r.one;
-        } else {
-            grown = (JnArbRef*)realloc(n->r.heap, (size_t)cap * sizeof(JnArbRef));
-        }
-        if (grown == NULL) __jnative_throw_out_of_memory_error_ctx("arborescent referrers");
-        n->r.heap = grown;
-        n->caprefs = cap;
-    }
-    JnArbRef* refs = JN_ARB_REFS(n);
-    refs[n->nrefs].from = from;
-    refs[n->nrefs].n = 1;
-    n->nrefs++;
+/* Both endpoints are locked during a mutation, or the graph writer owns them. */
+static void jn_arb_ref_link(JnArbRef* ref, JnArbNode* from, JnArbNode* to) {
+    *ref = (JnArbRef){
+        .from = from, .to = to, .n = 1,
+        .next_in = to->incoming, .prev_in = &to->incoming,
+        .next_out = from->outgoing, .prev_out = &from->outgoing
+    };
+    if (ref->next_in != NULL) ref->next_in->prev_in = &ref->next_in;
+    if (ref->next_out != NULL) ref->next_out->prev_out = &ref->next_out;
+    to->incoming = ref;
+    from->outgoing = ref;
+    to->nrefs++;
 }
 
-static int jn_arb_ref_drop(JnArbNode* n, JnArbNode* from) {
-    long i = jn_arb_ref_index(n, from);
-    if (i < 0) return 0;
-    JnArbRef* refs = JN_ARB_REFS(n);
-    if (--refs[i].n != 0) return 0;
-    refs[i] = refs[--n->nrefs];
-    return 1;
+static void jn_arb_ref_unlink(JnArbRef* ref) {
+    *ref->prev_in = ref->next_in;
+    *ref->prev_out = ref->next_out;
+    if (ref->next_in != NULL) ref->next_in->prev_in = ref->prev_in;
+    if (ref->next_out != NULL) ref->next_out->prev_out = ref->prev_out;
+    JnArbNode* from = ref->from;
+    JnArbNode* to = ref->to;
+    to->nrefs--;
+    if (to->parent == from) {
+        to->parent = NULL;
+        from->children--;
+    }
+    free(ref);
 }
 
 static void jn_arb_defer_dead(void* obj) {
@@ -3394,26 +3387,30 @@ static void jn_arb_drain(void) {
     jn_arb_draining = 0;
 }
 
-typedef void (*jn_arb_visit_fn)(void* owner, void** slot, void* target, void* ctx);
+static void jn_arb_clear_slot(JnArbNode* from, void** slot) {
+    void* value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (value == NULL || value == from->obj || !jn_arb_tracked(value)) return;
+    JnArbNode* to = jn_arb_find(value);
+    if (to != NULL && jn_arb_ref_find(from, to) != NULL) {
+        __atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
+    }
+}
 
-static void jn_arb_each_tracked(void* obj, jn_arb_visit_fn fn, void* ctx) {
+static void jn_arb_clear_slots(JnArbNode* node) {
+    if (node->outgoing == NULL) return;
+    void* obj = node->obj;
     JnRcInfo* info = jn_rc_of(obj);
     if (info == NULL) return;
     if (info->offset < 0) {
         if (!(info->flags & JN_RC_REF_ARRAY)) return;
         int32_t len = *(int32_t*)((char*)obj + JAVA_ARR_LENGTH_OFFSET);
         void** slots = (void**)((char*)obj + JAVA_ARR_HDR);
-        for (int32_t i = 0; i < len; i++) {
-            void* v = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
-            if (v != NULL && v != obj && jn_arb_tracked(v)) fn(obj, &slots[i], v, ctx);
-        }
+        for (int32_t i = 0; i < len; i++) jn_arb_clear_slot(node, &slots[i]);
         return;
     }
     if (info->fields == NULL) return;
     for (int32_t i = 1; i <= info->fields[0]; i++) {
-        void** slot = (void**)((char*)obj + info->fields[i]);
-        void* v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-        if (v != NULL && v != obj && jn_arb_tracked(v)) fn(obj, slot, v, ctx);
+        jn_arb_clear_slot(node, (void**)((char*)obj + info->fields[i]));
     }
 }
 
@@ -3424,8 +3421,6 @@ static int jn_arb_pending(JnArbNode* n) {
 #define JN_ARB_RANK_LIMIT (INT64_MAX / 4)
 
 static int jn_arb_try_parent_locked(JnArbNode* child, JnArbNode* cand) {
-    if (cand->state & JN_ARB_DEAD) return 0;
-    if (jn_arb_ref_index(child, cand) < 0) return 0;
     if (cand->rank < child->rank) {
         child->parent = cand;
         cand->children++;
@@ -3448,7 +3443,8 @@ static void jn_arb_reattach(JnArbNode* n) {
             return;
         }
         if (n->nrefs == 0) {
-            if (n->children == 0 && jn_arb_claim(n)) {
+            /* Repair clears outgoing object slots before any target can be freed. */
+            if (n->outgoing == NULL && jn_arb_claim(n)) {
                 jn_arb_trace("reattach-dead", n, NULL);
                 n->state |= JN_ARB_DEAD;
                 jn_arb_node_unlock(n);
@@ -3461,10 +3457,10 @@ static void jn_arb_reattach(JnArbNode* n) {
             return;
         }
         int restart = 0;
-        for (uint32_t i = 0; i < n->nrefs; i++) {
-            JnArbNode* cand = JN_ARB_REFS(n)[i].from;
+        for (JnArbRef* ref = n->incoming; ref != NULL; ref = ref->next_in) {
+            JnArbNode* cand = ref->from;
             if (cand == n) continue;
-            if (cand < n) {
+            if ((uintptr_t)cand < (uintptr_t)n) {
                 if (!jn_arb_node_trylock(cand)) {
                     restart = 1;
                     break;
@@ -3472,7 +3468,8 @@ static void jn_arb_reattach(JnArbNode* n) {
             } else {
                 jn_arb_node_lock(cand);
             }
-            int ok = !jn_arb_pending(cand) && jn_arb_try_parent_locked(n, cand);
+            int ok = !(cand->state & JN_ARB_DEAD) && !jn_arb_pending(cand)
+                && jn_arb_try_parent_locked(n, cand);
             jn_arb_node_unlock(cand);
             if (ok) {
                 jn_arb_node_unlock(n);
@@ -3490,13 +3487,40 @@ static void jn_arb_reattach(JnArbNode* n) {
     }
 }
 
+static void jn_arb_lock_pair(JnArbNode* a, JnArbNode* b) {
+    if ((uintptr_t)a < (uintptr_t)b) {
+        jn_arb_node_lock(a);
+        jn_arb_node_lock(b);
+    } else {
+        jn_arb_node_lock(b);
+        jn_arb_node_lock(a);
+    }
+}
+
 static void jn_arb_edge_add(void* src, void* dst) {
     jn_arb_read_enter();
     JnArbNode* s = jn_arb_node(src);
-    JnArbNode* d = jn_arb_node(dst);
-    jn_arb_node_lock(d);
-    jn_arb_ref_add(d, s);
+    JnArbNode* d = s == NULL ? NULL : jn_arb_node(dst);
+    if (d == NULL) {
+        jn_arb_read_exit();
+        __jnative_throw_out_of_memory_error_ctx("arborescent node");
+    }
+    jn_arb_lock_pair(s, d);
+    JnArbRef* ref = jn_arb_ref_find(s, d);
+    if (ref != NULL) {
+        ref->n++;
+    } else {
+        ref = (JnArbRef*)malloc(sizeof(JnArbRef));
+        if (ref == NULL) {
+            jn_arb_node_unlock(d);
+            jn_arb_node_unlock(s);
+            jn_arb_read_exit();
+            __jnative_throw_out_of_memory_error_ctx("arborescent referrers");
+        }
+        jn_arb_ref_link(ref, s, d);
+    }
     jn_arb_node_unlock(d);
+    jn_arb_node_unlock(s);
     jn_arb_read_exit();
 }
 
@@ -3505,16 +3529,16 @@ static void jn_arb_edge_remove(void* src, void* dst) {
     JnArbNode* s = jn_arb_find(src);
     JnArbNode* d = s == NULL ? NULL : jn_arb_find(dst);
     if (d != NULL) {
-        jn_arb_node_lock(d);
-        int orphan = jn_arb_ref_drop(d, s) && d->parent == s;
-        if (orphan) d->parent = NULL;
-        jn_arb_node_unlock(d);
-        if (orphan) {
-            jn_arb_node_lock(s);
-            s->children--;
-            jn_arb_node_unlock(s);
-            jn_arb_reattach(d);
+        jn_arb_lock_pair(s, d);
+        JnArbRef* ref = jn_arb_ref_find(s, d);
+        int orphan = 0;
+        if (ref != NULL && --ref->n == 0) {
+            jn_arb_ref_unlink(ref);
+            orphan = d->parent == NULL;
         }
+        jn_arb_node_unlock(d);
+        jn_arb_node_unlock(s);
+        if (orphan) jn_arb_reattach(d);
     }
     jn_arb_read_exit();
 }
@@ -3533,23 +3557,32 @@ static void jn_arb_root_zero(void* p) {
             }
         }
     }
-    if (n != NULL && n->parent == NULL) jn_arb_reattach(n);
+    if (n != NULL) jn_arb_reattach(n);
     jn_arb_read_exit();
 }
 
-static void jn_arb_forget(void* obj) {
-    jn_arb_read_enter();
-    JnArbNode* n = jn_arb_find(obj);
-    int owned = 0;
-    if (n != NULL) {
-        jn_arb_node_lock(n);
-        n->state |= JN_ARB_DEAD;
-        owned = (n->state & JN_ARB_SLOW) != 0;
-        jn_arb_node_unlock(n);
-        jn_arb_unmap(n);
+static void jn_arb_detach(JnArbNode* n) {
+    while (n->incoming != NULL) jn_arb_ref_unlink(n->incoming);
+    while (n->outgoing != NULL) {
+        JnArbNode* target = n->outgoing->to;
+        jn_arb_ref_unlink(n->outgoing);
+        if (!(target->state & JN_ARB_DEAD) && target->parent == NULL && jn_arb_rc(target) == 0) {
+            jn_arb_defer_slow(target);
+        }
     }
-    jn_arb_read_exit();
-    if (n != NULL && !owned) jn_arb_node_free(n);
+}
+
+static void jn_arb_forget(void* obj) {
+    jn_arb_write_enter();
+    JnArbNode* n = jn_arb_find(obj);
+    if (n != NULL) {
+        n->state |= JN_ARB_DEAD;
+        jn_arb_detach(n);
+        jn_arb_unmap(n);
+        if (!(n->state & JN_ARB_SLOW)) jn_arb_node_free(n);
+    }
+    jn_arb_write_exit();
+    if (jn_arb_slow_n >= JN_ARB_SLOW_BATCH) jn_arb_slow_all();
 }
 
 typedef struct {
@@ -3624,8 +3657,8 @@ static int jn_arb_rerank(JnArbNode* n, JnArbNode* origin, int64_t to, int depth)
 }
 
 static int jn_arb_adopt_exclusive(JnArbNode* n, int rerank) {
-    for (uint32_t i = 0; i < n->nrefs; i++) {
-        JnArbNode* c = JN_ARB_REFS(n)[i].from;
+    for (JnArbRef* ref = n->incoming; ref != NULL; ref = ref->next_in) {
+        JnArbNode* c = ref->from;
         if (c == n || (c->state & (JN_ARB_LOOSE | JN_ARB_DEAD))) continue;
         if (c->rank < n->rank && !jn_arb_pending(c)) {
             n->parent = c;
@@ -3634,8 +3667,8 @@ static int jn_arb_adopt_exclusive(JnArbNode* n, int rerank) {
         }
     }
     if (!rerank) return 0;
-    for (uint32_t i = 0; i < n->nrefs; i++) {
-        JnArbNode* c = JN_ARB_REFS(n)[i].from;
+    for (JnArbRef* ref = n->incoming; ref != NULL; ref = ref->next_in) {
+        JnArbNode* c = ref->from;
         if (c == n || (c->state & (JN_ARB_LOOSE | JN_ARB_DEAD)) || jn_arb_pending(c)) continue;
         if (jn_arb_rerank(c, n, n->rank - 1, 0)) {
             n->parent = c;
@@ -3646,49 +3679,20 @@ static int jn_arb_adopt_exclusive(JnArbNode* n, int rerank) {
     return 0;
 }
 
-typedef struct {
-    JnArbNode* node;
-    JnArbList*  loose;
-    int*        reranks;
-} JnArbDropCtx;
-
 static void jn_arb_mark_loose(JnArbNode* c, JnArbList* loose) {
     c->state |= JN_ARB_LOOSE;
     jn_arb_list_add(loose, c);
 }
 
-static void jn_arb_drop_child(void* owner, void** slot, void* target, void* ctx) {
-    (void)owner;
-    (void)slot;
-    JnArbDropCtx* d = (JnArbDropCtx*)ctx;
-    JnArbNode* c = jn_arb_find(target);
-    if (c == NULL || c->parent != d->node || (c->state & (JN_ARB_LOOSE | JN_ARB_DEAD))) return;
+static void jn_arb_drop_child(JnArbNode* parent, JnArbNode* c, JnArbList* loose, int* reranks) {
+    if (c->parent != parent || (c->state & (JN_ARB_LOOSE | JN_ARB_DEAD))) return;
     c->parent = NULL;
-    d->node->children--;
+    parent->children--;
     if (jn_arb_rc(c) != 0) return;
-    int rerank = *d->reranks < JN_ARB_RERANK_BUDGET;
-    if (rerank) (*d->reranks)++;
+    int rerank = *reranks < JN_ARB_RERANK_BUDGET;
+    if (rerank) (*reranks)++;
     if (jn_arb_adopt_exclusive(c, rerank)) return;
-    jn_arb_mark_loose(c, d->loose);
-}
-
-
-typedef struct {
-    JnArbNode* anchor;
-    JnArbQueue* anchors;
-} JnArbCatchCtx;
-
-static void jn_arb_catch_child(void* owner, void** slot, void* target, void* ctx) {
-    (void)owner;
-    (void)slot;
-    JnArbCatchCtx* c = (JnArbCatchCtx*)ctx;
-    JnArbNode* t = jn_arb_find(target);
-    if (t == NULL || !(t->state & JN_ARB_LOOSE)) return;
-    t->state &= ~JN_ARB_LOOSE;
-    t->parent = c->anchor;
-    t->rank = c->anchor->rank + 1;
-    c->anchor->children++;
-    jn_arb_q_enqueue(c->anchors, t);
+    jn_arb_mark_loose(c, loose);
 }
 
 static void jn_arb_rebalance(void);
@@ -3699,21 +3703,16 @@ static void jn_arb_catch(JnArbQueue* anchors) {
         a->state &= ~JN_ARB_QUEUED;
         if (a->state & (JN_ARB_LOOSE | JN_ARB_DEAD)) continue;
         if (a->rank >= JN_ARB_RANK_LIMIT) jn_arb_rebalance();
-        JnArbCatchCtx ctx = {a, anchors};
-        jn_arb_each_tracked(a->obj, jn_arb_catch_child, &ctx);
+        for (JnArbRef* ref = a->outgoing; ref != NULL; ref = ref->next_out) {
+            JnArbNode* t = ref->to;
+            if (!(t->state & JN_ARB_LOOSE)) continue;
+            t->state &= ~JN_ARB_LOOSE;
+            t->parent = a;
+            t->rank = a->rank + 1;
+            a->children++;
+            jn_arb_q_enqueue(anchors, t);
+        }
     }
-}
-
-typedef struct {
-    JnArbNode* dying;
-} JnArbUnlinkCtx;
-
-static void jn_arb_unlink_target(void* owner, void** slot, void* target, void* ctx) {
-    (void)owner;
-    JnArbUnlinkCtx* u = (JnArbUnlinkCtx*)ctx;
-    JnArbNode* t = jn_arb_find(target);
-    if (t != NULL && !(t->state & JN_ARB_LOOSE)) jn_arb_ref_drop(t, u->dying);
-    __atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
 }
 
 static const char* jn_arb_cls(void* obj) {
@@ -3747,10 +3746,10 @@ static void jn_arb_trace(const char* what, JnArbNode* n, JnArbNode* root) {
             what, n->obj, cls, (long long)n->rank, n->parent != NULL ? n->parent->obj : NULL, n->children,
             n->state, jn_arb_rc(n), n->nrefs, root != NULL ? root->obj : NULL,
             root != NULL ? jn_arb_cls(root->obj) : "-");
-    for (uint32_t i = 0; i < n->nrefs; i++) {
-        JnArbNode* f = JN_ARB_REFS(n)[i].from;
+    for (JnArbRef* ref = n->incoming; ref != NULL; ref = ref->next_in) {
+        JnArbNode* f = ref->from;
         fprintf(stderr, "    from obj=%p cls=%s n=%u state=%u rank=%lld parent=%p rc=%u\n",
-                f->obj, jn_arb_cls(f->obj), JN_ARB_REFS(n)[i].n, f->state, (long long)f->rank,
+                f->obj, jn_arb_cls(f->obj), ref->n, f->state, (long long)f->rank,
                 f->parent != NULL ? f->parent->obj : NULL, jn_arb_rc(f));
     }
 }
@@ -3765,14 +3764,15 @@ static void jn_arb_repair(JnArbNode* root) {
     for (size_t cursor = 0; cursor < loose.n; cursor++) {
         JnArbNode* n = loose.items[cursor];
         if (!(n->state & JN_ARB_LOOSE)) continue;
-        JnArbDropCtx ctx = {n, &loose, &reranks};
-        jn_arb_each_tracked(n->obj, jn_arb_drop_child, &ctx);
+        for (JnArbRef* ref = n->outgoing; ref != NULL; ref = ref->next_out) {
+            jn_arb_drop_child(n, ref->to, &loose, &reranks);
+        }
     }
     for (size_t i = 0; i < loose.n; i++) {
         JnArbNode* l = loose.items[i];
         if (!(l->state & JN_ARB_LOOSE)) continue;
-        for (uint32_t k = 0; k < l->nrefs; k++) {
-            JnArbNode* r = JN_ARB_REFS(l)[k].from;
+        for (JnArbRef* ref = l->incoming; ref != NULL; ref = ref->next_in) {
+            JnArbNode* r = ref->from;
             if (r == l || (r->state & (JN_ARB_LOOSE | JN_ARB_DEAD))) continue;
             l->state &= ~JN_ARB_LOOSE;
             l->parent = r;
@@ -3822,18 +3822,18 @@ static void jn_arb_repair(JnArbNode* root) {
     }
     loose.n = w;
     for (size_t i = 0; i < loose.n; i++) jn_arb_trace("repair-dead", loose.items[i], root);
+    /* Keep all endpoints mapped while clearing the dying objects' slots. */
     for (size_t i = 0; i < loose.n; i++) {
         JnArbNode* l = loose.items[i];
-        JnArbUnlinkCtx ctx = {l};
-        jn_arb_each_tracked(l->obj, jn_arb_unlink_target, &ctx);
+        jn_arb_clear_slots(l);
+        l->state = JN_ARB_DEAD | (l->state & JN_ARB_SLOW);
     }
     for (size_t i = 0; i < loose.n; i++) {
         JnArbNode* l = loose.items[i];
-        int owned = (l->state & JN_ARB_SLOW) != 0;
-        l->state = owned ? (JN_ARB_DEAD | JN_ARB_SLOW) : JN_ARB_DEAD;
+        jn_arb_detach(l);
         jn_arb_unmap(l);
         jn_arb_defer_dead(l->obj);
-        if (!owned) jn_arb_node_free(l);
+        if (!(l->state & JN_ARB_SLOW)) jn_arb_node_free(l);
     }
     free(loose.items);
     free(anchors.items);
@@ -3856,21 +3856,6 @@ static void jn_arb_slow_all(void) {
 
 #define JN_ARB_SEEN 16u
 
-typedef struct {
-    JnArbList* list;
-} JnArbRebalanceCtx;
-
-static void jn_arb_rebalance_child(void* owner, void** slot, void* target, void* ctx) {
-    (void)slot;
-    JnArbRebalanceCtx* r = (JnArbRebalanceCtx*)ctx;
-    JnArbNode* o = jn_arb_find(owner);
-    JnArbNode* t = jn_arb_find(target);
-    if (o == NULL || t == NULL || t->parent != o || (t->state & JN_ARB_SEEN)) return;
-    t->rank = o->rank + 1;
-    t->state |= JN_ARB_SEEN;
-    jn_arb_list_add(r->list, t);
-}
-
 static void jn_arb_rebalance(void) {
     JnArbList list = {0};
     __atomic_store_n(&jn_arb_birth_rank, 0, __ATOMIC_RELAXED);
@@ -3878,15 +3863,21 @@ static void jn_arb_rebalance(void) {
         JnArbShard* s = &jn_arb_shards[si];
         for (size_t i = 0; i < s->cap; i++) {
             JnArbNode* n = s->nodes[i];
-            if (n == NULL || s->keys[i] == JN_ARB_TOMB || n->parent != NULL) continue;
+            if (n == NULL || (n->state & JN_ARB_DEAD) || n->parent != NULL) continue;
             n->rank = 0;
             n->state |= JN_ARB_SEEN;
             jn_arb_list_add(&list, n);
         }
     }
-    JnArbRebalanceCtx ctx = {&list};
     for (size_t cursor = 0; cursor < list.n; cursor++) {
-        jn_arb_each_tracked(list.items[cursor]->obj, jn_arb_rebalance_child, &ctx);
+        JnArbNode* parent = list.items[cursor];
+        for (JnArbRef* ref = parent->outgoing; ref != NULL; ref = ref->next_out) {
+            JnArbNode* child = ref->to;
+            if (child->parent != parent || (child->state & (JN_ARB_SEEN | JN_ARB_DEAD))) continue;
+            child->rank = parent->rank + 1;
+            child->state |= JN_ARB_SEEN;
+            jn_arb_list_add(&list, child);
+        }
     }
     for (size_t i = 0; i < list.n; i++) list.items[i]->state &= ~JN_ARB_SEEN;
     free(list.items);
