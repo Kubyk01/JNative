@@ -2944,19 +2944,25 @@ typedef struct JnArbRef {
     uint32_t   n;
 } JnArbRef;
 
+typedef struct {
+    size_t mask;
+    JnArbRef* slots[];
+} JnArbRefIndex;
+
 struct JnArbNode {
     void*      obj;
     JnArbNode* parent;
     int64_t    rank;
     JnArbRef*  incoming;
     JnArbRef*  outgoing;
+    JnArbRefIndex* incoming_index;
     uint32_t   children;
     uint32_t   nrefs;
     uint8_t    state;
     uint8_t    lock;
 };
 
-_Static_assert(sizeof(JnArbNode) == 56, "JnArbNode layout");
+_Static_assert(sizeof(JnArbNode) == 64, "JnArbNode layout");
 
 #define JN_ARB_SHARD_BITS 10
 #define JN_ARB_TOMB ((void*)1)
@@ -3315,7 +3321,37 @@ static int jn_arb_claim(JnArbNode* n) {
     return jn_rc_claim_zero(n->obj, word);
 }
 
+#define JN_ARB_REF_INDEX_THRESHOLD 8
+
+static JnArbRef** jn_arb_ref_index_slot(JnArbRefIndex* index, JnArbNode* from) {
+    size_t i = (size_t)jnative_mix((uintptr_t)from) & index->mask;
+    while (index->slots[i] != NULL && index->slots[i]->from != from) {
+        i = (i + 1) & index->mask;
+    }
+    return &index->slots[i];
+}
+
+/* The incoming list owns the edges. The optional index only accelerates lookup. */
+static int jn_arb_ref_reindex(JnArbNode* to) {
+    size_t cap = 2 * JN_ARB_REF_INDEX_THRESHOLD;
+    size_t max_cap = (SIZE_MAX - sizeof(JnArbRefIndex)) / sizeof(JnArbRef*);
+    while (cap / 2 < to->nrefs) {
+        if (cap > max_cap / 2) return 0;
+        cap *= 2;
+    }
+    JnArbRefIndex* index = (JnArbRefIndex*)calloc(1, sizeof(*index) + cap * sizeof(JnArbRef*));
+    if (index == NULL) return 0;
+    index->mask = cap - 1;
+    for (JnArbRef* ref = to->incoming; ref != NULL; ref = ref->next_in) {
+        *jn_arb_ref_index_slot(index, ref->from) = ref;
+    }
+    free(to->incoming_index);
+    to->incoming_index = index;
+    return 1;
+}
+
 static JnArbRef* jn_arb_ref_find(JnArbNode* from, JnArbNode* to) {
+    if (to->incoming_index != NULL) return *jn_arb_ref_index_slot(to->incoming_index, from);
     for (JnArbRef* ref = to->incoming; ref != NULL; ref = ref->next_in) {
         if (ref->from == from) return ref;
     }
@@ -3334,6 +3370,14 @@ static void jn_arb_ref_link(JnArbRef* ref, JnArbNode* from, JnArbNode* to) {
     to->incoming = ref;
     from->outgoing = ref;
     to->nrefs++;
+
+    JnArbRefIndex* index = to->incoming_index;
+    if (index != NULL && to->nrefs <= (index->mask + 1) / 2) {
+        *jn_arb_ref_index_slot(index, from) = ref;
+    } else if (to->nrefs >= JN_ARB_REF_INDEX_THRESHOLD && !jn_arb_ref_reindex(to)) {
+        free(index);
+        to->incoming_index = NULL;
+    }
 }
 
 static void jn_arb_ref_unlink(JnArbRef* ref) {
@@ -3344,6 +3388,25 @@ static void jn_arb_ref_unlink(JnArbRef* ref) {
     JnArbNode* from = ref->from;
     JnArbNode* to = ref->to;
     to->nrefs--;
+    JnArbRefIndex* index = to->incoming_index;
+    if (index != NULL) {
+        JnArbRef** removed = jn_arb_ref_index_slot(index, from);
+        *removed = NULL;
+        /* Reinsert the rest of the probe cluster so lookups can stop at an empty slot. */
+        size_t i = ((size_t)(removed - index->slots) + 1) & index->mask;
+        while (index->slots[i] != NULL) {
+            JnArbRef* displaced = index->slots[i];
+            index->slots[i] = NULL;
+            *jn_arb_ref_index_slot(index, displaced->from) = displaced;
+            i = (i + 1) & index->mask;
+        }
+        if (to->nrefs < JN_ARB_REF_INDEX_THRESHOLD / 2) {
+            free(index);
+            to->incoming_index = NULL;
+        } else if (to->nrefs <= (index->mask + 1) / 8) {
+            jn_arb_ref_reindex(to);
+        }
+    }
     if (to->parent == from) {
         to->parent = NULL;
         from->children--;
