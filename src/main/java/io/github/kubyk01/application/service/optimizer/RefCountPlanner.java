@@ -112,7 +112,6 @@ final class RefCountPlanner {
         long started = System.nanoTime();
         int n = AllocationSite.count();
         BitSet freed = freedSites();
-        int placeable = freed.cardinality();
         BitSet stored = heapStoredSites(n);
         BitSet returned = new BitSet();
         for (AllocationSite site : lifetime.getReturnedSites()) returned.set(site.getId());
@@ -136,28 +135,6 @@ final class RefCountPlanner {
             return part;
         });
         for (LinkedHashSet<String> part : leakParts) leaking.addAll(part);
-        Map<EscapeStatus, Integer> allByStatus = new java.util.EnumMap<>(EscapeStatus.class);
-        Map<EscapeStatus, Integer> unfreedByStatus = new java.util.EnumMap<>(EscapeStatus.class);
-        int countable = 0, freedLostToClass = 0, nullStatus = 0;
-        for (int id = 0; id < n; id++) {
-            AllocationSite site = AllocationSite.byId(id);
-            EscapeStatus status = escape.getSiteStatus(site);
-            if (status == null) nullStatus++;
-            else allByStatus.merge(status, 1, Integer::sum);
-            String cls = countableClass(site.getType());
-            if (cls == null) continue;
-            countable++;
-            if (!freed.get(id)) {
-                if (status != null) unfreedByStatus.merge(status, 1, Integer::sum);
-            } else if (leaking.contains(cls)) {
-                freedLostToClass++;
-            }
-        }
-        System.out.println("RefCount: lifetime " + lifetime.getDestructionPoints().size() + " site(s) with points, "
-            + placeable + " placeable, " + freed.cardinality() + " freed after return/capture, " + returned.cardinality()
-            + " returned, " + captured.cardinality() + " captured; status " + allByStatus + " null=" + nullStatus
-            + "; countable " + countable + ", unfreed by status " + unfreedByStatus + ", freed but class counted "
-            + freedLostToClass);
         plan.getCountedClasses().addAll(leaking);
         plan.getCountDeclarers().addAll(leaking);
         List<CountedSites> countedParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
