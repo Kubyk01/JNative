@@ -18,7 +18,6 @@ import io.github.kubyk01.util.LlvmUtil;
 import io.github.kubyk01.util.ScratchIdentityMap;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -53,26 +52,39 @@ public class DeadCodeEliminator {
     }
 
     private void forEachParallel(List<Function> functions, Consumer<Function> action) {
-        LlvmUtil.awaitMono(Flux.fromIterable(functions)
-            .parallel()
-            .runOn(scheduler)
-            .doOnNext(action)
-            .sequential()
-            .then());
+        int batchSize = Math.max(1, Math.ceilDiv(functions.size(),
+                Runtime.getRuntime().availableProcessors() * 8));
+        List<Integer> starts = new ArrayList<>();
+        for (int i = 0; i < functions.size(); i += batchSize) {
+            starts.add(i);
+        }
+        LlvmUtil.parallelMapOrdered(starts, scheduler, start -> {
+            int end = Math.min(start + batchSize, functions.size());
+            for (int i = start; i < end; i++) {
+                Function function = functions.get(i);
+                try {
+                    action.accept(function);
+                } catch (RuntimeException e) {
+                    throw new IllegalStateException("Dead-code elimination failed in " + function.getName(), e);
+                }
+            }
+            return null;
+        });
     }
 
     public void eliminate() {
         boolean changed = true;
         int iterations = 0;
         final int maxIterations = 20;
+        List<Function> functions = new ArrayList<>(module.getFunctions());
 
         while (changed && iterations++ < maxIterations) {
             changed = false;
 
-            Set<String> readStaticFields = collectReadStaticFields();
-            Set<Integer> loadedLocals   = collectLoadedLocals();
+            Set<String> readStaticFields = collectReadStaticFields(functions);
+            Set<Integer> loadedLocals   = collectLoadedLocals(functions);
             AtomicBoolean removed = new AtomicBoolean();
-            forEachParallel(new ArrayList<>(module.getFunctions()), func -> {
+            forEachParallel(functions, func -> {
                 if (func.getEntryBlock() != null && removeDead(func, readStaticFields, loadedLocals)) {
                     removed.set(true);
                 }
@@ -114,7 +126,15 @@ public class DeadCodeEliminator {
             if (emptyClinits.contains(func.getName())) return;
             for (int blockIdx1 = 0; blockIdx1 < func.getBlocks().size(); blockIdx1++) {
                 BasicBlock block = func.getBlocks().get(blockIdx1);
-                block.getInstructions().removeIf(inst -> isCallTo(inst, emptyClinits));
+                List<Instruction> instructions = block.getInstructions();
+                int write = 0;
+                for (int read = 0; read < instructions.size(); read++) {
+                    Instruction instruction = instructions.get(read);
+                    if (isCallTo(instruction, emptyClinits)) continue;
+                    if (write != read) instructions.set(write, instruction);
+                    write++;
+                }
+                truncateInstructions(instructions, write);
             }
         });
 
@@ -154,9 +174,9 @@ public class DeadCodeEliminator {
      * left in memory (see SSATransformer.identifyUnsafeLocals); every STORE
      * to such a slot is observable and must not be eliminated.
      */
-    private Set<Integer> collectLoadedLocals() {
+    private Set<Integer> collectLoadedLocals(List<Function> functions) {
         Set<Integer> loaded = ConcurrentHashMap.newKeySet();
-        forEachParallel(new ArrayList<>(module.getFunctions()), func -> {
+        forEachParallel(functions, func -> {
             if (func.getEntryBlock() == null) return;
             List<BasicBlock> blocks = func.getBlocks();
             for (BasicBlock block : blocks) {
@@ -171,10 +191,10 @@ public class DeadCodeEliminator {
         return loaded;
     }
 
-    private Set<String> collectReadStaticFields() {
+    private Set<String> collectReadStaticFields(List<Function> functions) {
         Set<String> fields = ConcurrentHashMap.newKeySet();
         fields.addAll(reflectivelyReadStaticFields);
-        forEachParallel(new ArrayList<>(module.getFunctions()), func -> {
+        forEachParallel(functions, func -> {
             if (func.getEntryBlock() == null) return;
             List<BasicBlock> blocks = func.getBlocks();
             for (BasicBlock block : blocks) {
@@ -201,8 +221,16 @@ public class DeadCodeEliminator {
         Scratch scratch = SCRATCH.get();
         ScratchIdentityMap<Value, Boolean> used = scratch.used;
         ArrayDeque<Value> worklist = scratch.worklist;
-        used.clear();
-        worklist.clear();
+        try {
+            return removeDead(func, readStaticFields, loadedLocals, used, worklist);
+        } finally {
+            used.clear();
+            worklist.clear();
+        }
+    }
+
+    private boolean removeDead(Function func, Set<String> readStaticFields, Set<Integer> loadedLocals,
+                               ScratchIdentityMap<Value, Boolean> used, ArrayDeque<Value> worklist) {
         List<BasicBlock> blocks = func.getBlocks();
         for (BasicBlock block : blocks) {
             List<Instruction> insts = block.getInstructions();
@@ -235,9 +263,15 @@ public class DeadCodeEliminator {
                 if (w != i) insts.set(w, inst);
                 w++;
             }
-            if (w < insts.size()) insts.subList(w, insts.size()).clear();
+            truncateInstructions(insts, w);
         }
         return removed;
+    }
+
+    private static void truncateInstructions(List<Instruction> instructions, int size) {
+        if (instructions.size() > size) {
+            instructions.subList(size, instructions.size()).clear();
+        }
     }
 
     private static void markOperands(Instruction inst, ScratchIdentityMap<Value, Boolean> used, ArrayDeque<Value> worklist) {
