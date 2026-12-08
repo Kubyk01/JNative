@@ -191,7 +191,7 @@ public class ScalarReplacer {
      * dominator relation is well-defined, which is every CFG the JVM
      * verifier accepts.</p>
      */
-    private static Set<BasicBlock> computeLoopBlocks(Function func) {
+    static Set<BasicBlock> computeLoopBlocks(Function func) {
         BasicBlock entry = func.getEntryBlock();
         if (entry == null) return Set.of();
 

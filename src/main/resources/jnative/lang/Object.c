@@ -282,7 +282,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
 
     if (find_class_object_in_registry(first_word) != NULL) {
         int32_t length    = *(int32_t *)((char *)obj + JAVA_ARR_LENGTH_OFFSET);
-        int32_t elem_size = *(int32_t *)((char *)obj + JAVA_ARR_ELEM_SIZE_OFFSET);
+        int32_t elem_size = jnative_array_elem_size(obj);
 
         if (length < 0 || elem_size <= 0 || elem_size > 16) {
             __jnative_throw_clone_not_supported_exception();
@@ -290,15 +290,13 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         }
 
         uint64_t payload = (uint64_t)(uint32_t)length * (uint64_t)(uint32_t)elem_size;
-        uint64_t total   = (uint64_t)JAVA_ARR_HDR + payload;
-
-        void *copy = __jnative_obj_alloc((size_t)total);
+        struct ReflectionClass *arr_cls = find_class_object_in_registry(first_word);
+        void *copy = jnative_array_alloc_with_class(arr_cls, length, elem_size);
         if (!copy) {
             __jnative_throw_out_of_memory_error_ctx("Object.clone");
             return NULL;
         }
-        memcpy(copy, obj, (size_t)total);
-        struct ReflectionClass *arr_cls = find_class_object_in_registry(first_word);
+        memcpy((char *)copy + JAVA_ARR_HDR, (char *)obj + JAVA_ARR_HDR, (size_t)payload);
         const char *arr_name = arr_cls != NULL ? arr_cls->cname : NULL;
         if (arr_name != NULL && arr_name[0] == '[' && (arr_name[1] == 'L' || arr_name[1] == '[')
             && elem_size == (int32_t)sizeof(void *)) {

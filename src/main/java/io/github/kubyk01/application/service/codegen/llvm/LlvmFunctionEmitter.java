@@ -611,13 +611,14 @@ public class LlvmFunctionEmitter {
         List<Instruction> pendingPhiHolds = new ArrayList<>();
         for (Instruction inst : block.getInstructions()) {
             if (inst.getOpcode() != Opcode.PHI && !pendingPhiHolds.isEmpty()) {
-                for (Instruction phi : pendingPhiHolds) emitHold(sb, phi, phi.getResult());
+                for (Instruction phi : pendingPhiHolds) emitPlainHold(sb, phi, phi.getResult());
                 pendingPhiHolds.clear();
             }
             sb.append(emitInstruction(inst, List.of()));
             if (inst.getRcHold() < 0 || rcHoldCount == 0) continue;
             switch (inst.getOpcode()) {
                 case PHI -> pendingPhiHolds.add(inst);
+                case CHECKCAST, CAST -> emitPlainHold(sb, inst, inst.getResult());
                 case NEW -> {
                     boolean held = emitHold(sb, inst, inst.getResult());
                     // An object stored only in a weak field never gets a last strong decrement.
@@ -636,14 +637,14 @@ public class LlvmFunctionEmitter {
                 case NEW_ARRAY -> {
                     if (!inst.isRcManagedArray()) emitHold(sb, inst, inst.getResult());
                 }
-                case STORE -> emitHold(sb, inst, inst.getOperands().getFirst());
+                case STORE -> emitPlainHold(sb, inst, inst.getOperands().getFirst());
                 case GET_FIELD, ALOAD, GET_STATIC -> { }
                 default -> {
                     if (!(inst.isPolymorphicSignature() && heldInline.contains(inst))) emitHold(sb, inst, inst.getResult());
                 }
             }
         }
-        for (Instruction phi : pendingPhiHolds) emitHold(sb, phi, phi.getResult());
+        for (Instruction phi : pendingPhiHolds) emitPlainHold(sb, phi, phi.getResult());
 
         Map<BasicBlock, String> targetRedirects = Collections.emptyMap();
         if (isExit && !ranges.isEmpty()) {
@@ -705,6 +706,16 @@ public class LlvmFunctionEmitter {
         if (hp == null) return false;
         sb.append("  call void @__jnative_rc_hold(i8** ").append(hp).append(", i8* ").append(ref).append(")\n");
         return true;
+    }
+
+    private void emitPlainHold(StringBuilder sb, Instruction inst, Value value) {
+        if (value == null || value.getType() == null) return;
+        Type t = value.getType();
+        if (!(t.isReference() || t.isArray() || t.isNull() || t.isUnknown())) return;
+        String hp = holdPointer(sb, inst);
+        if (hp == null) return;
+        String ref = castValueToType(sb, getLlvmValue(sb, value), t, Type.reference("java/lang/Object"));
+        sb.append("  store i8* ").append(ref).append(", i8** ").append(hp).append("\n");
     }
 
     private boolean emitHeldLoad(StringBuilder sb, Instruction inst, String resultName, String llvmType, String typedPointer) {

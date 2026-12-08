@@ -501,7 +501,7 @@ void* __jnative_fn_java_lang_reflect_Array_get__Ljava_lang_Object_I_Ljava_lang_O
         return NULL;
     }
 
-    int32_t elem_size = *(int32_t*)((char*)array + JAVA_ARR_ELEM_SIZE_OFFSET);
+    int32_t elem_size = jnative_array_elem_size(array);
     char* elem = (char*)jnative_array_data(array) + ((size_t)index * elem_size);
 
     char type_char = desc[1];
@@ -535,10 +535,7 @@ void __jnative_fn_java_lang_reflect_Array_set__Ljava_lang_Object_ILjava_lang_Obj
             array_throw_iae("array element type mismatch");
         }
         void** slot = (void**)array_element_address(array, index, (int32_t)sizeof(void*));
-        __jnative_rc_inc(value);
-        void* old = *slot;
-        *slot = value;
-        __jnative_rc_dec(old);
+        __jnative_rc_store(slot, value, array);
         return;
     }
 

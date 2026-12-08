@@ -131,6 +131,12 @@ public final class AllocatorLastUseLifetimeStrategy implements LifetimeAnalysisS
             if (!insideLiveLoop(loops, p.getBlock(), site, liveness)) filtered.add(p);
         } }
         if (!filtered.isEmpty()) return dedup(filtered, dom);
+        if (allocVal instanceof Temporary t && t.getDefiningInstruction() != null) {
+            BasicBlock defBlock = t.getDefiningInstruction().getParent();
+            for (Set<BasicBlock> body : loops.values()) {
+                if (body.contains(defBlock)) return null;
+            }
+        }
 
         List<BasicBlock> returnBlocks = new ArrayList<>();
         for (BasicBlock block : func.getBlocks()) {

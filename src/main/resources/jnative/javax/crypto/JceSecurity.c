@@ -199,10 +199,7 @@ static void init_crypto_permissions_map(ReflectionClass* cp_cls, void* cp) {
             "CryptoPermissions.perms cannot be constructed"));
     }
     map_ctor(map);
-    void* old_map = *(void**)((char*)cp + perms->offset);
-    __jnative_rc_inc(map);
-    *(void**)((char*)cp + perms->offset) = map;
-    __jnative_rc_dec(old_map);
+    __jnative_rc_store((void**)((char*)cp + perms->offset), map, cp);
 }
 
 static void* make_empty_crypto_permissions(void) {

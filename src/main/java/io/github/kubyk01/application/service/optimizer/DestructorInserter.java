@@ -159,7 +159,7 @@ public class DestructorInserter {
                 continue;
             }
 
-            if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK) continue;
+            if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK && !heapStackSite(site)) continue;
 
             Type type = site.getType();
             if (type.isUnknown() || type.isNull()) continue;
@@ -2360,9 +2360,19 @@ private void emitDestructionGuard(BasicBlock entry,
      */
     private record DestructorPlacement(int index, Instruction lastStore) {}
 
+    private final Map<Function, Set<BasicBlock>> loopBlocks = new ConcurrentHashMap<>();
+
+    private boolean heapStackSite(AllocationSite site) {
+        if (!(siteToValue.get(site) instanceof Temporary t)) return false;
+        Instruction def = t.getDefiningInstruction();
+        BasicBlock block = def == null || def.getOpcode() != Opcode.NEW ? null : def.getParent();
+        Function func = block == null ? null : block.getFunction();
+        return func != null && loopBlocks.computeIfAbsent(func, ScalarReplacer::computeLoopBlocks).contains(block);
+    }
+
     private boolean destroysAt(AllocationSite site, DestructionPoint dp) {
         if (lifetimeResult.getShallowSites().contains(site)) return true;
-        if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK) return true;
+        if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK && !heapStackSite(site)) return true;
         Type type = site.getType();
         if (type == null || type.isUnknown() || type.isNull() || !isManagedType(type)) return false;
         if (!isLiveReference(dp.getObjectRef()) || !objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) return false;

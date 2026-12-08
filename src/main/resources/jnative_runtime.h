@@ -341,6 +341,10 @@ extern "C" {
 #define JAVA_ARR_LENGTH_OFFSET     8
 #define JAVA_ARR_ELEM_SIZE_OFFSET 12
 #define JAVA_ARR_HDR              16
+#define JAVA_ARR_PREFIX           16
+#define JAVA_ARR_ELEM_MASK        0x000000ff
+#define JAVA_ARR_FLAG_PREFIXED    0x40000000
+#define JAVA_ARR_FLAG_MANAGED     0x20000000
 
 /* FileDescriptor layout: vtable at 0, raw kernel fd at 8, handle at 16. */
 #define FILE_HEADER_SIZE     8
@@ -1439,21 +1443,34 @@ static inline void* jnative_string(const char* s)
  * jnative_class_by_name lookup entirely for callers that know the class
  * (String's backing [B, the fixed klass of a lambda, ...).
  */
+static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
+                                           int32_t length,
+                                           int32_t elem_size,
+                                           int prefixed)
+{
+    if (length < 0) length = 0;
+    size_t prefix = prefixed ? (size_t)JAVA_ARR_PREFIX : 0;
+    size_t total = prefix + (size_t)JAVA_ARR_HDR + (size_t)length * (size_t)elem_size;
+    void* base = __jnative_obj_alloc(total);
+    if (base == NULL) return NULL;
+    void* arr = (char*)base + prefix;
+
+    *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET) = cls;
+    *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
+    *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      =
+        elem_size | (prefixed ? JAVA_ARR_FLAG_PREFIXED : 0);
+    __jnative_array_born(arr);
+    __jnative_native_born(arr);
+    return arr;
+}
+
 static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
                                                    int32_t length,
                                                    int32_t elem_size)
 {
-    if (length < 0) length = 0;
-    size_t total = (size_t)JAVA_ARR_HDR + (size_t)length * (size_t)elem_size;
-    void* arr = __jnative_obj_alloc(total);
-    if (arr == NULL) return NULL;
-
-    *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET) = cls;
-    *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
-    *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      = elem_size;
-    __jnative_array_born(arr);
-    __jnative_native_born(arr);
-    return arr;
+    int prefixed = cls != NULL && cls->cname != NULL && cls->cname[0] == '['
+        && (cls->cname[1] == 'L' || cls->cname[1] == '[');
+    return jnative_array_alloc_ex(cls, length, elem_size, prefixed);
 }
 
 static inline void* jnative_array_alloc(const char* klass_name,
@@ -1618,7 +1635,7 @@ static inline int32_t jnative_array_length(void* arr)
 static inline int32_t jnative_array_elem_size(void* arr)
 {
     if (arr == NULL) return -1;
-    return *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET);
+    return *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET) & JAVA_ARR_ELEM_MASK;
 }
 
 static inline void* jnative_array_data(void* arr)
