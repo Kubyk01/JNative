@@ -122,7 +122,6 @@ public class EscapeSummaryBuilder {
         List<int[]> calleeIds = LlvmUtil.parallelMapOrdered(live, scheduler, f -> {
             Set<String> seen = new HashSet<>();
             Set<String> dispatched = new HashSet<>();
-            BitSet hit = new BitSet();
             int[] out = new int[8];
             int k = 0;
             for (BasicBlock b : f.getBlocks()) {
@@ -142,14 +141,18 @@ public class EscapeSummaryBuilder {
                     }
                     for (String key : keys) {
                         Integer id = idOf.get(key);
-                        if (id == null || hit.get(id)) continue;
-                        hit.set(id);
+                        if (id == null) continue;
                         if (k == out.length) out = Arrays.copyOf(out, k * 2);
                         out[k++] = id;
                     }
                 }
             }
-            return Arrays.copyOf(out, k);
+            Arrays.sort(out, 0, k);
+            int u = 0;
+            for (int i = 0; i < k; i++) {
+                if (u == 0 || out[u - 1] != out[i]) out[u++] = out[i];
+            }
+            return Arrays.copyOf(out, u);
         });
         int[][] callees = calleeIds.toArray(new int[0][]);
         calleeIds = null;

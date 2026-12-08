@@ -9,7 +9,7 @@ int32_t __jnative_fn_java_lang_ref_PhantomReference_refersTo0__Ljava_lang_Object
         void* this_ref, void* o)
 {
     if (this_ref == NULL) return 0;
-    return __atomic_load_n(__jnative_referent_slot(this_ref), __ATOMIC_ACQUIRE) == o;
+    return jn_ref_get_acq(__jnative_referent_slot(this_ref)) == o;
 }
 void __jnative_fn_java_lang_ref_PhantomReference_clear0___V(void* this_ref) {
     if (this_ref == NULL) {

@@ -557,7 +557,7 @@ void __jnative_override_jdk_internal_reflect_Reflection_ensureNativeAccess__Ljav
             "Reflection.ensureNativeAccess: Module.ensureNativeAccess is not linked"));
     }
     void* module = current_class != NULL
-        ? ((ReflectionClass*)current_class)->module
+        ? jn_decode(((ReflectionClass*)current_class)->module)
         : (void*)&jnative_unnamed_module;
     if (module == NULL) return;
     fn_java_lang_Module_ensureNativeAccess__Ljava_lang_Class_Ljava_lang_String_Ljava_lang_Class_Z_V(

@@ -65,9 +65,9 @@ JNATIVE_NORETURN static void mhfa_throw_internal_error(const char* what, void* f
     const char* name = "<unknown>";
     int32_t name_len = 9;
     if (field != NULL) {
-        ReflectionClass* declaring = *(ReflectionClass**)((char*)field + JNATIVE_FIELD_CLAZZ_OFFSET);
+        ReflectionClass* declaring = JN_FIELD_REF(field, JNATIVE_FIELD_CLAZZ_OFFSET);
         if (declaring != NULL && declaring->cname != NULL) owner = declaring->cname;
-        void* name_str = *(void**)((char*)field + JNATIVE_FIELD_NAME_OFFSET);
+        void* name_str = JN_FIELD_REF(field, JNATIVE_FIELD_NAME_OFFSET);
         const char* bytes = name_str != NULL ? __jnative_read_string_bytes(name_str, &name_len) : NULL;
         if (bytes != NULL) name = bytes;
         else name_len = 9;
@@ -76,25 +76,8 @@ JNATIVE_NORETURN static void mhfa_throw_internal_error(const char* what, void* f
     __jnative_throw_exception(__jnative_construct_exception("vtable_java_lang_InternalError", msg));
 }
 
-static int32_t mhfa_field_slot = -1;
-
 static void* mhfa_field(void* self) {
-    int32_t off = __atomic_load_n(&mhfa_field_slot, __ATOMIC_ACQUIRE);
-    if (off < 0) {
-        for (ReflectionClass* c = jnative_class_by_name("jdk/internal/reflect/FieldAccessorImpl");
-             c != NULL && off < 0; c = c->superclass) {
-            if (c->fields == NULL) continue;
-            for (ReflectionField** fp = c->fields; *fp != NULL; fp++) {
-                if ((*fp)->name != NULL && strcmp((const char*)(*fp)->name, "field") == 0) {
-                    off = (*fp)->offset;
-                    break;
-                }
-            }
-        }
-        if (off < 0) mhfa_throw_internal_error("FieldAccessorImpl.field is not present in the image", NULL);
-        __atomic_store_n(&mhfa_field_slot, off, __ATOMIC_RELEASE);
-    }
-    return *(void**)((char*)self + off);
+    return JN_FIELD_REF(self, JN_OFF(FieldAccessorImpl_field));
 }
 
 static int mhfa_is_static(void* field) {
@@ -109,7 +92,7 @@ static void* mhfa_address(void* self, void* obj, int for_set) {
         return (void*)(intptr_t)addr;
     }
     if (obj == NULL) __jnative_throw_null_pointer_exception();
-    void* declaring = *(void**)((char*)field + JNATIVE_FIELD_CLAZZ_OFFSET);
+    void* declaring = JN_FIELD_REF(field, JNATIVE_FIELD_CLAZZ_OFFSET);
     if (!__jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(
             declaring, __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(obj))) {
         __jnative_throw_exception(for_set
@@ -128,11 +111,11 @@ static int mhfa_read_only(void* self, void* obj) {
 void* __jnative_override_jdk_internal_reflect_MethodHandleAccessorFactory_newFieldAccessor(void* field, int32_t is_read_only) {
     if (field == NULL) __jnative_throw_null_pointer_exception();
     fn_jdk_internal_reflect_MethodHandleAccessorFactory_ensureClassInitialized__Ljava_lang_Class__V(
-        *(void**)((char*)field + JNATIVE_FIELD_CLAZZ_OFFSET));
+        JN_FIELD_REF(field, JNATIVE_FIELD_CLAZZ_OFFSET));
 
     size_t count = sizeof(mhfa_kinds) / sizeof(mhfa_kinds[0]);
     const MhfaKind* kind = &mhfa_kinds[count - 1];
-    ReflectionClass* type = *(ReflectionClass**)((char*)field + JNATIVE_FIELD_TYPE_OFFSET);
+    ReflectionClass* type = JN_FIELD_REF(field, JNATIVE_FIELD_TYPE_OFFSET);
     if (type != NULL && type->primitive != NULL && type->cname != NULL) {
         for (size_t i = 0; i + 1 < count; i++) {
             if (strcmp(type->cname, mhfa_kinds[i].primitive) == 0) {
@@ -239,8 +222,10 @@ void __jnative_override_jdk_internal_reflect_MethodHandleDoubleFieldAccessorImpl
 }
 
 void* __jnative_override_jdk_internal_reflect_MethodHandleObjectFieldAccessorImpl_get(void* self, void* obj) {
+    void* slot = mhfa_address(self, obj, 0);
+    if (!mhfa_is_static(mhfa_field(self))) return jn_decode(__atomic_load_n((jn_ref_t*)slot, __ATOMIC_SEQ_CST));
     void* v;
-    __atomic_load((void**)mhfa_address(self, obj, 0), &v, __ATOMIC_SEQ_CST);
+    __atomic_load((void**)slot, &v, __ATOMIC_SEQ_CST);
     return v;
 }
 
@@ -250,17 +235,17 @@ void __jnative_override_jdk_internal_reflect_MethodHandleObjectFieldAccessorImpl
         fn_jdk_internal_reflect_FieldAccessorImpl_throwFinalFieldIllegalAccessException__Ljava_lang_Object__V(self, value);
     }
     void* field = mhfa_field(self);
-    void* type = *(void**)((char*)field + JNATIVE_FIELD_TYPE_OFFSET);
+    void* type = JN_FIELD_REF(field, JNATIVE_FIELD_TYPE_OFFSET);
     if (value != NULL && !__jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(
             type, __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(value))) {
         fn_jdk_internal_reflect_FieldAccessorImpl_throwSetIllegalArgumentException__Ljava_lang_Object__V(self, value);
     }
-    void** slot = (void**)mhfa_address(self, obj, 1);
+    void* slot = mhfa_address(self, obj, 1);
     if (!mhfa_is_static(mhfa_field(self))) {
         __jnative_ref_store(obj, slot, value);
         return;
     }
     __jnative_rc_inc(value);
-    void* old = __atomic_exchange_n(slot, value, __ATOMIC_SEQ_CST);
+    void* old = __atomic_exchange_n((void**)slot, value, __ATOMIC_SEQ_CST);
     __jnative_rc_dec(old);
 }

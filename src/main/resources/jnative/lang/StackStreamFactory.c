@@ -209,7 +209,7 @@ static void* ssf_new_resolved_method_name(const SsfFrame* frame) {
     size_t off = ssf_rmn_trailer_offset(rmn);
     void* obj = jnative_alloc_object_at_least(rmn, off + sizeof(SsfRmnTrailer));
     if (obj == NULL) __jnative_throw_out_of_memory_error_ctx("StackWalker ResolvedMethodName");
-    *(void**)((char*)obj + JNATIVE_RMN_VMHOLDER_OFFSET) = frame->cls;
+    JN_SET_FIELD_REF(obj, JNATIVE_RMN_VMHOLDER_OFFSET, frame->cls);
     SsfRmnTrailer* t = (SsfRmnTrailer*)((char*)obj + off);
     t->magic = SSF_RMN_MAGIC;
     t->method = *frame;
@@ -221,14 +221,14 @@ static const SsfFrame* ssf_rmn_method(void* obj) {
     ReflectionClass* rmn = ssf_rmn_class();
     if (obj == NULL || rmn == NULL) return NULL;
     if (vt == NULL) vt = jnative_lookup_class_vtable(rmn);
-    if (vt == NULL || *(void**)obj != vt) return NULL;
+    if (vt == NULL || jn_obj_class(obj) != vt) return NULL;
     SsfRmnTrailer* t = (SsfRmnTrailer*)((char*)obj + ssf_rmn_trailer_offset(rmn));
     return t->magic == SSF_RMN_MAGIC ? &t->method : NULL;
 }
 
 static void ssf_fill_member_name_jdk21(void* sfi, const SsfFrame* frame) {
     if (!ssf_offset_ok(&JNATIVE_SFI_MEMBERNAME_OFFSET)) return;
-    void* mn = *(void**)((char*)sfi + JNATIVE_SFI_MEMBERNAME_OFFSET);
+    void* mn = JN_FIELD_REF(sfi, JNATIVE_SFI_MEMBERNAME_OFFSET);
     if (mn == NULL) return;
 
     int32_t kind;
@@ -244,18 +244,18 @@ static void ssf_fill_member_name_jdk21(void* sfi, const SsfFrame* frame) {
     int32_t flags = ssf_member_flags(frame) | (kind << MN_REFERENCE_KIND_SHIFT);
 
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_CLAZZ_OFFSET)) {
-        *(void**)((char*)mn + JNATIVE_MEMBERNAME_CLAZZ_OFFSET) = frame->cls;
+        JN_SET_FIELD_REF(mn, JNATIVE_MEMBERNAME_CLAZZ_OFFSET, frame->cls);
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_NAME_OFFSET)) {
         void* v = ssf_string(frame->name);
         __jnative_rc_inc(v);
-        void* old = __atomic_exchange_n((void**)((char*)mn + JNATIVE_MEMBERNAME_NAME_OFFSET), v, __ATOMIC_ACQ_REL);
+        void* old = jn_ref_xchg((char*)mn + JNATIVE_MEMBERNAME_NAME_OFFSET, v);
         __jnative_rc_dec(old);
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_TYPE_OFFSET)) {
         void* v = ssf_string(frame->descriptor);
         __jnative_rc_inc(v);
-        void* old = __atomic_exchange_n((void**)((char*)mn + JNATIVE_MEMBERNAME_TYPE_OFFSET), v, __ATOMIC_ACQ_REL);
+        void* old = jn_ref_xchg((char*)mn + JNATIVE_MEMBERNAME_TYPE_OFFSET, v);
         __jnative_rc_dec(old);
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_FLAGS_OFFSET)) {
@@ -269,7 +269,7 @@ static void ssf_fill_member_name_jdk21(void* sfi, const SsfFrame* frame) {
 static void ssf_fill_frame_info(void* cfi, const SsfFrame* frame, int class_only) {
     void* holder = class_only ? (void*)frame->cls : ssf_new_resolved_method_name(frame);
     __jnative_rc_inc(holder);
-    __jnative_rc_dec(__atomic_exchange_n((void**)((char*)cfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET), holder, __ATOMIC_ACQ_REL));
+    __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET, holder));
     if (ssf_offset_ok(&JNATIVE_CFI_FLAGS_OFFSET)) {
         int32_t* flags = (int32_t*)((char*)cfi + JNATIVE_CFI_FLAGS_OFFSET);
 
@@ -278,10 +278,10 @@ static void ssf_fill_frame_info(void* cfi, const SsfFrame* frame, int class_only
     if (!class_only) {
 
         if (ssf_offset_ok(&JNATIVE_SFI_NAME_OFFSET)) {
-            __jnative_rc_dec(__atomic_exchange_n((void**)((char*)cfi + JNATIVE_SFI_NAME_OFFSET), NULL, __ATOMIC_ACQ_REL));
+            __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_SFI_NAME_OFFSET, NULL));
         }
         if (ssf_offset_ok(&JNATIVE_SFI_TYPE_OFFSET)) {
-            __jnative_rc_dec(__atomic_exchange_n((void**)((char*)cfi + JNATIVE_SFI_TYPE_OFFSET), NULL, __ATOMIC_ACQ_REL));
+            __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_SFI_TYPE_OFFSET, NULL));
         }
         if (ssf_offset_ok(&JNATIVE_SFI_BCI_OFFSET)) {
             *(int32_t*)((char*)cfi + JNATIVE_SFI_BCI_OFFSET) = 0;
@@ -294,7 +294,6 @@ static int32_t ssf_fill(SsfWalk* walk, int64_t mode, int32_t batchSize,
     if (frames == NULL) __jnative_throw_null_pointer_exception();
     int32_t length = jnative_array_length(frames);
     if (length < 0) return startIndex;
-    void** slots = (void**)jnative_array_data(frames);
     int class_only = (mode & SSF_CLASS_INFO_ONLY) != 0;
     int new_layout = ssf_new_layout();
     int32_t end = startIndex;
@@ -303,15 +302,16 @@ static int32_t ssf_fill(SsfWalk* walk, int64_t mode, int32_t batchSize,
            && end < length) {
         const SsfFrame* frame = &walk->frames[walk->next];
         if (new_layout) {
-            if (slots[end] == NULL) {
+            void* slot_obj = jn_arr_get(frames, end);
+            if (slot_obj == NULL) {
                 ssf_throw("vtable_java_lang_InternalError",
                           "StackWalker: frame buffer slot is not allocated");
             }
-            ssf_fill_frame_info(slots[end], frame, class_only);
+            ssf_fill_frame_info(slot_obj, frame, class_only);
         } else if (class_only) {
-            slots[end] = frame->cls;
-        } else if (slots[end] != NULL) {
-            ssf_fill_member_name_jdk21(slots[end], frame);
+            jn_arr_put(frames, end, frame->cls);
+        } else if (jn_arr_get(frames, end) != NULL) {
+            ssf_fill_member_name_jdk21(jn_arr_get(frames, end), frame);
         }
         walk->next++;
         end++;
@@ -419,17 +419,17 @@ int jnative_stack_frame_expand(void* sfi) {
         return 0;
     }
     const SsfFrame* m = ssf_rmn_method(
-        *(void**)((char*)sfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET));
+        JN_FIELD_REF(sfi, JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET));
     if (m == NULL) return 0;
-    void** name = (void**)((char*)sfi + JNATIVE_SFI_NAME_OFFSET);
-    void** type = (void**)((char*)sfi + JNATIVE_SFI_TYPE_OFFSET);
-    if (*name == NULL) {
-        *name = ssf_string(m->name);
-        __jnative_rc_inc(*name);
+    if (JN_FIELD_REF(sfi, JNATIVE_SFI_NAME_OFFSET) == NULL) {
+        void* name = ssf_string(m->name);
+        __jnative_rc_inc(name);
+        JN_SET_FIELD_REF(sfi, JNATIVE_SFI_NAME_OFFSET, name);
     }
-    if (*type == NULL) {
-        *type = ssf_string(m->descriptor);
-        __jnative_rc_inc(*type);
+    if (JN_FIELD_REF(sfi, JNATIVE_SFI_TYPE_OFFSET) == NULL) {
+        void* type = ssf_string(m->descriptor);
+        __jnative_rc_inc(type);
+        JN_SET_FIELD_REF(sfi, JNATIVE_SFI_TYPE_OFFSET, type);
     }
     return 1;
 }
@@ -439,11 +439,11 @@ int jnative_stack_frame_describe(void* sfi, ReflectionClass** out_cls,
     if (sfi == NULL) return 0;
     if (ssf_new_layout()) {
         const SsfFrame* m = ssf_rmn_method(
-            *(void**)((char*)sfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET));
+            JN_FIELD_REF(sfi, JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET));
         if (m == NULL) return 0;
         if (!jnative_stack_frame_expand(sfi)) return 0;
         *out_cls = m->cls;
-        *out_name = *(void**)((char*)sfi + JNATIVE_SFI_NAME_OFFSET);
+        *out_name = JN_FIELD_REF(sfi, JNATIVE_SFI_NAME_OFFSET);
         *out_modifiers = m->modifiers;
         return 1;
     }
@@ -452,12 +452,12 @@ int jnative_stack_frame_describe(void* sfi, ReflectionClass** out_cls,
         || !ssf_offset_ok(&JNATIVE_MEMBERNAME_NAME_OFFSET)) {
         return 0;
     }
-    void* mn = *(void**)((char*)sfi + JNATIVE_SFI_MEMBERNAME_OFFSET);
+    void* mn = JN_FIELD_REF(sfi, JNATIVE_SFI_MEMBERNAME_OFFSET);
     if (mn == NULL) return 0;
-    ReflectionClass* cls = *(ReflectionClass**)((char*)mn + JNATIVE_MEMBERNAME_CLAZZ_OFFSET);
+    ReflectionClass* cls = JN_FIELD_REF(mn, JNATIVE_MEMBERNAME_CLAZZ_OFFSET);
     if (cls == NULL) return 0;
     *out_cls = cls;
-    *out_name = *(void**)((char*)mn + JNATIVE_MEMBERNAME_NAME_OFFSET);
+    *out_name = JN_FIELD_REF(mn, JNATIVE_MEMBERNAME_NAME_OFFSET);
     *out_modifiers = ssf_offset_ok(&JNATIVE_MEMBERNAME_FLAGS_OFFSET)
         ? (*(int32_t*)((char*)mn + JNATIVE_MEMBERNAME_FLAGS_OFFSET) & 0xFFFF) : 0;
     return 1;

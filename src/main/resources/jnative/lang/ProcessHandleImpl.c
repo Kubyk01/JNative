@@ -202,7 +202,7 @@ static void ph_set_ref(void* obj, int off, void* value)
 {
     if (off <= 0 || value == NULL) return;
     __jnative_rc_inc(value);
-    *(void**)((char*)obj + off) = value;
+    JN_SET_FIELD_REF(obj, off, value);
 }
 
 static void ph_set_long(void* obj, int off, int64_t value)

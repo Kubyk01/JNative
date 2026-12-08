@@ -164,13 +164,12 @@ static void* create_main_thread_group(void) {
     void* vtable = __jnative_own_class_vtable("java/lang/ThreadGroup");
     if (vtable == NULL) return NULL;
 
-    void* tg = calloc(1, (size_t)TG_OBJECT_SIZE);
+    void* tg = __jnative_obj_alloc((size_t)TG_OBJECT_SIZE);
     if (tg == NULL) return NULL;
 
-    *(void**)tg = vtable;
-    *(void**)((char*)tg + TG_NAME_OFFSET) =
-        __jnative_make_string_obj("main", 4);
-    __jnative_rc_inc(*(void**)((char*)tg + TG_NAME_OFFSET));
+    jn_obj_set_class(tg, vtable);
+    JN_SET_FIELD_REF(tg, TG_NAME_OFFSET, __jnative_make_string_obj("main", 4));
+    __jnative_rc_inc(JN_FIELD_REF(tg, TG_NAME_OFFSET));
     *(int32_t*)((char*)tg + TG_MAXPRIORITY_OFFSET) =
         JNATIVE_THREAD_MAX_PRIORITY;
     /* vmAllowSuspension only exists on JDKs that predate JDK-8283117; on
@@ -195,12 +194,12 @@ static void* create_main_thread_field_holder(void* group) {
     void* vtable = __jnative_own_class_vtable("java/lang/Thread$FieldHolder");
     if (vtable == NULL) return NULL;
 
-    void* fh = calloc(1, (size_t)FH_OBJECT_SIZE);
+    void* fh = __jnative_obj_alloc((size_t)FH_OBJECT_SIZE);
     if (fh == NULL) return NULL;
 
-    *(void**)fh = vtable;
+    jn_obj_set_class(fh, vtable);
     __jnative_rc_inc(group);
-    *(void**)((char*)fh + FH_GROUP_OFFSET)    = group;
+    JN_SET_FIELD_REF(fh, FH_GROUP_OFFSET, group);
     *(int32_t*)((char*)fh + FH_PRIORITY_OFFSET) =
         JNATIVE_THREAD_NORM_PRIORITY;
     *(uint8_t*)((char*)fh + FH_DAEMON_OFFSET) = 0;
@@ -269,15 +268,14 @@ static void* create_thread_object(void) {
     void* vtable = __jnative_own_class_vtable("java/lang/Thread");
     if (vtable == NULL) return NULL;
 
-    void* t = calloc(1, (size_t)THREAD_OBJECT_SIZE);
+    void* t = __jnative_obj_alloc((size_t)THREAD_OBJECT_SIZE);
     if (t == NULL) return NULL;
 
-    *(void**)t = vtable;
+    jn_obj_set_class(t, vtable);
 
     if (THREAD_NAME_OFFSET >= 0) {
-        *(void**)((char*)t + THREAD_NAME_OFFSET) =
-            __jnative_make_string_obj("main", 4);
-        __jnative_rc_inc(*(void**)((char*)t + THREAD_NAME_OFFSET));
+        JN_SET_FIELD_REF(t, THREAD_NAME_OFFSET, __jnative_make_string_obj("main", 4));
+        __jnative_rc_inc(JN_FIELD_REF(t, THREAD_NAME_OFFSET));
     }
 
     if (THREAD_TID_OFFSET >= 0) {
@@ -289,7 +287,7 @@ static void* create_thread_object(void) {
         void* group  = create_main_thread_group();
         void* holder = create_main_thread_field_holder(group);
         __jnative_rc_inc(holder);
-        *(void**)((char*)t + THREAD_HOLDER_OFFSET) = holder;
+        JN_SET_FIELD_REF(t, THREAD_HOLDER_OFFSET, holder);
     }
 
     if (THREAD_INTERRUPTLOCK_OFFSET >= 0) {
@@ -310,7 +308,7 @@ static void* create_thread_object(void) {
             ? jnative_alloc_object(obj_cls)
             : NULL;
         __jnative_rc_inc(interrupt_lock);
-        *(void**)((char*)t + THREAD_INTERRUPTLOCK_OFFSET) = interrupt_lock;
+        JN_SET_FIELD_REF(t, THREAD_INTERRUPTLOCK_OFFSET, interrupt_lock);
     }
 
     return t;
@@ -449,7 +447,7 @@ void __jnative_thread_counts(int32_t* live_out, int32_t* daemon_out,
 
 static int thread_is_daemon(ThreadState* s) {
     if (THREAD_HOLDER_OFFSET >= 0 && FH_DAEMON_OFFSET >= 0 && s->java_thread != NULL) {
-        void* holder = *(void**)((char*)s->java_thread + THREAD_HOLDER_OFFSET);
+        void* holder = JN_FIELD_REF(s->java_thread, THREAD_HOLDER_OFFSET);
         if (holder != NULL) return *(uint8_t*)((char*)holder + FH_DAEMON_OFFSET) != 0;
     }
     return s->is_daemon;
@@ -1098,12 +1096,11 @@ void* __jnative_fn_java_lang_Thread_getThreads____Ljava_lang_Thread_(void) {
         NULL, count, "[Ljava/lang/Thread;");
 
     if (array != NULL) {
-        void** slots = (void**)((char*)array + JAVA_ARR_HDR);
         int32_t i = 0;
         for (ThreadState* s = thread_table; s && i < count; s = s->next) {
             if (s->java_thread != NULL) {
                 __jnative_rc_inc(s->java_thread);
-                slots[i++] = s->java_thread;
+                jn_arr_put(array, i++, s->java_thread);
             }
         }
     }

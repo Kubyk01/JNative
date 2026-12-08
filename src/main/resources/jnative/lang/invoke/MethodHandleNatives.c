@@ -127,8 +127,8 @@
 
 #include "jnative_runtime.h"
 
-static void mhn_put_ref(void* owner, void** slot, void* value) {
-    __jnative_rc_store(slot, value, owner);
+static void mhn_put_ref(void* owner, void* slot, void* value) {
+    __jnative_rc_store_ref(slot, value, owner);
 }
 
 /*
@@ -155,11 +155,11 @@ static void mhn_put_ref(void* owner, void** slot, void* value) {
  * implemented here.
  */
 
-#define MEMBERNAME_FIELD_CLAZZ       8
-#define MEMBERNAME_FIELD_NAME       16
-#define MEMBERNAME_FIELD_TYPE       24
-#define MEMBERNAME_FIELD_FLAGS      32
-#define MEMBERNAME_FIELD_RESOLUTION 40
+#define MEMBERNAME_FIELD_CLAZZ      JN_OFF(MemberName_clazz)
+#define MEMBERNAME_FIELD_NAME       JN_OFF(MemberName_name)
+#define MEMBERNAME_FIELD_TYPE       JN_OFF(MemberName_type)
+#define MEMBERNAME_FIELD_FLAGS      JN_OFF(MemberName_flags)
+#define MEMBERNAME_FIELD_RESOLUTION JN_OFF(MemberName_resolution)
 
 /*
  * java.lang.invoke.MethodHandleNatives.Constants
@@ -324,7 +324,7 @@ static void mhn_put_ref(void* owner, void** slot, void* value) {
  */
 static const char* reflect_kind_of(void* obj) {
     if (obj == NULL) return NULL;
-    void* vtable = *(void**)obj;
+    void* vtable = jn_obj_class(obj);
     if (vtable == NULL) return NULL;
     return ((JNativeVTable*)vtable)->name;
 }
@@ -583,14 +583,14 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_init__Ljava_lang_invoke_M
     }
 
     if (strcmp(kind, "java/lang/reflect/Method") == 0) {
-        void* clazz     = *(void**)((char*)target + JNATIVE_METHOD_CLAZZ_OFFSET);
-        void* name      = *(void**)((char*)target + JNATIVE_METHOD_NAME_OFFSET);
+        void* clazz     = JN_FIELD_REF(target, JNATIVE_METHOD_CLAZZ_OFFSET);
+        void* name      = JN_FIELD_REF(target, JNATIVE_METHOD_NAME_OFFSET);
         int32_t modifiers = *(int32_t*)((char*)target + JNATIVE_METHOD_MODIFIERS_OFFSET);
         void* method_type = method_get_type(target);
 
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_CLAZZ), clazz);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_NAME), name);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_TYPE), method_type);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_CLAZZ, clazz);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_NAME, name);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_TYPE, method_type);
         /* Like HotSpot's init_method_MemberName: the refKind must be set, or a later
          * resolve() derives ACC_STATIC from REF_NONE and clears it. */
         int32_t ref_kind;
@@ -605,25 +605,25 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_init__Ljava_lang_invoke_M
     }
 
     if (strcmp(kind, "java/lang/reflect/Constructor") == 0) {
-        void* clazz     = *(void**)((char*)target + JNATIVE_CTOR_CLAZZ_OFFSET);
+        void* clazz     = JN_FIELD_REF(target, JNATIVE_CTOR_CLAZZ_OFFSET);
         int32_t modifiers = *(int32_t*)((char*)target + JNATIVE_CTOR_MODIFIERS_OFFSET);
 
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_CLAZZ), clazz);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_NAME), NULL);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_TYPE), NULL);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_CLAZZ, clazz);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_NAME, NULL);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_TYPE, NULL);
         *(int32_t*)((char*)self + MEMBERNAME_FIELD_FLAGS) =
             modifiers | MN_IS_CONSTRUCTOR | (JN_REF_newInvokeSpecial << MN_REFERENCE_KIND_SHIFT);
         return;
     }
 
     if (strcmp(kind, "java/lang/reflect/Field") == 0) {
-        void* clazz     = *(void**)((char*)target + JNATIVE_FIELD_CLAZZ_OFFSET);
-        void* name      = *(void**)((char*)target + JNATIVE_FIELD_NAME_OFFSET);
+        void* clazz     = JN_FIELD_REF(target, JNATIVE_FIELD_CLAZZ_OFFSET);
+        void* name      = JN_FIELD_REF(target, JNATIVE_FIELD_NAME_OFFSET);
         int32_t modifiers = *(int32_t*)((char*)target + JNATIVE_FIELD_MODIFIERS_OFFSET);
 
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_CLAZZ), clazz);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_NAME), name);
-        mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_TYPE), NULL);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_CLAZZ, clazz);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_NAME, name);
+        mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_TYPE, NULL);
         /* HotSpot's init_field_MemberName: getStatic/getField; MemberName(Field, true)
          * then turns it into the put variant itself. */
         int32_t ref_kind = (modifiers & JNATIVE_ACC_STATIC) ? JN_REF_getStatic : JN_REF_getField;
@@ -646,11 +646,11 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_init__Ljava_lang_invoke_M
         return;
     }
 
-    mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_TYPE), target);
+    mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_TYPE, target);
     *(int32_t*)((char*)self + MEMBERNAME_FIELD_FLAGS) = MN_IS_METHOD;
-    mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_CLAZZ), NULL);
-    mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_NAME), NULL);
-    mhn_put_ref(self, (void**)((char*)self + MEMBERNAME_FIELD_RESOLUTION), NULL);
+    mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_CLAZZ, NULL);
+    mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_NAME, NULL);
+    mhn_put_ref(self, (char*)self + MEMBERNAME_FIELD_RESOLUTION, NULL);
 }
 
 /*
@@ -687,9 +687,9 @@ void* __jnative_fn_java_lang_invoke_MethodHandleNatives_resolve__BLjava_lang_inv
     int32_t flags = *(int32_t*)((char*)member + MEMBERNAME_FIELD_FLAGS);
 
     ReflectionClass* cls =
-        (ReflectionClass*)*(void**)((char*)member + MEMBERNAME_FIELD_CLAZZ);
-    void* name_str = *(void**)((char*)member + MEMBERNAME_FIELD_NAME);
-    void* type_obj = *(void**)((char*)member + MEMBERNAME_FIELD_TYPE);
+        (ReflectionClass*)JN_FIELD_REF(member, MEMBERNAME_FIELD_CLAZZ);
+    void* name_str = JN_FIELD_REF(member, MEMBERNAME_FIELD_NAME);
+    void* type_obj = JN_FIELD_REF(member, MEMBERNAME_FIELD_TYPE);
 
     const char* name = NULL;
     if (name_str != NULL) {
@@ -837,7 +837,7 @@ void* __jnative_fn_java_lang_invoke_MethodHandleNatives_resolve__BLjava_lang_inv
      * makes those checks agree with the JVM's own resolution.
      */
     if (declaring_class != cls) {
-        mhn_put_ref(member, (void**)((char*)member + MEMBERNAME_FIELD_CLAZZ), declaring_class);
+        mhn_put_ref(member, (char*)member + MEMBERNAME_FIELD_CLAZZ, declaring_class);
     }
 
     return member;
@@ -879,7 +879,7 @@ void* __jnative_fn_java_lang_invoke_MethodHandleNatives_resolve__Ljava_lang_invo
     if (self == NULL) {
         return NULL;
     }
-    return *(void**)((char*)self + MEMBERNAME_FIELD_TYPE);
+    return JN_FIELD_REF(self, MEMBERNAME_FIELD_TYPE);
 }
 
 /*
@@ -965,9 +965,9 @@ static int membername_extract_field_identity(void* member,
     if (member == NULL) return 0;
 
     ReflectionClass* clazz =
-        (ReflectionClass*)*(void**)((char*)member + MEMBERNAME_FIELD_CLAZZ);
+        (ReflectionClass*)JN_FIELD_REF(member, MEMBERNAME_FIELD_CLAZZ);
     void* name_str =
-        *(void**)((char*)member + MEMBERNAME_FIELD_NAME);
+        JN_FIELD_REF(member, MEMBERNAME_FIELD_NAME);
 
     if (clazz == NULL || name_str == NULL) return 0;
 
@@ -1233,7 +1233,7 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal__
         return;
     }
 
-    mhn_put_ref(site, (void**)((char*)site + OBJECT_HEADER_SIZE), target);
+    mhn_put_ref(site, (char*)site + JN_OFF(CallSite_target), target);
 }
 
 /*
@@ -1249,7 +1249,7 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_setCallSiteTargetVolatile
         return;
     }
 
-    __jnative_rc_store((void**)((char*)site + OBJECT_HEADER_SIZE), target, site);
+    __jnative_rc_store_ref((char*)site + JN_OFF(CallSite_target), target, site);
 }
 
 /*
@@ -1319,7 +1319,7 @@ JNATIVE_NORETURN static void mh_throw(const char* vtable_symbol, const char* msg
 
 static ReflectionClass* mh_class_of(void* obj)
 {
-    void* first = *(void**)obj;
+    void* first = jn_obj_class(obj);
     if (first == NULL || __jnative_is_class_mirror(first)) return NULL;
     const char* name = ((JNativeVTable*)first)->name;
     return name != NULL ? jnative_class_by_name(name) : NULL;
@@ -1478,7 +1478,7 @@ static int mh_member_descriptor(void* member, void* type, char* out, int cap)
 {
     void* mtype = type;
     if (mtype != NULL) {
-        const char* tn = ((JNativeVTable*)*(void**)mtype)->name;
+        const char* tn = ((JNativeVTable*)jn_obj_class(mtype))->name;
         if (tn == NULL || strcmp(tn, "java/lang/invoke/MethodType") != 0) mtype = NULL;
     }
     if (mtype == NULL) {
@@ -1504,7 +1504,7 @@ void* __jnative_methodhandle_invoke(void* mh, void** args, const char* site_desc
     char msg[1024];
     ReflectionClass* mh_cls = mh_class_of(mh);
     int member_off = mh_field_offset(mh_cls, "member");
-    void* member = member_off >= 0 ? *(void**)((char*)mh + member_off) : NULL;
+    void* member = member_off >= 0 ? JN_FIELD_REF(mh, member_off) : NULL;
     if (member == NULL) {
         snprintf(msg, sizeof(msg),
                  "MethodHandle.invoke%s: %s carries no direct MemberName; only direct method handles "
@@ -1514,9 +1514,9 @@ void* __jnative_methodhandle_invoke(void* mh, void** args, const char* site_desc
         mh_throw("vtable_java_lang_UnsupportedOperationException", msg);
     }
 
-    ReflectionClass* clazz = *(ReflectionClass**)((char*)member + MEMBERNAME_FIELD_CLAZZ);
-    void* name_str = *(void**)((char*)member + MEMBERNAME_FIELD_NAME);
-    void* type = *(void**)((char*)member + MEMBERNAME_FIELD_TYPE);
+    ReflectionClass* clazz = (ReflectionClass*)JN_FIELD_REF(member, MEMBERNAME_FIELD_CLAZZ);
+    void* name_str = JN_FIELD_REF(member, MEMBERNAME_FIELD_NAME);
+    void* type = JN_FIELD_REF(member, MEMBERNAME_FIELD_TYPE);
     int32_t flags = *(int32_t*)((char*)member + MEMBERNAME_FIELD_FLAGS);
     int32_t ref_kind = (flags & MN_REFERENCE_KIND_MASK) >> MN_REFERENCE_KIND_SHIFT;
 
@@ -1624,12 +1624,15 @@ void* __jnative_methodhandle_invoke(void* mh, void** args, const char* site_desc
             char* addr = (char*)recv
                 + __jnative_fn_java_lang_invoke_MethodHandleNatives_objectFieldOffset__Ljava_lang_invoke_MemberName__J(member);
             if (ref_kind == JN_REF_getField) {
-                MhValue v = mh_read(target_ret, addr);
-                raw = v.l;
-                if (!mh_is_ref(target_ret)) {
+                if (mh_is_ref(target_ret)) {
+                    raw = jn_ref_get_acq(addr);
+                } else {
+                    MhValue v = mh_read(target_ret, addr);
                     raw = calloc(1, sizeof(MhValue));
                     mh_write(target_ret, v, raw);
                 }
+            } else if (mh_is_ref(target_kinds[1])) {
+                __jnative_ref_store(recv, addr, conv[1]);
             } else {
                 mh_write(target_kinds[1], mh_read(target_kinds[1], &conv[1]), addr);
             }
@@ -1644,12 +1647,15 @@ void* __jnative_methodhandle_invoke(void* mh, void** args, const char* site_desc
                 mh_throw("vtable_java_lang_InternalError", msg);
             }
             if (ref_kind == JN_REF_getStatic) {
-                MhValue v = mh_read(target_ret, addr);
-                raw = v.l;
-                if (!mh_is_ref(target_ret)) {
+                if (mh_is_ref(target_ret)) {
+                    raw = __atomic_load_n((void**)addr, __ATOMIC_ACQUIRE);
+                } else {
+                    MhValue v = mh_read(target_ret, addr);
                     raw = calloc(1, sizeof(MhValue));
                     mh_write(target_ret, v, raw);
                 }
+            } else if (mh_is_ref(target_kinds[0])) {
+                __jnative_rc_store((void**)addr, conv[0], NULL);
             } else {
                 mh_write(target_kinds[0], mh_read(target_kinds[0], &conv[0]), addr);
             }

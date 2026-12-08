@@ -9,12 +9,12 @@ static ReflectionParameter* find_parameter_metadata(void* executable,
     if (out_count != NULL) *out_count = 0;
     if (executable == NULL) return NULL;
 
-    void* object_vtable = *(void**)executable;
+    void* object_vtable = jn_obj_class(executable);
     ReflectionClass* method_class = jnative_class_by_name("java/lang/reflect/Method");
     if (method_class != NULL
             && object_vtable == jnative_lookup_class_vtable(method_class)) {
-        ReflectionClass* declaring = *(ReflectionClass**)((char*)executable
-                + JNATIVE_METHOD_CLAZZ_OFFSET);
+        ReflectionClass* declaring = (ReflectionClass*)JN_FIELD_REF(executable,
+                JNATIVE_METHOD_CLAZZ_OFFSET);
         int32_t slot = *(int32_t*)((char*)executable + JNATIVE_METHOD_SLOT_OFFSET);
         if (declaring == NULL || declaring->methods == NULL || slot < 0) return NULL;
         for (ReflectionMethod** p = declaring->methods; *p != NULL; p++) {
@@ -30,8 +30,8 @@ static ReflectionParameter* find_parameter_metadata(void* executable,
         jnative_class_by_name("java/lang/reflect/Constructor");
     if (constructor_class != NULL
             && object_vtable == jnative_lookup_class_vtable(constructor_class)) {
-        ReflectionClass* declaring = *(ReflectionClass**)((char*)executable
-                + JNATIVE_CTOR_CLAZZ_OFFSET);
+        ReflectionClass* declaring = (ReflectionClass*)JN_FIELD_REF(executable,
+                JNATIVE_CTOR_CLAZZ_OFFSET);
         int32_t slot = *(int32_t*)((char*)executable + JNATIVE_CTOR_SLOT_OFFSET);
         if (declaring == NULL || declaring->constructors == NULL || slot < 0) return NULL;
         for (ReflectionConstructor** p = declaring->constructors; *p != NULL; p++) {
@@ -79,7 +79,6 @@ void* __jnative_fn_java_lang_reflect_Executable_getParameters0____Ljava_lang_ref
         __jnative_throw_out_of_memory_error_ctx("Executable.getParameters0");
     }
 
-    void** parameter_slots = (void**)((char*)result + JAVA_ARR_HDR);
     for (int32_t i = 0; i < parameter_count; i++) {
         void* parameter = jnative_alloc_object(parameter_class);
         if (parameter == NULL) {
@@ -88,15 +87,15 @@ void* __jnative_fn_java_lang_reflect_Executable_getParameters0____Ljava_lang_ref
 
         void* parameter_name = jnative_string(metadata[i].name);
         __jnative_rc_inc(parameter_name);
-        *(void**)((char*)parameter + JNATIVE_PARAMETER_NAME_OFFSET) = parameter_name;
+        JN_SET_FIELD_REF(parameter, JNATIVE_PARAMETER_NAME_OFFSET, parameter_name);
         *(int32_t*)((char*)parameter + JNATIVE_PARAMETER_MODIFIERS_OFFSET) =
             metadata[i].modifiers;
         __jnative_rc_inc(this_executable);
-        *(void**)((char*)parameter + JNATIVE_PARAMETER_EXECUTABLE_OFFSET) =
-            this_executable;
+        JN_SET_FIELD_REF(parameter, JNATIVE_PARAMETER_EXECUTABLE_OFFSET,
+            this_executable);
         *(int32_t*)((char*)parameter + JNATIVE_PARAMETER_INDEX_OFFSET) = i;
         __jnative_rc_inc(parameter);
-        parameter_slots[i] = parameter;
+        jn_arr_put(result, i, parameter);
     }
 
     return result;

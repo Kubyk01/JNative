@@ -40,6 +40,17 @@ static inline void* effective_address(void* obj, int64_t offset) {
     return (obj == NULL) ? (void*)(uintptr_t)offset : (char*)obj + offset;
 }
 
+static inline void* unsafe_load_ref(void* obj, int64_t offset) {
+    void* a = effective_address(obj, offset);
+    return obj == NULL ? __jnative_rc_load_ret((void**)a) : __jnative_rc_load_ret_ref(a);
+}
+
+static inline void unsafe_store_ref(void* obj, int64_t offset, void* x) {
+    void* a = effective_address(obj, offset);
+    if (obj == NULL) __jnative_rc_store((void**)a, x, NULL);
+    else __jnative_ref_store(obj, a, x);
+}
+
 /* ---- Plain loads ---- */
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_getInt__Ljava_lang_Object_J_I(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
@@ -51,7 +62,7 @@ int64_t __jnative_fn_jdk_internal_misc_Unsafe_getLong__Ljava_lang_Object_J_J(voi
 }
 void* __jnative_fn_jdk_internal_misc_Unsafe_getReference__Ljava_lang_Object_J_Ljava_lang_Object_(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
-    return __jnative_rc_load_ret((void**)effective_address(obj, offset));
+    return unsafe_load_ref(obj, offset);
 }
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBoolean__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
@@ -89,7 +100,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putLong__Ljava_lang_Object_JJ_V(void*
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putReference__Ljava_lang_Object_JLjava_lang_Object__V(void* this_unsafe, void* obj, int64_t offset, void* x) {
     (void)this_unsafe;
-    __jnative_ref_store(obj, (void**)effective_address(obj, offset), x);
+    unsafe_store_ref(obj, offset, x);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putBoolean__Ljava_lang_Object_JZ_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
@@ -127,7 +138,7 @@ int64_t __jnative_fn_jdk_internal_misc_Unsafe_getLongVolatile__Ljava_lang_Object
 }
 void* __jnative_fn_jdk_internal_misc_Unsafe_getReferenceVolatile__Ljava_lang_Object_J_Ljava_lang_Object_(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
-    return __jnative_rc_load_ret((void**)effective_address(obj, offset));
+    return unsafe_load_ref(obj, offset);
 }
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBooleanVolatile__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
@@ -165,7 +176,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putLongVolatile__Ljava_lang_Object_JJ
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putReferenceVolatile__Ljava_lang_Object_JLjava_lang_Object__V(void* this_unsafe, void* obj, int64_t offset, void* x) {
     (void)this_unsafe;
-    __jnative_ref_store(obj, (void**)effective_address(obj, offset), x);
+    unsafe_store_ref(obj, offset, x);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putBooleanVolatile__Ljava_lang_Object_JZ_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
@@ -204,7 +215,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putOrderedLong__Ljava_lang_Object_JJ_
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putOrderedObject__Ljava_lang_Object_JLjava_lang_Object__V(void* this_unsafe, void* obj, int64_t offset, void* x) {
     (void)this_unsafe;
-    __jnative_ref_store(obj, (void**)effective_address(obj, offset), x);
+    unsafe_store_ref(obj, offset, x);
 }
 
 /* ---- CAS ---- */
@@ -220,11 +231,10 @@ int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetLong__Ljava_lang_Obje
 }
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
     (void)this_unsafe;
-    void* exp = expected;
-    void** slot = (void**)effective_address(obj, offset);
-    (void)exp;
-    if (__jnative_ref_slot_weak(obj, slot)) return __jnative_weak_cas(slot, expected, x);
-    return __jnative_rc_cas_in(slot, expected, x, obj);
+    void* slot = effective_address(obj, offset);
+    if (obj == NULL) return __jnative_rc_cas_in((void**)slot, expected, x, NULL);
+    if (__jnative_ref_slot_weak(obj, slot)) return __jnative_weak_cas_ref(slot, expected, x);
+    return __jnative_rc_cas_in_ref(slot, expected, x, obj);
 }
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetByte__Ljava_lang_Object_JBB_Z(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
     (void)this_unsafe;
@@ -269,10 +279,11 @@ int64_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndExchangeLong__Ljava_lang
 }
 void* __jnative_fn_jdk_internal_misc_Unsafe_compareAndExchangeReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Ljava_lang_Object_(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
     (void)this_unsafe;
-    void** addr = (void**)effective_address(obj, offset);
+    void* addr = effective_address(obj, offset);
     void** hold = __jnative_rc_ret_slot();
-    if (__jnative_ref_slot_weak(obj, addr)) return __jnative_weak_exchange(addr, expected, x, 1, hold);
-    return __jnative_rc_cae_in(addr, expected, x, hold, obj);
+    if (obj == NULL) return __jnative_rc_cae_in((void**)addr, expected, x, hold, NULL);
+    if (__jnative_ref_slot_weak(obj, addr)) return __jnative_weak_exchange_ref(addr, expected, x, 1, hold);
+    return __jnative_rc_cae_in_ref(addr, expected, x, hold, obj);
 }
 int8_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndExchangeByte__Ljava_lang_Object_JBB_B(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
     (void)this_unsafe;
@@ -346,11 +357,10 @@ int64_t __jnative_fn_jdk_internal_misc_Unsafe_getAndSetLong__Ljava_lang_Object_J
 }
 void* __jnative_fn_jdk_internal_misc_Unsafe_getAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object_(void* this_unsafe, void* obj, int64_t offset, void* newValue) {
     (void)this_unsafe;
-    void* old;
-    void** slot = (void**)effective_address(obj, offset);
-    if (__jnative_ref_slot_weak(obj, slot)) return __jnative_weak_exchange(slot, NULL, newValue, 0, __jnative_rc_ret_slot());
-    old = __jnative_rc_swap_in(slot, newValue, __jnative_rc_ret_slot(), obj);
-    return old;
+    void* slot = effective_address(obj, offset);
+    if (obj == NULL) return __jnative_rc_swap_in((void**)slot, newValue, __jnative_rc_ret_slot(), NULL);
+    if (__jnative_ref_slot_weak(obj, slot)) return __jnative_weak_exchange_ref(slot, NULL, newValue, 0, __jnative_rc_ret_slot());
+    return __jnative_rc_swap_in_ref(slot, newValue, __jnative_rc_ret_slot(), obj);
 }
 int8_t __jnative_fn_jdk_internal_misc_Unsafe_getAndSetByte__Ljava_lang_Object_JB_B(void* this_unsafe, void* obj, int64_t offset, int8_t newValue) {
     (void)this_unsafe;
@@ -410,11 +420,11 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putLongRelease__Ljava_lang_Object_JJ_
 }
 void* __jnative_fn_jdk_internal_misc_Unsafe_getReferenceAcquire__Ljava_lang_Object_J_Ljava_lang_Object_(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
-    return __jnative_rc_load_ret((void**)effective_address(obj, offset));
+    return unsafe_load_ref(obj, offset);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putReferenceRelease__Ljava_lang_Object_JLjava_lang_Object__V(void* this_unsafe, void* obj, int64_t offset, void* x) {
     (void)this_unsafe;
-    __jnative_ref_store(obj, (void**)effective_address(obj, offset), x);
+    unsafe_store_ref(obj, offset, x);
 }
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBooleanAcquire__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
@@ -678,8 +688,8 @@ int64_t __jnative_fn_jdk_internal_misc_Unsafe_staticFieldOffset__Ljava_lang_refl
     (void)this_unsafe;
     if (field == NULL) return 0;
 
-    void* clazz     = *(void**)((char*)field + JNATIVE_FIELD_CLAZZ_OFFSET);
-    void* name_str  = *(void**)((char*)field + JNATIVE_FIELD_NAME_OFFSET);
+    void* clazz     = JN_FIELD_REF(field, JNATIVE_FIELD_CLAZZ_OFFSET);
+    void* name_str  = JN_FIELD_REF(field, JNATIVE_FIELD_NAME_OFFSET);
     if (clazz == NULL || name_str == NULL) return 0;
 
     int32_t name_len = 0;
@@ -821,7 +831,7 @@ int32_t __jnative_fn_jdk_internal_misc_Unsafe_arrayBaseOffset__Ljava_lang_Class_
  *     short[]    char[]   -> 2
  *     int[]      float[]  -> 4
  *     long[]     double[] -> 8
- *     T[]        T[][]    -> 8   (reference / sub-array pointer)
+ *     T[]        T[][]    -> 4   (compressed reference)
  *
  * The class argument is the ARRAY class, and its internal name — the
  * ReflectionClass->cname field — is the array's JVM descriptor, not the
@@ -852,7 +862,7 @@ int32_t __jnative_fn_jdk_internal_misc_Unsafe_arrayIndexScale__Ljava_lang_Class_
     if (arrayClass == NULL) return 1;
 
     const char* n = ((ReflectionClass*)arrayClass)->cname;
-    if (n == NULL || n[0] != '[' || n[1] == '\0') return 8;
+    if (n == NULL || n[0] != '[' || n[1] == '\0') return JNATIVE_ELEM_SIZE_REFERENCE;
 
     switch (n[1]) {
         case 'Z': return 1;   /* boolean[] */
@@ -863,9 +873,9 @@ int32_t __jnative_fn_jdk_internal_misc_Unsafe_arrayIndexScale__Ljava_lang_Class_
         case 'F': return 4;   /* float[]   */
         case 'J': return 8;   /* long[]    */
         case 'D': return 8;   /* double[]  */
-        case 'L': return 8;   /* T[]       */
-        case '[': return 8;   /* T[][]     */
-        default:  return 8;
+        case 'L': return JNATIVE_ELEM_SIZE_REFERENCE;
+        case '[': return JNATIVE_ELEM_SIZE_REFERENCE;
+        default:  return JNATIVE_ELEM_SIZE_REFERENCE;
     }
 }
 

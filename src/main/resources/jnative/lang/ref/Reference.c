@@ -10,7 +10,7 @@ int32_t __jnative_fn_java_lang_ref_Reference_refersTo0__Ljava_lang_Object__Z(
         void* this_ref, void* o)
 {
     if (this_ref == NULL) return 0;
-    return __atomic_load_n(__jnative_referent_slot(this_ref), __ATOMIC_ACQUIRE) == o;
+    return jn_ref_get_acq(__jnative_referent_slot(this_ref)) == o;
 }
 
 void* __jnative_fn_java_lang_ref_Reference_get0___Ljava_lang_Object_(void* this_ref) {
@@ -18,7 +18,7 @@ void* __jnative_fn_java_lang_ref_Reference_get0___Ljava_lang_Object_(void* this_
         __jnative_throw_null_pointer_exception();
         return NULL;
     }
-    return __jnative_weak_load(__jnative_referent_slot(this_ref), __jnative_rc_ret_slot());
+    return __jnative_weak_load_ref(__jnative_referent_slot(this_ref), __jnative_rc_ret_slot());
 }
 
 void __jnative_fn_java_lang_ref_Reference_clear0___V(void* this_ref) {

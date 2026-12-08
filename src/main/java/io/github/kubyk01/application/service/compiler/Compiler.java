@@ -40,6 +40,7 @@ public class Compiler implements CompilerPort {
 
     private static final String RUNTIME_SOURCE_RESOURCE_PATH = "jnative_runtime.c";
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
+    private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 
@@ -163,6 +164,9 @@ public class Compiler implements CompilerPort {
             extractResource(
                     RUNTIME_HEADER_RESOURCE_PATH,
                     tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
+            extractResource(
+                    LAYOUT_HEADER_RESOURCE_PATH,
+                    tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
             Path jniBridgeSource = extractResource(
                     JNI_BRIDGE_RESOURCE_PATH,
                     tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
@@ -339,6 +343,16 @@ public class Compiler implements CompilerPort {
                 appendWindowsSysrootToLinker(linkCmd, sysroot, target);
             } else if (sysroot != null) {
                 linkCmd.add("--sysroot=" + sysroot);
+            }
+
+            if (msvcLinker) {
+                linkCmd.add("-Wl,/dynamicbase:no");
+                linkCmd.add("-Wl,/highentropyva:no");
+            } else if (target.isWindows()) {
+                linkCmd.add("-Wl,--disable-dynamicbase");
+                linkCmd.add("-Wl,--disable-high-entropy-va");
+            } else if (!target.isDarwin()) {
+                linkCmd.add("-no-pie");
             }
 
             List<String> objectLines = new ArrayList<>(tasks.size());
@@ -1632,6 +1646,9 @@ public class Compiler implements CompilerPort {
                 || g.startsWith("__jnative_rcfields_")
                 || g.startsWith("__jnative_rcoff_")
                 || g.startsWith("__jnative_rcweak_")
+                || g.startsWith("__jnative_rcacyclic_")
+                || g.equals("__jnative_ref_fixups")
+                || g.equals("__jnative_ref_fixups_count")
                 || g.startsWith("__jnative_arb_")
                 || g.startsWith("__jnative_arbarray_")
                 || g.startsWith("__jnative_arbslot_")

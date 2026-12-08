@@ -73,38 +73,12 @@ static void fdi_throw_last(const char* what)
         __jnative_construct_exception("vtable_java_io_IOException", buf));
 }
 
-static int fdi_field_offset(const char* cls, const char* name)
-{
-    for (ReflectionClass* c = jnative_class_by_name(cls); c != NULL; c = c->superclass) {
-        if (c->fields == NULL) continue;
-        for (ReflectionField** fp = c->fields; *fp != NULL; fp++) {
-            if ((*fp)->name != NULL && strcmp((const char*)(*fp)->name, name) == 0) {
-                return (*fp)->offset;
-            }
-        }
-    }
-    return -1;
-}
-
-static int fdi_handle_offset(void)
-{
-    static volatile LONG cached = -2;
-    LONG off = cached;
-    if (off == -2) {
-        off = fdi_field_offset("java/io/FileDescriptor", "handle");
-        cached = off;
-    }
-    return (int)off;
-}
-
 static HANDLE fdi_handle(void* fdo)
 {
     if (fdo == NULL) __jnative_throw_null_pointer_exception();
     int32_t fd = jnative_fd_of(fdo);
     if (fd >= 0) return (HANDLE)_get_osfhandle(fd);
-    int off = fdi_handle_offset();
-    if (off < 0) return INVALID_HANDLE_VALUE;
-    return (HANDLE)(intptr_t)*(int64_t*)((char*)fdo + off);
+    return (HANDLE)(intptr_t)*(int64_t*)((char*)fdo + JN_OFF(FileDescriptor_handle));
 }
 
 static int32_t fdi_ret(DWORD n, int reading)
@@ -496,22 +470,12 @@ int64_t __jnative_fn_sun_nio_ch_FileDispatcherImpl_transferTo0__Ljava_io_FileDes
 int32_t __jnative_fn_sun_nio_ch_FileDispatcherImpl_setDirect0__Ljava_io_FileDescriptor_Ljava_nio_CharBuffer__I(
         void* fdo, void* buffer)
 {
-    static volatile LONG addr_off = -2;
     HANDLE orig = fdi_handle(fdo);
     if (buffer == NULL) __jnative_throw_null_pointer_exception();
-    LONG off = addr_off;
-    if (off == -2) {
-        off = fdi_field_offset("java/nio/Buffer", "address");
-        addr_off = off;
-    }
-    if (off < 0) {
-        __jnative_throw_exception(__jnative_construct_exception(
-            "vtable_java_io_IOException", "DirectIO setup failed"));
-    }
     HANDLE modify = ReOpenFile(orig, 0, 0, FILE_FLAG_NO_BUFFERING);
     if (modify == INVALID_HANDLE_VALUE) return -1;
     CloseHandle(modify);
-    LPCWSTR root = (LPCWSTR)(intptr_t)*(int64_t*)((char*)buffer + off);
+    LPCWSTR root = (LPCWSTR)(intptr_t)*(int64_t*)((char*)buffer + JN_OFF(Buffer_address));
     DWORD spc, bps, nfc, tnc;
     if (!GetDiskFreeSpaceW(root, &spc, &bps, &nfc, &tnc)) fdi_throw_last("DirectIO setup failed");
     return (int32_t)bps;

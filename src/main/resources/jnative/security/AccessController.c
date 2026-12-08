@@ -55,7 +55,7 @@ static void* invoke_action_run(void* action, int32_t iface_id, int32_t slot) {
     if (action == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    JNativeVTable* vt = *(JNativeVTable**)action;
+    JNativeVTable* vt = (JNativeVTable*)jn_obj_class(action);
     if (vt == NULL) {
         __jnative_throw_null_pointer_exception();
     }

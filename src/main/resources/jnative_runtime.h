@@ -259,6 +259,7 @@
 #define JNATIVE_RUNTIME_H
 
 #include "jnative_platform.h"
+#include "jnative_layout.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -310,13 +311,80 @@ extern "C" {
  *  Layout constants
  * ======================================================================== */
 
-#define OBJECT_HEADER_SIZE   8
+
+typedef uint32_t jn_ref_t;
+
+static inline __attribute__((always_inline)) void* jn_decode(jn_ref_t r)
+{
+    return (void*)((uintptr_t)r << 3);
+}
+
+static inline __attribute__((always_inline)) jn_ref_t jn_encode(const void* p)
+{
+    return (jn_ref_t)((uintptr_t)p >> 3);
+}
+
+static inline __attribute__((always_inline)) void* jn_ref_get(const void* slot)
+{
+    return jn_decode(__atomic_load_n((const jn_ref_t*)slot, __ATOMIC_RELAXED));
+}
+
+static inline __attribute__((always_inline)) void* jn_ref_get_acq(const void* slot)
+{
+    return jn_decode(__atomic_load_n((const jn_ref_t*)slot, __ATOMIC_ACQUIRE));
+}
+
+static inline __attribute__((always_inline)) void jn_ref_put(void* slot, const void* p)
+{
+    __atomic_store_n((jn_ref_t*)slot, jn_encode(p), __ATOMIC_RELAXED);
+}
+
+static inline __attribute__((always_inline)) void jn_ref_put_rel(void* slot, const void* p)
+{
+    __atomic_store_n((jn_ref_t*)slot, jn_encode(p), __ATOMIC_RELEASE);
+}
+
+static inline __attribute__((always_inline)) void* jn_ref_xchg(void* slot, const void* p)
+{
+    return jn_decode(__atomic_exchange_n((jn_ref_t*)slot, jn_encode(p), __ATOMIC_SEQ_CST));
+}
+
+static inline __attribute__((always_inline)) int jn_ref_cas(void* slot, const void* expected, const void* desired)
+{
+    jn_ref_t e = jn_encode(expected);
+    return __atomic_compare_exchange_n((jn_ref_t*)slot, &e, jn_encode(desired), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static inline __attribute__((always_inline)) void* jn_ref_cae(void* slot, const void* expected, const void* desired)
+{
+    jn_ref_t e = jn_encode(expected);
+    __atomic_compare_exchange_n((jn_ref_t*)slot, &e, jn_encode(desired), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return jn_decode(e);
+}
+
+#define JN_FIELD_REF(obj, off)        jn_ref_get((const char*)(obj) + (off))
+#define JN_SET_FIELD_REF(obj, off, p) jn_ref_put((char*)(obj) + (off), (p))
+
+static inline __attribute__((always_inline)) void* jn_obj_class(const void* obj)
+{
+    return jn_decode(__atomic_load_n((const jn_ref_t*)((const char*)obj + OBJECT_CLASS_OFFSET), __ATOMIC_RELAXED));
+}
+
+static inline __attribute__((always_inline)) void jn_obj_set_class(void* obj, const void* cls)
+{
+    __atomic_store_n((jn_ref_t*)((char*)obj + OBJECT_CLASS_OFFSET), jn_encode(cls), __ATOMIC_RELAXED);
+}
+
+static inline __attribute__((always_inline)) uint32_t* jn_obj_rc_word(void* obj)
+{
+    return (uint32_t*)((char*)obj + OBJECT_RC_OFFSET);
+}
 
 /* ------------------------------------------------------------------
  *  Java array layout
  *
- *  offset  0 : ReflectionClass* klass   (mirror of the component type,
- *                                        written on every allocation)
+ *  offset  0 : jn_ref_t        klass    (compressed mirror of the array type)
+ *  offset  4 : uint32_t        rc word
  *  offset  8 : int32_t         length
  *  offset 12 : int32_t         elem_size
  *  offset 16 : payload
@@ -337,25 +405,25 @@ extern "C" {
  *  length/payload from the wrong offsets on whichever array flavour
  *  was missed.
  * ------------------------------------------------------------------ */
-#define JAVA_ARR_KLASS_OFFSET      0
-#define JAVA_ARR_LENGTH_OFFSET     8
-#define JAVA_ARR_ELEM_SIZE_OFFSET 12
-#define JAVA_ARR_HDR              16
-#define JAVA_ARR_PREFIX           16
-#define JAVA_ARR_ELEM_MASK        0x000000ff
-#define JAVA_ARR_FLAG_PREFIXED    0x40000000
-#define JAVA_ARR_FLAG_MANAGED     0x20000000
 
 /* FileDescriptor layout: vtable at 0, raw kernel fd at 8, handle at 16. */
-#define FILE_HEADER_SIZE     8
-#define FD_OFFSET            8
 
 /* Element sizes for the array factories below. */
-#define JNATIVE_ELEM_SIZE_BYTE      1
-#define JNATIVE_ELEM_SIZE_SHORT     2
-#define JNATIVE_ELEM_SIZE_INT       4
-#define JNATIVE_ELEM_SIZE_LONG      8
-#define JNATIVE_ELEM_SIZE_REFERENCE 8
+
+static inline __attribute__((always_inline)) jn_ref_t* jn_arr_slots(void* arr)
+{
+    return (jn_ref_t*)((char*)arr + JAVA_ARR_HDR);
+}
+
+static inline __attribute__((always_inline)) void* jn_arr_get(void* arr, int32_t i)
+{
+    return jn_ref_get(jn_arr_slots(arr) + i);
+}
+
+static inline __attribute__((always_inline)) void jn_arr_put(void* arr, int32_t i, const void* p)
+{
+    jn_ref_put(jn_arr_slots(arr) + i, p);
+}
 
 /* ========================================================================
  *  Reflection metadata structures
@@ -470,29 +538,59 @@ struct ReflectionConstructor {
  * cache field.
  */
 struct ReflectionClass {
-    void* vtable;                                       /* +0    %JNativeVTable* */
-    void* name;                                         /* +8    Java-String|NULL */
-    ReflectionClass*        superclass;                 /* +16                   */
-    ReflectionClass**       interfaces;                 /* +24                   */
-    ReflectionMethod**      methods;                    /* +32                   */
-    ReflectionField**       fields;                     /* +40                   */
-    ReflectionConstructor** constructors;               /* +48                   */
-    int                     modifiers;                  /* +56                   */
-    int                     object_size;                /* +60                   */
-    const char*             cname;                      /* +64   C string        */
-    void*                   class_loader;               /* +72   always NULL     */
-    void*                   module;                     /* +80   unnamed module  */
-    void*                   component_type;             /* +88   always NULL     */
-    void*                   package_name;               /* +96   always NULL     */
-    void*                   enum_constants;             /* +104  always NULL     */
-    void*                   annotation_data;            /* +112  always NULL     */
-    void*                   generic_info;               /* +120  always NULL     */
-    void*                   reflection_data;            /* +128  always NULL     */
-    void*                   class_value_map;            /* +136  always NULL     */
-    void*                   enum_constant_directory;    /* +144  always NULL     */
-    void*                   primitive;                  /* +152 */
-    void*                   reserved[7];                /* +160..+216 */
+    uint32_t                klass;
+    uint32_t                rc;                         /* +4    RC word                        */
+    jn_ref_t                name;                       /* +8    Java String | 0                */
+    jn_ref_t                superclass_ref;             /* +12   Java view of superclass        */
+    ReflectionClass*        superclass;                 /* +16                                  */
+    ReflectionClass**       interfaces;                 /* +24                                  */
+    ReflectionMethod**      methods;                    /* +32                                  */
+    ReflectionField**       fields;                     /* +40                                  */
+    ReflectionConstructor** constructors;               /* +48                                  */
+    int                     modifiers;                  /* +56                                  */
+    int                     object_size;                /* +60                                  */
+    const char*             cname;                      /* +64   C string                       */
+    void*                   vtable;                     /* +72   %JNativeVTable* of instances   */
+    void*                   primitive;                  /* +80                                  */
+    jn_ref_t                class_loader;               /* +88                                  */
+    jn_ref_t                module;                     /* +92                                  */
+    jn_ref_t                component_type;             /* +96                                  */
+    jn_ref_t                package_name;               /* +100                                 */
+    jn_ref_t                enum_constants;             /* +104                                 */
+    jn_ref_t                annotation_data;            /* +108                                 */
+    jn_ref_t                generic_info;               /* +112                                 */
+    jn_ref_t                reflection_data;            /* +116                                 */
+    jn_ref_t                class_value_map;            /* +120                                 */
+    jn_ref_t                enum_constant_directory;    /* +124                                 */
+    jn_ref_t                reserved[16];               /* +128..+192                           */
 };
+
+_Static_assert(sizeof(struct ReflectionClass) == JN_CLASS_SIZE, "ReflectionClass layout");
+_Static_assert(offsetof(struct ReflectionClass, klass) == JN_CLASS_OFF_KLASS, "ReflectionClass.klass");
+_Static_assert(offsetof(struct ReflectionClass, rc) == JN_CLASS_OFF_RC, "ReflectionClass.rc");
+_Static_assert(offsetof(struct ReflectionClass, name) == JN_CLASS_OFF_NAME, "ReflectionClass.name");
+_Static_assert(offsetof(struct ReflectionClass, superclass_ref) == JN_CLASS_OFF_SUPERCLASS_REF, "ReflectionClass.superclass_ref");
+_Static_assert(offsetof(struct ReflectionClass, superclass) == JN_CLASS_OFF_SUPERCLASS, "ReflectionClass.superclass");
+_Static_assert(offsetof(struct ReflectionClass, interfaces) == JN_CLASS_OFF_INTERFACES, "ReflectionClass.interfaces");
+_Static_assert(offsetof(struct ReflectionClass, methods) == JN_CLASS_OFF_METHODS, "ReflectionClass.methods");
+_Static_assert(offsetof(struct ReflectionClass, fields) == JN_CLASS_OFF_FIELDS, "ReflectionClass.fields");
+_Static_assert(offsetof(struct ReflectionClass, constructors) == JN_CLASS_OFF_CONSTRUCTORS, "ReflectionClass.constructors");
+_Static_assert(offsetof(struct ReflectionClass, modifiers) == JN_CLASS_OFF_MODIFIERS, "ReflectionClass.modifiers");
+_Static_assert(offsetof(struct ReflectionClass, object_size) == JN_CLASS_OFF_OBJECT_SIZE, "ReflectionClass.object_size");
+_Static_assert(offsetof(struct ReflectionClass, cname) == JN_CLASS_OFF_CNAME, "ReflectionClass.cname");
+_Static_assert(offsetof(struct ReflectionClass, vtable) == JN_CLASS_OFF_VTABLE, "ReflectionClass.vtable");
+_Static_assert(offsetof(struct ReflectionClass, primitive) == JN_CLASS_OFF_PRIMITIVE, "ReflectionClass.primitive");
+_Static_assert(offsetof(struct ReflectionClass, class_loader) == JN_CLASS_OFF_CLASS_LOADER, "ReflectionClass.class_loader");
+_Static_assert(offsetof(struct ReflectionClass, module) == JN_CLASS_OFF_MODULE, "ReflectionClass.module");
+_Static_assert(offsetof(struct ReflectionClass, component_type) == JN_CLASS_OFF_COMPONENT_TYPE, "ReflectionClass.component_type");
+_Static_assert(offsetof(struct ReflectionClass, package_name) == JN_CLASS_OFF_PACKAGE_NAME, "ReflectionClass.package_name");
+_Static_assert(offsetof(struct ReflectionClass, enum_constants) == JN_CLASS_OFF_ENUM_CONSTANTS, "ReflectionClass.enum_constants");
+_Static_assert(offsetof(struct ReflectionClass, annotation_data) == JN_CLASS_OFF_ANNOTATION_DATA, "ReflectionClass.annotation_data");
+_Static_assert(offsetof(struct ReflectionClass, generic_info) == JN_CLASS_OFF_GENERIC_INFO, "ReflectionClass.generic_info");
+_Static_assert(offsetof(struct ReflectionClass, reflection_data) == JN_CLASS_OFF_REFLECTION_DATA, "ReflectionClass.reflection_data");
+_Static_assert(offsetof(struct ReflectionClass, class_value_map) == JN_CLASS_OFF_CLASS_VALUE_MAP, "ReflectionClass.class_value_map");
+_Static_assert(offsetof(struct ReflectionClass, enum_constant_directory) == JN_CLASS_OFF_ENUM_CONSTANT_DIRECTORY, "ReflectionClass.enum_constant_directory");
+_Static_assert(offsetof(struct ReflectionClass, reserved) == JN_CLASS_OFF_RESERVED, "ReflectionClass.reserved");
 
 struct SymbolClassEntry {
     const char*      symbol;
@@ -979,14 +1077,22 @@ extern void    __jnative_rc_store(void** addr, void* value, void* self);
 extern void**  __jnative_rc_ret_slot(void);
 extern void*   __jnative_rc_cae(void** addr, void* expected, void* desired, void** hold);
 extern void*   __jnative_rc_cae_in(void** addr, void* expected, void* desired, void** hold, void* self);
-extern void**  __jnative_referent_slot(void* ref);
+extern void*   __jnative_make_string_from_value(void* value, uint8_t coder);
+extern jn_ref_t* __jnative_referent_slot(void* ref);
 extern void    __jnative_weak_forget(void* ref);
-extern void    __jnative_weak_store(void** slot, void* referent);
-extern void*   __jnative_weak_load(void** slot, void** hold);
-extern int32_t __jnative_weak_cas(void** slot, void* expected, void* x);
-extern void*   __jnative_weak_exchange(void** slot, void* expected, void* x, int32_t conditional, void** hold);
-extern int32_t __jnative_ref_slot_weak(void* obj, void** slot);
-extern void    __jnative_ref_store(void* obj, void** slot, void* x);
+extern void    __jnative_weak_store_ref(void* slot, void* referent);
+extern void*   __jnative_weak_load_ref(void* slot, void** hold);
+extern int32_t __jnative_weak_cas_ref(void* slot, void* expected, void* x);
+extern void*   __jnative_weak_exchange_ref(void* slot, void* expected, void* x, int32_t conditional, void** hold);
+extern int32_t __jnative_ref_slot_weak(void* obj, void* slot);
+extern void    __jnative_ref_store(void* obj, void* slot, void* x);
+extern void*   __jnative_rc_load_ref(void* slot, void** hold);
+extern void*   __jnative_rc_load_ret_ref(void* slot);
+extern void    __jnative_rc_store_ref(void* slot, void* value, void* self);
+extern void*   __jnative_rc_cae_ref(void* slot, void* expected, void* desired, void** hold);
+extern void*   __jnative_rc_cae_in_ref(void* slot, void* expected, void* desired, void** hold, void* self);
+extern int32_t __jnative_rc_cas_in_ref(void* slot, void* expected, void* desired, void* self);
+extern void*   __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self);
 extern void    __jnative_ref_acquire(void* self, void* v);
 extern void    __jnative_ref_release(void* self, void* v);
 extern int32_t __jnative_rc_cas_in(void** addr, void* expected, void* desired, void* self);
@@ -1405,7 +1511,7 @@ static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
         __jnative_obj_free(obj);
         return NULL;
     }
-    *(void**)obj = vt;
+    jn_obj_set_class(obj, vt);
     __jnative_rc_conservative(obj);
     __jnative_native_born(obj);
     return obj;
@@ -1455,7 +1561,7 @@ static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
     if (base == NULL) return NULL;
     void* arr = (char*)base + prefix;
 
-    *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET) = cls;
+    jn_obj_set_class(arr, cls);
     *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
     *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      =
         elem_size | (prefixed ? JAVA_ARR_FLAG_PREFIXED : 0);
@@ -1552,14 +1658,14 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
     if (holder == NULL) return NULL;
     void* host = jnative_string(hostname);
     __jnative_rc_inc(host);
-    *(void**)((char*)holder + o_orig) = host;
+    JN_SET_FIELD_REF(holder, o_orig, host);
     __jnative_rc_inc(host);
-    *(void**)((char*)holder + o_host) = host;
+    JN_SET_FIELD_REF(holder, o_host, host);
 
     void* ia;
     if (len == 4) {
         ia = jnative_alloc_object(cls);
-        if (ia == NULL) { free(holder); return NULL; }
+        if (ia == NULL) { __jnative_obj_free(holder); return NULL; }
         *(int32_t*)((char*)holder + o_addr) = (int32_t)(((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
                                                        | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3]);
         *(int32_t*)((char*)holder + o_family) = 1;
@@ -1567,20 +1673,20 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
         ReflectionClass* h6_cls = jnative_class_by_name("java/net/Inet6Address$Inet6AddressHolder");
         int o_holder6 = jnative_field_offset(cls, "holder6");
         int o_ip = jnative_field_offset(h6_cls, "ipaddress");
-        if (o_holder6 < 0 || o_ip < 0) { free(holder); return NULL; }
+        if (o_holder6 < 0 || o_ip < 0) { __jnative_obj_free(holder); return NULL; }
         void* holder6 = jnative_alloc_object(h6_cls);
-        if (holder6 == NULL) { free(holder); return NULL; }
+        if (holder6 == NULL) { __jnative_obj_free(holder); return NULL; }
         ia = jnative_alloc_object(cls);
-        if (ia == NULL) { free(holder); free(holder6); return NULL; }
+        if (ia == NULL) { __jnative_obj_free(holder); __jnative_obj_free(holder6); return NULL; }
         void* ip = jnative_byte_array(bytes, 16);
         __jnative_rc_inc(ip);
-        *(void**)((char*)holder6 + o_ip) = ip;
+        JN_SET_FIELD_REF(holder6, o_ip, ip);
         *(int32_t*)((char*)holder + o_family) = 2;
         __jnative_rc_inc(holder6);
-        *(void**)((char*)ia + o_holder6) = holder6;
+        JN_SET_FIELD_REF(ia, o_holder6, holder6);
     }
     __jnative_rc_inc(holder);
-    *(void**)((char*)ia + o_holder) = holder;
+    JN_SET_FIELD_REF(ia, o_holder, holder);
     return ia;
 }
 
@@ -1591,11 +1697,10 @@ static inline void* jnative_ref_array_of_class(void** items, int32_t count,
                                     JNATIVE_ELEM_SIZE_REFERENCE);
     if (arr == NULL) return NULL;
     if (count > 0) {
-        void** slots = (void**)((char*)arr + JAVA_ARR_HDR);
         for (int32_t i = 0; i < count; i++) {
             void* item = (items != NULL) ? items[i] : NULL;
             __jnative_rc_inc(item);
-            slots[i] = item;
+            jn_arr_put(arr, i, item);
         }
     }
     return arr;
@@ -1647,7 +1752,7 @@ static inline void* jnative_array_data(void* arr)
 static inline ReflectionClass* jnative_array_klass(void* arr)
 {
     if (arr == NULL) return NULL;
-    return *(ReflectionClass**)((char*)arr + JAVA_ARR_KLASS_OFFSET);
+    return (ReflectionClass*)jn_obj_class(arr);
 }
 
 /* ---- FileDescriptor ------------------------------------------------- */

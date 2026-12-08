@@ -8,45 +8,6 @@
 #include <limits.h>
 #include "jnative_runtime.h"
 
-/*
- * JAVA_ARR_HDR is taken from jnative_runtime.h. This file used to redefine
- * it as 8 locally, which silently shadowed the real array header size and
- * desynchronised every array built here from the one the LLVM emitter and
- * the rest of the runtime use.
- */
-#define PROPERTIES_TABLE_OFFSET      8
-#define PROPERTIES_COUNT_OFFSET     16
-#define PROPERTIES_THRESHOLD_OFFSET 20
-#define PROPERTIES_LOADFACTOR_OFFSET 24
-#define PROPERTIES_MODCOUNT_OFFSET  28
-#define PROPERTIES_DEFAULTS_OFFSET  32
-#define PROPERTIES_MAP_OFFSET       40
-
-#define CHM_TABLE_OFFSET     24
-#define CHM_NEXTTABLE_OFFSET 32
-#define CHM_BASECOUNT_OFFSET 40
-#define CHM_SIZECTL_OFFSET   48
-#define CHM_TRANSFERIDX_OFFSET 52
-#define CHM_CELLSBUSY_OFFSET 56
-
-#define CHM_COUNTERCELLS_OFFSET 64
-#define CHM_KEYSET_OFFSET       72
-#define CHM_VALUES_OFFSET       80
-#define CHM_ENTRYSET_OFFSET     88
-
-#define NODE_SIZE        40
-#define NODE_HASH_OFFSET  8
-#define NODE_KEY_OFFSET  16
-#define NODE_VAL_OFFSET  24
-#define NODE_NEXT_OFFSET 32
-
-#define HASHMAP_TABLE_OFF      24
-#define HASHMAP_ENTRYSET_OFF   32
-#define HASHMAP_SIZE_OFF       40
-#define HASHMAP_MODCOUNT_OFF   44
-#define HASHMAP_THRESHOLD_OFF  48
-#define HASHMAP_LOADFACTOR_OFF 52
-
 static struct ReflectionClass* find_class(const char* name) {
     if (!name) return NULL;
     struct ReflectionClass** pp = reflect_all_classes;
@@ -71,13 +32,13 @@ static void* lookup_class_vtable(struct ReflectionClass* cls) {
     return type_info ? type_info[0] : NULL;
 }
 
-static size_t node_size(void) {
-    static size_t size;
-    if (size == 0) {
-        struct ReflectionClass* cls = find_class("java/util/HashMap$Node");
-        size = cls != NULL && (size_t)cls->object_size > NODE_SIZE ? (size_t)cls->object_size : NODE_SIZE;
+static size_t node_size(const char* name) {
+    struct ReflectionClass* cls = find_class(name);
+    if (cls == NULL || cls->object_size <= 0) {
+        fprintf(stderr, "jnative: fatal: %s not registered\n", name);
+        abort();
     }
-    return size;
+    return (size_t)cls->object_size;
 }
 
 static void* alloc_java_object(const char* class_name, size_t min_size) {
@@ -86,11 +47,11 @@ static void* alloc_java_object(const char* class_name, size_t min_size) {
     size_t size = (size_t)cls->object_size;
     if (size < min_size) size = min_size;
     if (size < 64) size = 64;
-    void* obj = calloc(1, size);
+    void* obj = __jnative_obj_alloc(size);
     if (!obj) return NULL;
     void* vt = lookup_class_vtable(cls);
-    if (!vt) { free(obj); return NULL; }
-    *(void**)obj = vt;
+    if (!vt) { __jnative_obj_free(obj); return NULL; }
+    jn_obj_set_class(obj, vt);
     return obj;
 }
 
@@ -379,9 +340,8 @@ static void string_array_set(void* arr, int32_t index, const char* value) {
     if (arr == NULL || value == NULL || index < 0) return;
     void* str = __jnative_make_string_obj(value, (int32_t)strlen(value));
     __jnative_ref_acquire(arr, str);
-    void** slot = (void**)((char*)arr + JAVA_ARR_HDR + (size_t)index * sizeof(void*));
-    void* old = *slot;
-    *slot = str;
+    void* old = jn_arr_get(arr, index);
+    jn_arr_put(arr, index, str);
     __jnative_ref_release(arr, old);
 }
 
@@ -461,23 +421,21 @@ static void cmd_props_put(void* table, int table_size, void* node_vtable,
     int32_t h = jnative_string_hash(key_cstr, klen);
     uint32_t spread = jnative_map_spread(h);
     int idx = (int)(spread & (uint32_t)(table_size - 1));
-    void** slot = (void**)((char*)table + JAVA_ARR_HDR + (size_t)idx * sizeof(void*));
-
-    void* node = calloc(1, node_size());
+    void* node = __jnative_obj_alloc(node_size("java/util/HashMap$Node"));
     if (node == NULL) abort();
-    *(void**)((char*)node + 0) = node_vtable;
-    *(int32_t*)((char*)node + NODE_HASH_OFFSET) = (int32_t)spread;
+    jn_obj_set_class(node, node_vtable);
+    *(int32_t*)((char*)node + JN_OFF(HashMapNode_hash)) = (int32_t)spread;
     void* key = __jnative_make_string_obj(key_cstr, klen);
     void* val = __jnative_make_string_obj(val_cstr, (int32_t)strlen(val_cstr));
-    void* head = *slot;
+    void* head = jn_arr_get(table, idx);
     __jnative_ref_acquire(node, key);
     __jnative_ref_acquire(node, val);
     __jnative_ref_acquire(node, head);
     __jnative_ref_acquire(table, node);
-    *(void**)((char*)node + NODE_KEY_OFFSET) = key;
-    *(void**)((char*)node + NODE_VAL_OFFSET) = val;
-    *(void**)((char*)node + NODE_NEXT_OFFSET) = head;
-    *slot = node;
+    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_key), key);
+    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_value), val);
+    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_next), head);
+    jn_arr_put(table, idx, node);
     __jnative_ref_release(table, head);
 }
 
@@ -531,16 +489,12 @@ void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_
         cmd_count++;
     }
 
-    *(void**)((char*)map + 8)  = NULL;
-    *(void**)((char*)map + 16) = NULL;
-
     __jnative_ref_acquire(map, table);
-    *(void**)((char*)map + HASHMAP_TABLE_OFF)      = table;
-    *(void**)((char*)map + HASHMAP_ENTRYSET_OFF)   = NULL;
-    *(int32_t*)((char*)map + HASHMAP_SIZE_OFF)     = cmd_count;
-    *(int32_t*)((char*)map + HASHMAP_MODCOUNT_OFF) = cmd_count;
-    *(int32_t*)((char*)map + HASHMAP_THRESHOLD_OFF)= 12;
-    *(float*)((char*)map + HASHMAP_LOADFACTOR_OFF) = 0.75f;
+    JN_SET_FIELD_REF(map, JN_OFF(HashMap_table), table);
+    *(int32_t*)((char*)map + JN_OFF(HashMap_size))       = cmd_count;
+    *(int32_t*)((char*)map + JN_OFF(HashMap_modCount))   = cmd_count;
+    *(int32_t*)((char*)map + JN_OFF(HashMap_threshold))  = 12;
+    *(float*)((char*)map + JN_OFF(HashMap_loadFactor))   = 0.75f;
 
     return map;
 }
@@ -673,16 +627,16 @@ void* __jnative_make_bootstrap_props(
     int32_t chm_basecount_off,
     int32_t chm_sizectl_off)
 {
-    if (props_table_off      <= 0) props_table_off      = PROPERTIES_TABLE_OFFSET;
-    if (props_count_off      <= 0) props_count_off      = PROPERTIES_COUNT_OFFSET;
-    if (props_threshold_off  <= 0) props_threshold_off  = PROPERTIES_THRESHOLD_OFFSET;
-    if (props_loadfactor_off <= 0) props_loadfactor_off = PROPERTIES_LOADFACTOR_OFFSET;
-    if (props_modcount_off   <= 0) props_modcount_off   = PROPERTIES_MODCOUNT_OFFSET;
-    if (props_defaults_off   <= 0) props_defaults_off   = PROPERTIES_DEFAULTS_OFFSET;
-    if (props_map_off        <= 0) props_map_off        = PROPERTIES_MAP_OFFSET;
-    if (chm_table_off        <= 0) chm_table_off        = CHM_TABLE_OFFSET;
-    if (chm_basecount_off    <= 0) chm_basecount_off    = CHM_BASECOUNT_OFFSET;
-    if (chm_sizectl_off      <= 0) chm_sizectl_off      = CHM_SIZECTL_OFFSET;
+    (void)props_table_off;
+    (void)props_count_off;
+    (void)props_threshold_off;
+    (void)props_modcount_off;
+    (void)props_defaults_off;
+    (void)chm_basecount_off;
+    if (props_loadfactor_off <= 0) props_loadfactor_off = JN_OFF(Properties_loadFactor);
+    if (props_map_off        <= 0) props_map_off        = JN_OFF(Properties_map);
+    if (chm_table_off        <= 0) chm_table_off        = JN_OFF(CHM_table);
+    if (chm_sizectl_off      <= 0) chm_sizectl_off      = JN_OFF(CHM_sizeCtl);
 
     void* handle = jn_dlsym_default;
     if (!handle) {
@@ -711,19 +665,9 @@ void* __jnative_make_bootstrap_props(
         "[Ljava/util/concurrent/ConcurrentHashMap$Node;");
     if (!chm_table) abort();
 
-    *(void**)((char*)chm + 8)  = NULL;
-    *(void**)((char*)chm + 16) = NULL;
     __jnative_ref_acquire(chm, chm_table);
-    *(void**)((char*)chm + chm_table_off)        = chm_table;
-    *(void**)((char*)chm + CHM_NEXTTABLE_OFFSET) = NULL;
-    *(int64_t*)((char*)chm + chm_basecount_off)  = 0;
+    JN_SET_FIELD_REF(chm, chm_table_off, chm_table);
     *(int32_t*)((char*)chm + chm_sizectl_off)    = 12;
-    *(int32_t*)((char*)chm + CHM_TRANSFERIDX_OFFSET) = 0;
-    *(int32_t*)((char*)chm + CHM_CELLSBUSY_OFFSET)   = 0;
-    *(void**)((char*)chm + CHM_COUNTERCELLS_OFFSET)  = NULL;
-    *(void**)((char*)chm + CHM_KEYSET_OFFSET)        = NULL;
-    *(void**)((char*)chm + CHM_VALUES_OFFSET)        = NULL;
-    *(void**)((char*)chm + CHM_ENTRYSET_OFFSET)      = NULL;
 
     void* props = alloc_java_object("java/util/Properties", 128);
     if (!props) {
@@ -731,16 +675,10 @@ void* __jnative_make_bootstrap_props(
         abort();
     }
 
-    *(void**)((char*)props + props_table_off)       = NULL;
-    *(int32_t*)((char*)props + props_count_off)     = 0;
-    *(int32_t*)((char*)props + props_threshold_off) = 0;
     *(float*)((char*)props + props_loadfactor_off)  = 0.75f;
-    *(int32_t*)((char*)props + props_modcount_off)  = 0;
-    *(void**)((char*)props + props_defaults_off)    = NULL;
     __jnative_ref_acquire(props, chm);
-    *(void**)((char*)props + props_map_off)         = chm;
+    JN_SET_FIELD_REF(props, props_map_off, chm);
 
-    void** slots = (void**)((char*)chm_table + JAVA_ARR_HDR);
     int32_t entry_count = 0;
 
 #define JNATIVE_INSERT(key_cstr, val_cstr) do {                                          \
@@ -752,25 +690,24 @@ void* __jnative_make_bootstrap_props(
         int32_t _hc = jnative_string_hash(_kc, _klen);                                   \
         uint32_t _h = jnative_spread(_hc);                                               \
         int _idx = (int)(_h & (uint32_t)(table_size - 1));                               \
-        void* _node = calloc(1, node_size());                                            \
+        void* _node = __jnative_obj_alloc(node_size("java/util/concurrent/ConcurrentHashMap$Node")); \
         if (_node) {                                                                      \
-            *(void**)((char*)_node + 0) = node_vtable;                                   \
-            *(int32_t*)((char*)_node + NODE_HASH_OFFSET) = (int32_t)_h;                  \
+            jn_obj_set_class(_node, node_vtable);                                         \
+            *(int32_t*)((char*)_node + JN_OFF(CHMNode_hash)) = (int32_t)_h;               \
             __jnative_ref_acquire(_node, _k);                                            \
             __jnative_ref_acquire(_node, _v);                                            \
-            *(void**)((char*)_node + NODE_KEY_OFFSET) = _k;                              \
-            *(void**)((char*)_node + NODE_VAL_OFFSET) = _v;                              \
-            *(void**)((char*)_node + NODE_NEXT_OFFSET) = NULL;                           \
-            if (slots[_idx] == NULL) {                                                    \
+            JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_key), _k);                             \
+            JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_val), _v);                             \
+            if (jn_arr_get(chm_table, _idx) == NULL) {                                    \
                 __jnative_ref_acquire(chm_table, _node);                                  \
-                slots[_idx] = _node;                                                      \
+                jn_arr_put(chm_table, _idx, _node);                                       \
             } else {                                                                      \
-                void* _cur = slots[_idx];                                                 \
-                while (*(void**)((char*)_cur + NODE_NEXT_OFFSET) != NULL) {              \
-                    _cur = *(void**)((char*)_cur + NODE_NEXT_OFFSET);                     \
+                void* _cur = jn_arr_get(chm_table, _idx);                                 \
+                while (JN_FIELD_REF(_cur, JN_OFF(CHMNode_next)) != NULL) {                \
+                    _cur = JN_FIELD_REF(_cur, JN_OFF(CHMNode_next));                      \
                 }                                                                         \
                 __jnative_ref_acquire(_cur, _node);                                       \
-                *(void**)((char*)_cur + NODE_NEXT_OFFSET) = _node;                        \
+                JN_SET_FIELD_REF(_cur, JN_OFF(CHMNode_next), _node);                      \
             }                                                                             \
             entry_count++;                                                                \
         }                                                                                 \

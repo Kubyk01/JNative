@@ -90,6 +90,7 @@ public class LlvmFunctionEmitter {
 
     private final Map<Instruction, Map<Integer, String>> phiPreloads = new HashMap<>();
     private final List<String> pendingSlotDeclarations = new ArrayList<>();
+    private final List<String> pendingFrameAllocations = new ArrayList<>();
     private final Set<Value> tryCrossingValues = new HashSet<>();
 
     private int tmpCounter = 0;
@@ -149,6 +150,7 @@ public class LlvmFunctionEmitter {
         valuePointers.clear();
         phiPreloads.clear();
         pendingSlotDeclarations.clear();
+        pendingFrameAllocations.clear();
         tryCrossingValues.clear();
         tryRegionEntry.clear();
         tryRegionExit.clear();
@@ -236,6 +238,9 @@ public class LlvmFunctionEmitter {
         }
         if (rcHoldCount > 0) {
             sb.append("  %jn_holds = call i8** @__jnative_rc_frame_enter(i32 ").append(rcHoldCount).append(")\n");
+        }
+        for (String alloc : pendingFrameAllocations) {
+            sb.append(alloc);
         }
 
         sb.append(bodies.get(entryIdx));
@@ -727,8 +732,7 @@ public class LlvmFunctionEmitter {
         }
         String hp = holdPointer(sb, inst);
         if (hp == null) return false;
-        String load = inst.isRcWeak() ? "__jnative_weak_load" : "__jnative_rc_load";
-        sb.append("  ").append(resultName).append(" = call i8* @").append(load).append("(i8** ").append(typedPointer)
+        sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_load(i8** ").append(typedPointer)
                 .append(", i8** ").append(hp).append(")\n");
         return true;
     }
@@ -940,10 +944,10 @@ public class LlvmFunctionEmitter {
                 case 'S', 'C' -> 2;
                 case 'I', 'F' -> 4;
                 case 'J', 'D' -> 8;
-                default -> 8;
+                default -> JNativeLayout.JNATIVE_ELEM_SIZE_REFERENCE;
             };
         }
-        return 8;
+        return JNativeLayout.JNATIVE_ELEM_SIZE_REFERENCE;
     }
 
     private Type elemTypeFromConst(String s) {
@@ -1174,10 +1178,13 @@ public class LlvmFunctionEmitter {
 
                     Type fieldType = inst.getResult().getType();
                     String fieldLlvm = LlvmTypeMapper.toLlvmType(fieldType);
+                    if ("i8*".equals(fieldLlvm)) {
+                        emitHeapRefLoad(sb, inst, resultName, gep, false);
+                        break;
+                    }
                     String ptrCast = newAux("ptrcast");
                     sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(gep)
                             .append(" to ").append(fieldLlvm).append("*\n");
-                    if (emitHeldLoad(sb, inst, resultName, fieldLlvm, ptrCast)) break;
                     sb.append("  ").append(resultName).append(" = load ").append(fieldLlvm)
                             .append(", ").append(fieldLlvm).append("* ").append(ptrCast).append("\n");
                     break;
@@ -1208,11 +1215,13 @@ public class LlvmFunctionEmitter {
 
                 Type fieldType = inst.getResult().getType();
                 String fieldLlvm = LlvmTypeMapper.toLlvmType(fieldType);
-                String ptrCast = newAux("ptrcast");
-                sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(gep)
-                        .append(" to ").append(fieldLlvm).append("*\n");
                 boolean volatileField = globalEmitter.isVolatileField(owner, fieldName);
-                if (!emitHeldLoad(sb, inst, resultName, fieldLlvm, ptrCast)) {
+                if ("i8*".equals(fieldLlvm)) {
+                    emitHeapRefLoad(sb, inst, resultName, gep, volatileField);
+                } else {
+                    String ptrCast = newAux("ptrcast");
+                    sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(gep)
+                            .append(" to ").append(fieldLlvm).append("*\n");
                     sb.append("  ").append(resultName).append(volatileField ? " = load volatile " : " = load ")
                             .append(fieldLlvm).append(", ").append(fieldLlvm).append("* ").append(ptrCast).append("\n");
                 }
@@ -1244,13 +1253,14 @@ public class LlvmFunctionEmitter {
                     String fieldLlvm = LlvmTypeMapper.toLlvmType(fieldType);
                     String rhsRef = getLlvmValue(sb, rhs);
                     String rhsConverted = castValueToType(sb, rhsRef, rhs.getType(), fieldType);
+                    if ("i8*".equals(fieldLlvm)) {
+                        if (inst.isRcStore()) emitCountedRefStore(sb, gep, rhsConverted, baseI8);
+                        else emitHeapRefStore(sb, gep, rhsConverted, false);
+                        break;
+                    }
                     String ptrCast = newAux("ptrcast");
                     sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(gep)
                             .append(" to ").append(fieldLlvm).append("*\n");
-                    if (inst.isRcStore() && "i8*".equals(fieldLlvm)) {
-                        emitCountedStore(sb, "i8** " + ptrCast, rhsConverted, baseI8);
-                        break;
-                    }
                     sb.append("  store ").append(fieldLlvm).append(" ").append(rhsConverted)
                             .append(", ").append(fieldLlvm).append("* ").append(ptrCast).append("\n");
                     break;
@@ -1295,11 +1305,13 @@ public class LlvmFunctionEmitter {
                     sb.append("  call void @__jnative_referent_store(i8* ").append(baseI8)
                             .append(", i8* ").append(rhsConverted).append(")\n");
                 } else if (inst.isRcWeak()) {
-                    sb.append("  call void @__jnative_weak_store(i8** ").append(ptrCast)
+                    sb.append("  call void @__jnative_weak_store_ref(i8* ").append(gep)
                             .append(", i8* ").append(rhsConverted).append(")\n");
                 } else if (inst.isRcStore() && "i8*".equals(fieldLlvm)) {
-                    emitCountedStore(sb, "i8** " + ptrCast, rhsConverted, baseI8);
+                    emitCountedRefStore(sb, gep, rhsConverted, baseI8);
                     break;
+                } else if ("i8*".equals(fieldLlvm)) {
+                    emitHeapRefStore(sb, gep, rhsConverted, volatileField);
                 } else {
                     sb.append(volatileField ? "  store volatile " : "  store ").append(fieldLlvm).append(" ").append(rhsConverted)
                             .append(", ").append(fieldLlvm).append("* ").append(ptrCast).append("\n");
@@ -1768,13 +1780,12 @@ public class LlvmFunctionEmitter {
                                     + "@__jnative_resolve_dispatch_vtable(i8* ")
                             .append(receiverRef).append(")\n");
                 } else {
-                    String vtableSlot = newAux("vtable_slot");
-                    sb.append("  ").append(vtableSlot)
-                            .append(" = bitcast i8* ").append(receiverRef)
-                            .append(" to %JNativeVTable**\n");
+                    String vtableSlot = refSlotI32(sb, receiverRef);
+                    String vtableRaw = newAux("vtable_raw");
+                    sb.append("  ").append(vtableRaw).append(" = load i32, i32* ").append(vtableSlot).append("\n");
+                    String vtableI8 = emitDecodeRef(sb, vtableRaw, null);
                     sb.append("  ").append(vtableStruct)
-                            .append(" = load %JNativeVTable*, %JNativeVTable** ")
-                            .append(vtableSlot).append("\n");
+                            .append(" = bitcast i8* ").append(vtableI8).append(" to %JNativeVTable*\n");
                 }
 
                 String funcPtr;
@@ -2343,8 +2354,10 @@ public class LlvmFunctionEmitter {
 
                 if (inst.isStackAllocated()) {
                     String allocName = newAux("stack_alloc");
-                    pendingSlotDeclarations.add(
-                            "  " + allocName + " = alloca " + structType + ", align 8\n");
+                    String rawAlloc = newAux("stack_raw");
+                    pendingFrameAllocations.add("  " + rawAlloc + " = call i8* @__jnative_stack_alloc(i64 ptrtoint ("
+                            + structType + "* getelementptr (" + structType + ", " + structType + "* null, i32 1) to i64))\n"
+                            + "  " + allocName + " = bitcast i8* " + rawAlloc + " to " + structType + "*\n");
                     String cleanup = newAux("stack_cleanup");
                     pendingSlotDeclarations.add("  " + cleanup + " = alloca [2 x i8*], align 8\n");
 
@@ -2372,13 +2385,7 @@ public class LlvmFunctionEmitter {
                         sb.append("  ").append(vtablePtr)
                                 .append(" = bitcast %JNativeVTable* ").append(vtableName)
                                 .append(" to i8*\n");
-
-                        String objPtrCast = newAux("objptrcast");
-                        sb.append("  ").append(objPtrCast).append(" = bitcast ").append(structType)
-                                .append("* ").append(allocName).append(" to i8**\n");
-
-                        sb.append("  store i8* ").append(vtablePtr).append(", i8** ")
-                                .append(objPtrCast).append("\n");
+                        emitHeapRefStore(sb, i8Ptr, vtablePtr, false);
                     }
 
                     valuePointers.put(inst.getResult(),
@@ -2420,7 +2427,7 @@ public class LlvmFunctionEmitter {
 
                     String inlineArrSize = newAux("inline_arr_size");
                     sb.append("  ").append(inlineArrSize).append(" = add i64 ")
-                            .append(inlineBytes64).append(", 16\n");
+                            .append(inlineBytes64).append(", ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
 
                     String totalSize = newAux("alloc_total_size");
                     sb.append("  ").append(totalSize).append(" = add i64 ")
@@ -2441,13 +2448,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(vtablePtr)
                             .append(" = bitcast %JNativeVTable* ").append(vtableName)
                             .append(" to i8*\n");
-
-                    String objPtrCast = newAux("objptrcast");
-                    sb.append("  ").append(objPtrCast).append(" = bitcast ").append(structType)
-                            .append("* ").append(resultName).append(" to i8**\n");
-
-                    sb.append("  store i8* ").append(vtablePtr).append(", i8** ")
-                            .append(objPtrCast).append("\n");
+                    emitHeapRefStore(sb, allocReg, vtablePtr, false);
                 }
                 if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(allocReg).append(")\n");
                 break;
@@ -2486,7 +2487,7 @@ public class LlvmFunctionEmitter {
 
                 String allocSize = newAux("alloc_size");
                 sb.append("  ").append(allocSize).append(" = add i64 ")
-                        .append(totalSize64).append(", 16\n");
+                        .append(totalSize64).append(", ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
 
                 String allocReg = newAux("alloc");
                 if (inst.getOperands().size() >= 4
@@ -2514,16 +2515,15 @@ public class LlvmFunctionEmitter {
                             .append(allocSize).append(")\n");
                 }
 
-                String klassPtr = newAux("klass_ptr");
-                sb.append("  ").append(klassPtr).append(" = bitcast i8* ").append(allocReg)
-                        .append(" to %ReflectionClass**\n");
-                sb.append("  store %ReflectionClass* ").append(arrClassRef)
-                        .append(", %ReflectionClass** ").append(klassPtr).append("\n");
+                String klassI8 = newAux("klass_i8");
+                sb.append("  ").append(klassI8).append(" = bitcast %ReflectionClass* ").append(arrClassRef)
+                        .append(" to i8*\n");
+                emitHeapRefStore(sb, allocReg, klassI8, false);
 
                 String lenPtr = newAux("lenptr");
                 sb.append("  ").append(lenPtr)
                         .append(" = getelementptr inbounds i8, i8* ").append(allocReg)
-                        .append(", i64 8\n");
+                        .append(", i64 ").append(JNativeLayout.JAVA_ARR_LENGTH_OFFSET).append("\n");
                 String lenPtrI32 = newAux("lenptr_i32");
                 sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                         .append(" to i32*\n");
@@ -2533,7 +2533,7 @@ public class LlvmFunctionEmitter {
                 String esPtr = newAux("esptr");
                 sb.append("  ").append(esPtr)
                         .append(" = getelementptr inbounds i8, i8* ").append(allocReg)
-                        .append(", i64 12\n");
+                        .append(", i64 ").append(JNativeLayout.JAVA_ARR_ELEM_SIZE_OFFSET).append("\n");
                 String esPtrI32 = newAux("esptr_i32");
                 sb.append("  ").append(esPtrI32).append(" = bitcast i8* ").append(esPtr)
                         .append(" to i32*\n");
@@ -2724,7 +2724,7 @@ public class LlvmFunctionEmitter {
                 String lenPtr = newAux("lenptr");
                 sb.append("  ").append(lenPtr)
                         .append(" = getelementptr inbounds i8, i8* ").append(arrRef)
-                        .append(", i64 8\n");
+                        .append(", i64 ").append(JNativeLayout.JAVA_ARR_LENGTH_OFFSET).append("\n");
                 String lenPtrI32 = newAux("lenptr_i32");
                 sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                         .append(" to i32*\n");
@@ -2767,15 +2767,18 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
                 String basePtr = newAux("baseptr");
                 sb.append("  ").append(basePtr).append(" = getelementptr i8, i8* ").append(arrPtr)
-                        .append(", i64 16\n");
+                        .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
                 String elemPtr = newAux("elemptr");
                 sb.append("  ").append(elemPtr).append(" = getelementptr i8, i8* ").append(basePtr)
                         .append(", i64 ").append(offset64).append("\n");
-                String ptrCast = newAux("ptrcast");
                 String llvmType = LlvmTypeMapper.toLlvmType(elemType);
+                if ("i8*".equals(llvmType)) {
+                    emitHeapRefLoad(sb, inst, resultName, elemPtr, false);
+                    break;
+                }
+                String ptrCast = newAux("ptrcast");
                 sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                         .append(" to ").append(llvmType).append("*\n");
-                if (emitHeldLoad(sb, inst, resultName, llvmType, ptrCast)) break;
                 sb.append("  ").append(resultName).append(" = load ").append(llvmType)
                         .append(", ").append(llvmType).append("* ").append(ptrCast).append("\n");
                 break;
@@ -2809,19 +2812,20 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
                     String basePtr = newAux("baseptr");
                     sb.append("  ").append(basePtr).append(" = getelementptr i8, i8* ").append(arrPtr)
-                            .append(", i64 16\n");
+                            .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
                     String elemPtr = newAux("elemptr");
                     sb.append("  ").append(elemPtr).append(" = getelementptr i8, i8* ").append(basePtr)
                             .append(", i64 ").append(offset64).append("\n");
-                    String ptrCast = newAux("ptrcast");
                     String llvmType = LlvmTypeMapper.toLlvmType(elemType);
                     String valConverted = castValueToType(sb, valRef, val.getType(), elemType);
-                    sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
-                            .append(" to ").append(llvmType).append("*\n");
-                    if (inst.isRcStore() && "i8*".equals(llvmType)) {
-                        emitCountedStore(sb, "i8** " + ptrCast, valConverted, arrPtr);
+                    if ("i8*".equals(llvmType)) {
+                        if (inst.isRcStore()) emitCountedRefStore(sb, elemPtr, valConverted, arrPtr);
+                        else emitHeapRefStore(sb, elemPtr, valConverted, false);
                         break;
                     }
+                    String ptrCast = newAux("ptrcast");
+                    sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
+                            .append(" to ").append(llvmType).append("*\n");
                     sb.append("  store ").append(llvmType).append(" ").append(valConverted)
                             .append(", ").append(llvmType).append("* ").append(ptrCast).append("\n");
                 }
@@ -3105,7 +3109,7 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
                 String data = newAux("vh_data");
                 sb.append("  ").append(data).append(" = getelementptr i8, i8* ").append(arrPtr)
-                        .append(", i64 16\n");
+                        .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
                 sb.append("  ").append(slot).append(" = getelementptr i8, i8* ").append(data)
                         .append(", i64 ").append(offset64).append("\n");
             }
@@ -3113,30 +3117,42 @@ public class LlvmFunctionEmitter {
 
         String memTy = vt == Type.BOOLEAN ? "i8" : LlvmTypeMapper.toLlvmType(vt);
         String casTy = vt == Type.FLOAT ? "i32" : vt == Type.DOUBLE ? "i64" : memTy;
-        int align = getElementSizeOfType(vt);
+        boolean heapRef = target.kind() != VarHandleTargetResolver.Kind.STATIC_FIELD && "i8*".equals(memTy);
+        int align = "i8*".equals(memTy) && !heapRef ? 8 : getElementSizeOfType(vt);
+        String refSuffix = heapRef ? "_ref" : "";
+        String refSlot = heapRef ? "i8* " + slot : null;
         List<Value> values = args.subList(coordinateCount, args.size());
 
         String out = null;
         Type outType = vt;
 
         if (loadOrder != null && "i8*".equals(memTy) && inst.getRcHold() >= 0 && rcHoldCount > 0) {
-            String ptr = vhTypedPointer(sb, slot, memTy);
             String loaded = newAux("vh_load");
-            emitHeldLoad(sb, inst, loaded, memTy, ptr);
+            if (heapRef) {
+                emitHeapRefLoad(sb, inst, loaded, slot, false);
+            } else {
+                emitHeldLoad(sb, inst, loaded, memTy, vhTypedPointer(sb, slot, memTy));
+            }
             heldInline.add(inst);
             out = loaded;
         } else if (casSuccess != null && exchange && "i8*".equals(casTy)) {
-            String ptr = vhTypedPointer(sb, slot, casTy);
+            String ptr = heapRef ? refSlot : "i8** " + vhTypedPointer(sb, slot, casTy);
             String expected = vhMemoryToCas(sb, vhToMemory(sb, values.get(0), vt), memTy, casTy);
             String desired = vhMemoryToCas(sb, vhToMemory(sb, values.get(1), vt), memTy, casTy);
             String hp = holdPointer(sb, inst);
             String witness = newAux("vh_witness");
-            sb.append("  ").append(witness).append(" = call i8* @__jnative_rc_cae_in(i8** ").append(ptr)
+            sb.append("  ").append(witness).append(" = call i8* @__jnative_rc_cae_in").append(refSuffix).append("(").append(ptr)
                     .append(", i8* ").append(expected).append(", i8* ").append(desired)
                     .append(", i8** ").append(hp == null ? "null" : hp)
                     .append(", i8* ").append(selfBase == null ? "null" : selfBase).append(")\n");
             if (hp != null) heldInline.add(inst);
             out = witness;
+        } else if (loadOrder != null && heapRef) {
+            String ptr = refSlotI32(sb, slot);
+            String loaded = newAux("vh_load");
+            sb.append("  ").append(loaded).append(" = load atomic i32, i32* ").append(ptr).append(" ")
+                    .append(loadOrder).append(", align 4\n");
+            out = emitDecodeRef(sb, loaded, null);
         } else if (loadOrder != null) {
             String ptr = vhTypedPointer(sb, slot, memTy);
             String loaded = newAux("vh_load");
@@ -3145,9 +3161,9 @@ public class LlvmFunctionEmitter {
                     .append(", align ").append(align).append("\n");
             out = vhFromMemory(sb, loaded, vt);
         } else if (storeOrder != null && "i8*".equals(memTy)) {
-            String ptr = vhTypedPointer(sb, slot, memTy);
             String v = vhToMemory(sb, values.getFirst(), vt);
-            emitCountedStore(sb, "i8** " + ptr, v, selfBase);
+            if (heapRef) emitCountedRefStore(sb, slot, v, selfBase);
+            else emitCountedStore(sb, "i8** " + vhTypedPointer(sb, slot, memTy), v, selfBase);
         } else if (storeOrder != null) {
             String ptr = vhTypedPointer(sb, slot, memTy);
             String v = vhToMemory(sb, values.getFirst(), vt);
@@ -3155,11 +3171,11 @@ public class LlvmFunctionEmitter {
                     .append(memTy).append("* ").append(ptr).append(" ").append(storeOrder)
                     .append(", align ").append(align).append("\n");
         } else if (casSuccess != null && "i8*".equals(casTy)) {
-            String ptr = vhTypedPointer(sb, slot, casTy);
+            String ptr = heapRef ? refSlot : "i8** " + vhTypedPointer(sb, slot, casTy);
             String expected = vhMemoryToCas(sb, vhToMemory(sb, values.get(0), vt), memTy, casTy);
             String desired = vhMemoryToCas(sb, vhToMemory(sb, values.get(1), vt), memTy, casTy);
             String ok32 = newAux("vh_ok32");
-            sb.append("  ").append(ok32).append(" = call i32 @__jnative_rc_cas_in(i8** ").append(ptr)
+            sb.append("  ").append(ok32).append(" = call i32 @__jnative_rc_cas_in").append(refSuffix).append("(").append(ptr)
                     .append(", i8* ").append(expected).append(", i8* ").append(desired)
                     .append(", i8* ").append(selfBase == null ? "null" : selfBase).append(")\n");
             String ok = newAux("vh_ok");
@@ -3191,11 +3207,11 @@ public class LlvmFunctionEmitter {
                 outType = Type.BOOLEAN;
             }
         } else if ("i8*".equals(memTy)) {
-            String ptr = vhTypedPointer(sb, slot, memTy);
+            String ptr = heapRef ? refSlot : "i8** " + vhTypedPointer(sb, slot, memTy);
             String v = vhToMemory(sb, values.getFirst(), vt);
             String old = newAux("vh_old");
             String hp = holdPointer(sb, inst);
-            sb.append("  ").append(old).append(" = call i8* @__jnative_rc_swap_in(i8** ").append(ptr)
+            sb.append("  ").append(old).append(" = call i8* @__jnative_rc_swap_in").append(refSuffix).append("(").append(ptr)
                     .append(", i8* ").append(v).append(", i8** ").append(hp == null ? "null" : hp)
                     .append(", i8* ").append(selfBase == null ? "null" : selfBase).append(")\n");
             if (hp != null) heldInline.add(inst);
@@ -3214,6 +3230,64 @@ public class LlvmFunctionEmitter {
             valueMapper.setValue(inst.getResult(), castValueToType(sb, out, outType, retType));
         }
         return true;
+    }
+
+    private String emitDecodeRef(StringBuilder sb, String r32, String dest) {
+        String wide = newAux("ref_wide");
+        sb.append("  ").append(wide).append(" = zext i32 ").append(r32).append(" to i64\n");
+        String shifted = newAux("ref_shl");
+        sb.append("  ").append(shifted).append(" = shl i64 ").append(wide).append(", ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
+        String out = dest != null ? dest : newAux("ref_ptr");
+        sb.append("  ").append(out).append(" = inttoptr i64 ").append(shifted).append(" to i8*\n");
+        return out;
+    }
+
+    private String emitEncodeRef(StringBuilder sb, String ptr) {
+        String wide = newAux("ref_int");
+        sb.append("  ").append(wide).append(" = ptrtoint i8* ").append(ptr).append(" to i64\n");
+        String shifted = newAux("ref_shr");
+        sb.append("  ").append(shifted).append(" = lshr i64 ").append(wide).append(", ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
+        String narrow = newAux("ref_enc");
+        sb.append("  ").append(narrow).append(" = trunc i64 ").append(shifted).append(" to i32\n");
+        return narrow;
+    }
+
+    private String refSlotI32(StringBuilder sb, String slotI8) {
+        String p32 = newAux("ref_slot");
+        sb.append("  ").append(p32).append(" = bitcast i8* ").append(slotI8).append(" to i32*\n");
+        return p32;
+    }
+
+    private void emitHeapRefLoad(StringBuilder sb, Instruction inst, String resultName, String slotI8, boolean volatileLoad) {
+        if (inst != null && inst == returnedFieldLoad) {
+            sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_load_ret_ref(i8* ")
+                    .append(slotI8).append(")\n");
+            return;
+        }
+        String hp = inst == null ? null : holdPointer(sb, inst);
+        if (hp != null) {
+            String load = inst.isRcWeak() ? "__jnative_weak_load_ref" : "__jnative_rc_load_ref";
+            sb.append("  ").append(resultName).append(" = call i8* @").append(load).append("(i8* ").append(slotI8)
+                    .append(", i8** ").append(hp).append(")\n");
+            return;
+        }
+        String p32 = refSlotI32(sb, slotI8);
+        String raw = newAux("ref_raw");
+        sb.append("  ").append(raw).append(volatileLoad ? " = load volatile i32, i32* " : " = load i32, i32* ")
+                .append(p32).append("\n");
+        emitDecodeRef(sb, raw, resultName);
+    }
+
+    private void emitHeapRefStore(StringBuilder sb, String slotI8, String value, boolean volatileStore) {
+        String enc = emitEncodeRef(sb, value);
+        String p32 = refSlotI32(sb, slotI8);
+        sb.append(volatileStore ? "  store volatile i32 " : "  store i32 ").append(enc).append(", i32* ")
+                .append(p32).append("\n");
+    }
+
+    private void emitCountedRefStore(StringBuilder sb, String slotI8, String value, String self) {
+        sb.append("  call void @__jnative_rc_store_ref(i8* ").append(slotI8).append(", i8* ").append(value)
+                .append(", i8* ").append(self == null ? "null" : self).append(")\n");
     }
 
     private void emitCountedStore(StringBuilder sb, String typedPointer, String value) {
@@ -3478,11 +3552,7 @@ public class LlvmFunctionEmitter {
                 .append(" = bitcast %JNativeVTable* ").append(vtableName)
                 .append(" to i8*\n");
 
-        String objVtableSlot = newAux("obj_vtable_slot");
-        sb.append("  ").append(objVtableSlot).append(" = bitcast ").append(structName)
-                .append("* ").append(objPtr).append(" to i8**\n");
-        sb.append("  store i8* ").append(vtablePtr).append(", i8** ")
-                .append(objVtableSlot).append("\n");
+        emitHeapRefStore(sb, alloc, vtablePtr, false);
         if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(alloc).append(")\n");
 
         int[] offsets = LlvmGlobalEmitter.lambdaCaptureOffsets(capturedTypes);
@@ -3493,13 +3563,17 @@ public class LlvmFunctionEmitter {
             String fieldPtr = newAux("cap_ptr");
             sb.append("  ").append(fieldPtr).append(" = getelementptr i8, i8* ").append(alloc)
                     .append(", i64 ").append(offsets[i]).append("\n");
-            String castPtr = newAux("cap_cast");
-            sb.append("  ").append(castPtr).append(" = bitcast i8* ").append(fieldPtr)
-                    .append(" to ").append(fieldLlvm).append("*\n");
             String valRef = getLlvmValue(sb, cap);
             String valConverted = castValueToType(sb, valRef, cap.getType(), cap.getType());
-            sb.append("  store ").append(fieldLlvm).append(" ").append(valConverted)
-                    .append(", ").append(fieldLlvm).append("* ").append(castPtr).append("\n");
+            if ("i8*".equals(fieldLlvm)) {
+                emitHeapRefStore(sb, fieldPtr, valConverted, false);
+            } else {
+                String castPtr = newAux("cap_cast");
+                sb.append("  ").append(castPtr).append(" = bitcast i8* ").append(fieldPtr)
+                        .append(" to ").append(fieldLlvm).append("*\n");
+                sb.append("  store ").append(fieldLlvm).append(" ").append(valConverted)
+                        .append(", ").append(fieldLlvm).append("* ").append(castPtr).append("\n");
+            }
             if (countCaptures && "i8*".equals(fieldLlvm)) {
                 sb.append("  call void @__jnative_rc_capture(i8* ").append(alloc).append(", i8* ")
                         .append(valConverted).append(")\n");
@@ -4448,7 +4522,7 @@ public class LlvmFunctionEmitter {
         String len = newAux("len");
         sb.append("  ").append(lenPtr)
                 .append(" = getelementptr inbounds i8, i8* ").append(arrPtr)
-                .append(", i64 8\n");
+                .append(", i64 ").append(JNativeLayout.JAVA_ARR_LENGTH_OFFSET).append("\n");
         String lenPtrI32 = newAux("lenptr_i32");
         sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                 .append(" to i32*\n");

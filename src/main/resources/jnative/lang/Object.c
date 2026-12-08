@@ -247,7 +247,7 @@ void *__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void *obj) {
         __jnative_throw_null_pointer_exception();
         return NULL;
     }
-    void *first_word = *(void **)obj;
+    void *first_word = jn_obj_class(obj);
 
     /*
      * Array: the first word is the array's own @refclass_* mirror, which
@@ -278,7 +278,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         return NULL;
     }
 
-    void *first_word = *(void **)obj;
+    void *first_word = jn_obj_class(obj);
 
     if (find_class_object_in_registry(first_word) != NULL) {
         int32_t length    = *(int32_t *)((char *)obj + JAVA_ARR_LENGTH_OFFSET);
@@ -299,9 +299,8 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         memcpy((char *)copy + JAVA_ARR_HDR, (char *)obj + JAVA_ARR_HDR, (size_t)payload);
         const char *arr_name = arr_cls != NULL ? arr_cls->cname : NULL;
         if (arr_name != NULL && arr_name[0] == '[' && (arr_name[1] == 'L' || arr_name[1] == '[')
-            && elem_size == (int32_t)sizeof(void *)) {
-            void **elems = (void **)((char *)copy + JAVA_ARR_HDR);
-            for (int32_t i = 0; i < length; i++) __jnative_share(elems[i]);
+            && elem_size == JNATIVE_ELEM_SIZE_REFERENCE) {
+            for (int32_t i = 0; i < length; i++) __jnative_share(jn_arr_get(copy, i));
         }
         __jnative_rc_cloned(copy);
         return copy;
@@ -333,7 +332,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
 
     // Copy Reference.referent through the registry so both wrappers can be
     // cleared independently and the referent stays protected during the copy.
-    void** weak_slot = NULL;
+    void* weak_slot = NULL;
     for (struct ReflectionClass *c = cls; c != NULL; c = c->superclass) {
         if (c->cname != NULL && strcmp(c->cname, "java/lang/ref/Reference") == 0) {
             weak_slot = __jnative_referent_slot(obj);
@@ -342,12 +341,11 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
     }
     if (weak_slot != NULL) {
         size_t offset = (char*)weak_slot - (char*)obj;
-        size_t tail = offset + sizeof(void*);
-        void* value = __jnative_weak_load(weak_slot, __jnative_rc_ret_slot());
+        size_t tail = offset + sizeof(jn_ref_t);
+        void* value = __jnative_weak_load_ref(weak_slot, __jnative_rc_ret_slot());
         memcpy(clone, obj, offset);
         memcpy((char*)clone + tail, (char*)obj + tail, (size_t)size - tail);
-        void** dest = (void**)((char*)clone + offset);
-        *dest = NULL;
+        jn_ref_put((char*)clone + offset, NULL);
         __jnative_referent_store(clone, value);
     } else {
         memcpy(clone, obj, (size_t)size);
@@ -360,9 +358,9 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
             const char *desc = (const char *)f->descriptor;
             if ((f->modifiers & 0x0008) != 0 || desc == NULL) continue;
             if (desc[0] != 'L' && desc[0] != '[') continue;
-            if (f->offset <= 0 || f->offset + (int)sizeof(void *) > size) continue;
-            if ((void**)((char*)obj + f->offset) == weak_slot) continue;
-            __jnative_share(*(void **)((char *)clone + f->offset));
+            if (f->offset <= 0 || f->offset + (int)sizeof(jn_ref_t) > size) continue;
+            if ((void*)((char*)obj + f->offset) == weak_slot) continue;
+            __jnative_share(JN_FIELD_REF(clone, f->offset));
         }
     }
     __jnative_rc_cloned(clone);

@@ -220,7 +220,7 @@ static uint32_t ref_hash(const void* p) {
  *  String encoding (Modified UTF-8 <-> UTF-16 <-> Java String)
  * ======================================================================== */
 
-static inline void*   str_value(jstring s)  { return *(void**)((char*)s + 8); }
+static inline void*   str_value(jstring s)  { return JN_FIELD_REF(s, JN_OFF(String_value)); }
 static inline uint8_t str_coder(jstring s)  { return *(uint8_t*)((char*)s + 16); }
 
 static inline int32_t str_byte_len(jstring s) {
@@ -247,13 +247,7 @@ static jstring string_from_utf16(const jchar* chars, jsize len) {
             ((uint8_t*)value)[JAVA_ARR_HDR + i] = (uint8_t)chars[i];
         }
         ((uint8_t*)value)[JAVA_ARR_HDR + len] = 0;
-        void* s = calloc(1, 32);
-        if (s == NULL) { __jnative_throw_out_of_memory_error_ctx("NewString"); }
-        *(void**)s = (void*)&vtable_java_lang_String;
-        __jnative_rc_inc(value);
-        *(void**)((char*)s + 8)  = value;
-        *(uint8_t*)((char*)s + 16) = 0;
-        return s;
+        return __jnative_make_string_from_value(value, 0);
     } else {
         void* value = jnative_array_alloc_with_class(ba, len * 2 + 2, 1);
         if (value == NULL) { __jnative_throw_out_of_memory_error_ctx("NewString"); }
@@ -264,13 +258,7 @@ static jstring string_from_utf16(const jchar* chars, jsize len) {
         }
         ((uint8_t*)value)[JAVA_ARR_HDR + len * 2]     = 0;
         ((uint8_t*)value)[JAVA_ARR_HDR + len * 2 + 1] = 0;
-        void* s = calloc(1, 32);
-        if (s == NULL) { __jnative_throw_out_of_memory_error_ctx("NewString"); }
-        *(void**)s = (void*)&vtable_java_lang_String;
-        __jnative_rc_inc(value);
-        *(void**)((char*)s + 8)  = value;
-        *(uint8_t*)((char*)s + 16) = 1;
-        return s;
+        return __jnative_make_string_from_value(value, 1);
     }
 }
 
@@ -627,7 +615,7 @@ static void jn_ExceptionDescribe(void* env) {
     ENV_UNUSED;
     void* exc = __jnative_get_exception_object();
     if (exc == NULL) return;
-    void* msg = *(void**)((char*)exc + 16);
+    void* msg = JN_FIELD_REF(exc, JN_OFF(Throwable_detailMessage));
     if (msg != NULL) {
         int32_t n = 0;
         const char* bytes = __jnative_read_string_bytes(msg, &n);
@@ -1027,7 +1015,7 @@ static jobject jn_GetObjectField(void* env, jobject obj, jfieldID fid) {
     ENV_UNUSED;
     JNIFieldID* f = (JNIFieldID*)fid;
     if (f == NULL || obj == NULL) return NULL;
-    return *(void**)((char*)obj + f->rf->offset);
+    return JN_FIELD_REF(obj, f->rf->offset);
 }
 static jobject jn_GetStaticObjectField(void* env, jclass cls, jfieldID fid) {
     ENV_UNUSED; (void)cls;
@@ -1036,13 +1024,13 @@ static jobject jn_GetStaticObjectField(void* env, jclass cls, jfieldID fid) {
     void* addr = jnative_static_field_address(f->owner_cname,
                                               (const char*)f->rf->name);
     if (addr == NULL) return NULL;
-    return *(void**)addr;
+    return __atomic_load_n((void**)addr, __ATOMIC_ACQUIRE);
 }
 static void jn_SetObjectField(void* env, jobject obj, jfieldID fid, jobject v) {
     ENV_UNUSED;
     JNIFieldID* f = (JNIFieldID*)fid;
     if (f == NULL || obj == NULL) return;
-    __jnative_ref_store(obj, (void**)((char*)obj + f->rf->offset), v);
+    __jnative_ref_store(obj, (char*)obj + f->rf->offset, v);
 }
 static void jn_SetStaticObjectField(void* env, jclass cls, jfieldID fid, jobject v) {
     ENV_UNUSED; (void)cls;
@@ -1051,9 +1039,7 @@ static void jn_SetStaticObjectField(void* env, jclass cls, jfieldID fid, jobject
     void* addr = jnative_static_field_address(f->owner_cname,
                                               (const char*)f->rf->name);
     if (addr == NULL) return;
-    __jnative_rc_inc(v);
-    void* old = __atomic_exchange_n((void**)addr, v, __ATOMIC_ACQ_REL);
-    __jnative_rc_dec(old);
+    __jnative_rc_store((void**)addr, v, NULL);
 }
 
 /* ---- String creation / access ------------------------------------- */
@@ -1193,10 +1179,9 @@ static jarray jn_NewObjectArray(void* env, jsize len, jclass cls, jobject init) 
     snprintf(buf, sizeof(buf), "[L%s;", desc);
     void* arr = jnative_array_alloc(buf, len, JNATIVE_ELEM_SIZE_REFERENCE);
     if (arr != NULL && init != NULL) {
-        void** slots = (void**)jnative_array_data(arr);
         for (jsize i = 0; i < len; i++) {
             __jnative_ref_acquire(arr, init);
-            slots[i] = init;
+            jn_arr_put(arr, i, init);
         }
     }
     return (jarray)arr;
@@ -1205,14 +1190,14 @@ static jarray jn_NewObjectArray(void* env, jsize len, jclass cls, jobject init) 
 static jobject jn_GetObjectArrayElement(void* env, jobjectArray arr, jsize i) {
     ENV_UNUSED;
     if (arr == NULL) return NULL;
-    return ((void**)jnative_array_data(arr))[i];
+    return jn_arr_get(arr, i);
 }
 
 static void jn_SetObjectArrayElement(void* env, jobjectArray arr, jsize i,
                                       jobject v) {
     ENV_UNUSED;
     if (arr == NULL) return;
-    __jnative_ref_store(arr, &((void**)jnative_array_data(arr))[i], v);
+    __jnative_ref_store(arr, &jn_arr_slots(arr)[i], v);
 }
 
 #define IMPL_ELEMS(Type, ELEM_SIZE)                                                 \

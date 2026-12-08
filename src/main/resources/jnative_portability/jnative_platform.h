@@ -370,6 +370,12 @@ static inline void* jn_vm_reserve(size_t size) {
 static inline int jn_vm_commit(void* p, size_t size) {
     return VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
 }
+static inline void* jn_vm_reserve_at(void* addr, size_t size) {
+    return VirtualAlloc(addr, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+static inline void jn_vm_discard(void* p, size_t size) {
+    VirtualAlloc(p, size, MEM_RESET, PAGE_READWRITE);
+}
 #else
 #include <sys/mman.h>
 static inline void* jn_vm_reserve(size_t size) {
@@ -378,6 +384,21 @@ static inline void* jn_vm_reserve(size_t size) {
 }
 static inline int jn_vm_commit(void* p, size_t size) {
     return mprotect(p, size, PROT_READ | PROT_WRITE) == 0;
+}
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static inline void* jn_vm_reserve_at(void* addr, size_t size) {
+    void* p = mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (p != addr) {
+        munmap(p, size);
+        return NULL;
+    }
+    return p;
+}
+static inline void jn_vm_discard(void* p, size_t size) {
+    madvise(p, size, MADV_DONTNEED);
 }
 #endif
 

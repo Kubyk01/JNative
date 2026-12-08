@@ -156,19 +156,26 @@ static inline void barray_check(void* arr, int32_t index, int32_t elem_size) {
     }
 }
 
-static inline int32_t cas_ref(void* obj, void** slot, void* expected, void* newValue) {
-    void* exp = expected;
+static inline int32_t cas_ref(void* obj, void* slot, void* expected, void* newValue) {
     if (newValue != obj) __jnative_rc_inc(newValue);
-    int32_t swapped = __atomic_compare_exchange_n(slot, &exp, newValue, 0,
-                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+    int32_t swapped = jn_ref_cas(slot, expected, newValue) ? 1 : 0;
     void* gone = swapped ? expected : newValue;
     if (gone != obj) __jnative_rc_dec(gone);
     return swapped;
 }
 
-static inline void store_ref(void* obj, void** slot, void* newValue) {
+static inline int32_t cas_static_ref(void** slot, void* expected, void* newValue) {
+    void* exp = expected;
+    __jnative_rc_inc(newValue);
+    int32_t swapped = __atomic_compare_exchange_n(slot, &exp, newValue, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+    __jnative_rc_dec(swapped ? expected : newValue);
+    return swapped;
+}
+
+static inline void store_ref(void* obj, void* slot, void* newValue) {
     if (newValue != obj) __jnative_rc_inc(newValue);
-    void* old = __atomic_exchange_n(slot, newValue, __ATOMIC_ACQ_REL);
+    void* old = jn_ref_xchg(slot, newValue);
     if (old != obj) __jnative_rc_dec(old);
 }
 
@@ -185,17 +192,18 @@ static inline int32_t cas_bool(uint8_t* slot, int32_t expected, int32_t newValue
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
 
-static inline void* cax_ref(void* obj, void** slot, void* expected, void* newValue) {
+static inline void* cax_ref(void* obj, void* slot, void* expected, void* newValue) {
     void** hold = __jnative_rc_ret_slot();
     if (newValue != obj) __jnative_rc_inc(newValue);
     void* witness;
     int swapped;
     for (;;) {
-        witness = expected;
-        swapped = __atomic_compare_exchange_n(slot, &witness, newValue, 0,
+        jn_ref_t w = jn_encode(expected);
+        swapped = __atomic_compare_exchange_n((jn_ref_t*)slot, &w, jn_encode(newValue), 0,
                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        witness = swapped ? expected : jn_decode(w);
         __jnative_rc_hold(hold, witness);
-        if (swapped || witness == NULL || __atomic_load_n(slot, __ATOMIC_SEQ_CST) == witness) break;
+        if (swapped || witness == NULL || jn_ref_get_acq(slot) == witness) break;
     }
     void* gone = swapped ? expected : newValue;
     if (gone != obj) __jnative_rc_dec(gone);
@@ -794,8 +802,8 @@ int __jnative_fn_java_lang_invoke_VarHandle_get___V_I(void **args) {
 
 typedef void* VarHandlePolyArg;
 
-static void** var_handle_field_slot(void* target) {
-    JNativeVTable* vt = *(JNativeVTable**)target;
+static void* var_handle_field_slot(void* target) {
+    JNativeVTable* vt = (JNativeVTable*)jn_obj_class(target);
     ReflectionClass* cls = (vt != NULL && vt->name != NULL) ? jnative_class_by_name(vt->name) : NULL;
     int found = -1;
     for (ReflectionClass* c = cls; c != NULL; c = c->superclass) {
@@ -818,33 +826,27 @@ static void** var_handle_field_slot(void* target) {
         __jnative_throw_exception(__jnative_construct_exception(
             "vtable_java_lang_UnsupportedOperationException", msg));
     }
-    return (void**)((char*)target + found);
+    return (char*)target + found;
 }
 
 static inline void* var_handle_read_field(void* target) {
     if (target == NULL) return NULL;
-    return *var_handle_field_slot(target);
+    return jn_ref_get(var_handle_field_slot(target));
 }
 
 static inline void* var_handle_read_field_acquire(void* target) {
     if (target == NULL) return NULL;
-    void* v;
-    __atomic_load(var_handle_field_slot(target), &v, __ATOMIC_ACQUIRE);
-    return v;
+    return jn_ref_get_acq(var_handle_field_slot(target));
 }
 
 static inline void* var_handle_read_field_volatile(void* target) {
     if (target == NULL) return NULL;
-    void* v;
-    __atomic_load(var_handle_field_slot(target), &v, __ATOMIC_SEQ_CST);
-    return v;
+    return jn_decode(__atomic_load_n((jn_ref_t*)var_handle_field_slot(target), __ATOMIC_SEQ_CST));
 }
 
 static inline void* var_handle_read_field_opaque(void* target) {
     if (target == NULL) return NULL;
-    void* v;
-    __atomic_load(var_handle_field_slot(target), &v, __ATOMIC_RELAXED);
-    return v;
+    return jn_ref_get(var_handle_field_slot(target));
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_get___Ljava_lang_Object__Ljava_lang_Object_(
@@ -960,8 +962,6 @@ void* __jnative_fn_java_lang_invoke_VarHandle_getAndBitwiseXorRelease___Ljava_la
  *  AtomicReference
  *
  *  Object layout (LlvmGlobalEmitter.getFieldOffset):
- *      +0  vtable
- *      +8  Object value
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_atomic_AtomicReference_Ljava_lang_Object_Ljava_lang_Object__Z(
@@ -969,7 +969,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(AtomicReference_value), expected, newValue);
 }
 
 /* ===========================================================================
@@ -991,8 +991,6 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_lang_Thread_I_V(
 /* ===========================================================================
  *  Striped64 and Striped64.Cell
  *
- *      Striped64   +8 long base, +16 int cellsBusy
- *      Cell        +8 long value
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_atomic_Striped64_II_Z(
@@ -1000,7 +998,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_int((int32_t*)((char*)obj + 16), expected, newValue);
+    return cas_int((int32_t*)((char*)obj + JN_OFF(Striped64_cellsBusy)), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSetRelease__Ljava_util_concurrent_atomic_Striped64_JJ_Z(
@@ -1009,7 +1007,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSetRelease__Ljava_
         __jnative_throw_null_pointer_exception();
     }
     int64_t exp = expected;
-    return __atomic_compare_exchange_n((int64_t*)((char*)obj + 8), &exp, newValue,
+    return __atomic_compare_exchange_n((int64_t*)((char*)obj + JN_OFF(Striped64_base)), &exp, newValue,
                                        0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 1 : 0;
 }
 
@@ -1019,14 +1017,13 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSetRelease__Ljava_
         __jnative_throw_null_pointer_exception();
     }
     int64_t exp = expected;
-    return __atomic_compare_exchange_n((int64_t*)((char*)obj + 8), &exp, newValue,
+    return __atomic_compare_exchange_n((int64_t*)((char*)obj + JN_OFF(Striped64Cell_value)), &exp, newValue,
                                        0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 1 : 0;
 }
 
 /* ===========================================================================
  *  AtomicMarkableReference.Pair
  *
- *      +8  Object reference
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_atomic_AtomicMarkableReference_Ljava_util_concurrent_atomic_AtomicMarkableReference_Pair_Ljava_util_concurrent_atomic_AtomicMarkableReference_Pair__Z(
@@ -1034,7 +1031,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(AtomicMarkableReference_pair), expected, newValue);
 }
 
 /* ===========================================================================
@@ -1042,33 +1039,20 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
  *
  *  Layout (LlvmGlobalEmitter.getFieldOffset for java/util/concurrent/FutureTask):
  *
- *      +0   vtable
- *      +8   int      state
- *      +16  Callable callable
- *      +24  Object   outcome
- *      +32  Thread   runner       <-- RUNNER VarHandle
- *      +40  WaitNode waiters      <-- WAITERS VarHandle
  *
  *  Layout for FutureTask$WaitNode:
  *
- *      +0   vtable
- *      +8   Thread   thread
- *      +16  WaitNode next
  *
  *  Three distinct access-mode signatures reach this file, one per
  *  call site the reachable closure contains:
  *
  *    run, runAndReset       — RUNNER.compareAndSet(this, null, Thread.currentThread())
- *                             args (Void, Thread),   field runner  (+32)
  *
  *    awaitDone              — WAITERS.weakCompareAndSet(this, q.next = waiters, q)
- *                             args (WaitNode, WaitNode), field waiters (+40)
  *
  *    removeWaiter           — WAITERS.compareAndSet(this, q, s)
- *                             args (WaitNode, WaitNode), field waiters (+40)
  *
  *    finishCompletion       — WAITERS.weakCompareAndSet(this, q, null)
- *                             args (WaitNode, Void),  field waiters (+40)
  *
  *  All four symbols must be present; the JDK emits each one from a
  *  different method and none of them can be supplied by another.
@@ -1079,7 +1063,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_int((int32_t*)((char*)obj + 8), expected, newValue);
+    return cas_int((int32_t*)((char*)obj + JN_OFF(FutureTask_state)), expected, newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_FutureTask_I_V(
@@ -1087,7 +1071,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_F
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    __atomic_store_n((int32_t*)((char*)obj + 8), value, __ATOMIC_RELEASE);
+    __atomic_store_n((int32_t*)((char*)obj + JN_OFF(FutureTask_state)), value, __ATOMIC_RELEASE);
 }
 
 /* RUNNER.compareAndSet(this, null, Thread.currentThread()) — runner @ +32 */
@@ -1096,7 +1080,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 32), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(FutureTask_runner), expected, newValue);
 }
 
 /* WAITERS.compareAndSet(this, q, s) — waiters @ +40 */
@@ -1105,7 +1089,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 40), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(FutureTask_waiters), expected, newValue);
 }
 
 /* WAITERS.weakCompareAndSet(this, q, q') — waiters @ +40 */
@@ -1118,7 +1102,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
      * caller wraps it in a retry loop. The primitive used here does
      * not fail spuriously, so this implementation is strictly stronger
      * than the contract requires. */
-    return cas_ref(obj, (void**)((char*)obj + 40), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(FutureTask_waiters), expected, newValue);
 }
 
 /* WAITERS.weakCompareAndSet(this, q, null) — waiters @ +40, newValue == null */
@@ -1127,15 +1111,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 40), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(FutureTask_waiters), expected, newValue);
 }
 
 /* ===========================================================================
  *  ConcurrentSkipListMap.Node / Index / ConcurrentSkipListMap
  *
- *      Node        +16 value, +24 next
- *      Index       +24 right
- *      CSLM        +24 head, +40 counter
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Node_Ljava_lang_Object_Ljava_lang_Object__Z(
@@ -1143,7 +1124,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLMNode_val), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Node_Ljava_lang_Object_Ljava_lang_Void__Z(
@@ -1151,7 +1132,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLMNode_val), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Node_Ljava_util_concurrent_ConcurrentSkipListMap_Node_Ljava_util_concurrent_ConcurrentSkipListMap_Node__Z(
@@ -1159,7 +1140,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLMNode_next), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Index_Ljava_util_concurrent_ConcurrentSkipListMap_Index_Ljava_util_concurrent_ConcurrentSkipListMap_Index__Z(
@@ -1167,7 +1148,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLMIndex_right), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Index_Ljava_util_concurrent_ConcurrentSkipListMap_Index_Ljava_lang_Void__Z(
@@ -1175,7 +1156,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLMIndex_right), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Ljava_util_concurrent_ConcurrentSkipListMap_Index_Ljava_util_concurrent_ConcurrentSkipListMap_Index__Z(
@@ -1183,7 +1164,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLM_head), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Ljava_lang_Void_Ljava_util_concurrent_ConcurrentSkipListMap_Index__Z(
@@ -1191,7 +1172,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLM_head), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentSkipListMap_Ljava_lang_Void_Ljava_util_concurrent_atomic_LongAdder__Z(
@@ -1199,14 +1180,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 40), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CSLM_adder), expected, newValue);
 }
 
 /* ===========================================================================
  *  SharedThreadContainer
  *
- *      +8  boolean closed
- *      +16 Set     threads
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljdk_internal_vm_SharedThreadContainer_ZZ_Z(
@@ -1214,7 +1193,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljdk_internal_vm_
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_bool((uint8_t*)((char*)obj + 8), expected, newValue);
+    return cas_bool((uint8_t*)((char*)obj + JN_OFF(SharedThreadContainer_closed)), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljdk_internal_vm_SharedThreadContainer_Ljava_lang_Void_Ljava_util_Set__Z(
@@ -1222,14 +1201,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljdk_internal_vm_
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(SharedThreadContainer_virtualThreads), expected, newValue);
 }
 
 /* ===========================================================================
  *  ConcurrentLinkedQueue
  *
- *      CLQ.Node  +8 Object item, +16 Node next
- *      CLQ       +8 Node   head, +16 Node tail
  *
  *  The Queue-typed CAS on head and tail share the same descriptor;
  *  the primary symbol targets head (offset 8), and a `_T`-suffixed
@@ -1243,7 +1220,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_Concurre
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 8), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(CLQNode_item), newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_lang_Object_Ljava_lang_Object__Z(
@@ -1251,7 +1228,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQNode_item), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_lang_Void_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__Z(
@@ -1259,7 +1236,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQNode_item), expected, newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__V(
@@ -1267,7 +1244,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_Concurre
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(CLQNode_next), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__V(
@@ -1275,7 +1252,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_C
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(CLQNode_next), newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__Z(
@@ -1283,7 +1260,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQNode_next), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__Z(
@@ -1291,7 +1268,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQ_head), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node__Z(
@@ -1299,7 +1276,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQ_head), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_T_Z(
@@ -1307,7 +1284,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQ_tail), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_concurrent_ConcurrentLinkedQueue_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_Ljava_util_concurrent_ConcurrentLinkedQueue_Node_T_Z(
@@ -1315,16 +1292,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(CLQ_tail), expected, newValue);
 }
 
 /* ===========================================================================
  *  LinkedTransferQueue and its Node / DualNode hierarchy
  *
- *      LTQ       +8 DualNode head, +16 DualNode tail, +24 int sweepNow
- *      Node      +8 boolean isData, +16 Object item,
- *                +24 Node next, +32 Thread waiter
- *      DualNode  inherits Node and adds +40 DualNode prev
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_LinkedTransferQueue_Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_util_concurrent_LinkedTransferQueue_Node__Z(
@@ -1332,7 +1305,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(LTQ_head), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_lang_Object_Ljava_lang_Object__Z(
@@ -1340,7 +1313,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(LTQNode_item), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_lang_Object_Ljava_lang_Void__Z(
@@ -1348,7 +1321,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(LTQNode_item), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_util_concurrent_LinkedTransferQueue_Node__Z(
@@ -1356,7 +1329,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(LTQNode_next), expected, newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_lang_Object__V(
@@ -1364,7 +1337,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQNode_item), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_lang_Void__V(
@@ -1372,7 +1345,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQNode_item), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_util_concurrent_LinkedTransferQueue_Node__V(
@@ -1380,7 +1353,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 24), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQNode_next), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_LinkedTransferQueue_Node_Ljava_util_concurrent_LinkedTransferQueue_Node__V(
@@ -1388,7 +1361,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_L
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 24), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQNode_next), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_util_concurrent_LinkedTransferQueue_DualNode__V(
@@ -1396,7 +1369,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 24), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQDualNode_next), newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_util_concurrent_LinkedTransferQueue_DualNode__Ljava_util_concurrent_LinkedTransferQueue_DualNode_(
@@ -1404,7 +1377,7 @@ void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_con
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cax_ref(obj, (void**)((char*)obj + 24), expected, newValue);
+    return cax_ref(obj, (char*)obj + JN_OFF(LTQDualNode_next), expected, newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_lang_Object__V(
@@ -1412,7 +1385,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQDualNode_item), newValue);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_lang_Void__V(
@@ -1420,7 +1393,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_LinkedTr
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(obj, (void**)((char*)obj + 16), newValue);
+    store_ref(obj, (char*)obj + JN_OFF(LTQDualNode_item), newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_lang_Object_Ljava_lang_Object__Ljava_lang_Object_(
@@ -1428,7 +1401,7 @@ void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_con
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cax_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cax_ref(obj, (char*)obj + JN_OFF(LTQDualNode_item), expected, newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_lang_Object_Ljava_lang_Void__Ljava_lang_Object_(
@@ -1436,7 +1409,7 @@ void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_con
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cax_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cax_ref(obj, (char*)obj + JN_OFF(LTQDualNode_item), expected, newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_concurrent_LinkedTransferQueue_Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_util_concurrent_LinkedTransferQueue_DualNode__Ljava_util_concurrent_LinkedTransferQueue_DualNode_(
@@ -1445,7 +1418,7 @@ void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_con
         __jnative_throw_null_pointer_exception();
     }
     /* Primary symbol targets `head` (+8). */
-    return cax_ref(obj, (void**)((char*)obj + 8), expected, newValue);
+    return cax_ref(obj, (char*)obj + JN_OFF(LTQ_head), expected, newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_concurrent_LinkedTransferQueue_Ljava_util_concurrent_LinkedTransferQueue_DualNode_Ljava_util_concurrent_LinkedTransferQueue_DualNode_T_Ljava_util_concurrent_LinkedTransferQueue_DualNode_(
@@ -1454,7 +1427,7 @@ void* __jnative_fn_java_lang_invoke_VarHandle_compareAndExchange__Ljava_util_con
         __jnative_throw_null_pointer_exception();
     }
     /* Tail-suffixed symbol targets `tail` (+16). */
-    return cax_ref(obj, (void**)((char*)obj + 16), expected, newValue);
+    return cax_ref(obj, (char*)obj + JN_OFF(LTQ_tail), expected, newValue);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_getAndAdd__Ljava_util_concurrent_LinkedTransferQueue_I_I(
@@ -1462,13 +1435,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_getAndAdd__Ljava_util_concurrent
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return __atomic_fetch_add((int32_t*)((char*)obj + 24), delta, __ATOMIC_SEQ_CST);
+    return __atomic_fetch_add((int32_t*)((char*)obj + JN_OFF(LTQ_sweepVotes)), delta, __ATOMIC_SEQ_CST);
 }
 
 /* ===========================================================================
  *  ForEachOps.ForEachOrderedTask
  *
- *      +80 ForEachOrderedTask leftPredecessor
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_stream_ForEachOps_ForEachOrderedTask_Ljava_util_stream_ForEachOps_ForEachOrderedTask_Ljava_util_stream_ForEachOps_ForEachOrderedTask__Z(
@@ -1476,7 +1448,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_stream
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(obj, (void**)((char*)obj + 80), expected, newValue);
+    return cas_ref(obj, (char*)obj + JN_OFF(ForEachOrderedTask_leftPredecessor), expected, newValue);
 }
 
 void* __jnative_fn_java_lang_invoke_VarHandle_getAndSet__Ljava_util_stream_ForEachOps_ForEachOrderedTask_Ljava_lang_Void__Ljava_util_stream_ForEachOps_ForEachOrderedTask_(
@@ -1484,9 +1456,8 @@ void* __jnative_fn_java_lang_invoke_VarHandle_getAndSet__Ljava_util_stream_ForEa
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    void* old;
     if (newValue != obj) __jnative_rc_inc(newValue);
-    __atomic_exchange((void**)((char*)obj + 80), &newValue, &old, __ATOMIC_SEQ_CST);
+    void* old = jn_ref_xchg((char*)obj + JN_OFF(ForEachOrderedTask_leftPredecessor), newValue);
     __jnative_rc_hold(__jnative_rc_ret_slot(), old);
     if (old != obj) __jnative_rc_dec(old);
     return old;
@@ -1507,8 +1478,8 @@ extern void* gv_jdk_internal_event_EventHelper_loggingLogger __attribute__((weak
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_lang_Void_Ljava_lang_System_Logger__Z(
         void* expected, void* newValue) {
     if (&gv_jdk_internal_event_EventHelper_loggingLogger != NULL) {
-        return cas_ref(NULL, &gv_jdk_internal_event_EventHelper_loggingLogger,
-                       expected, newValue);
+        return cas_static_ref(&gv_jdk_internal_event_EventHelper_loggingLogger,
+                              expected, newValue);
     }
     return 1;
 }
@@ -1530,7 +1501,7 @@ static void* segment_payload(void* segment) {
     if (segment == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    JNativeVTable* vt = *(JNativeVTable**)segment;
+    JNativeVTable* vt = (JNativeVTable*)jn_obj_class(segment);
     const char* name = vt ? vt->name : NULL;
     if (name == NULL) {
         __jnative_throw_null_pointer_exception();
@@ -1544,7 +1515,7 @@ static void* segment_payload(void* segment) {
                 "heap MemorySegment without an offset field"));
         }
         int64_t offset = *(int64_t*)((char*)segment + offset_off);
-        void*   base   = *(void**)((char*)segment + base_off);
+        void*   base   = JN_FIELD_REF(segment, base_off);
         if (base == NULL) return NULL;
         return (char*)base + JAVA_ARR_HDR + offset;
     }
@@ -1682,8 +1653,6 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_lang_foreign_MemorySegme
 /* ===========================================================================
  *  CompletableFuture and its Completion / BiCompletion hierarchy
  *
- *      CF       +8 Object result, +16 Completion stack
- *      Completion +8 int status (ForkJoinTask), +16 Completion next
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_CompletableFuture_Ljava_lang_Void_Ljava_util_concurrent_CompletableFuture_AltResult__Z(
@@ -1691,7 +1660,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (cf == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(cf, (void**)((char*)cf + 8), expected, new_value);
+    return cas_ref(cf, (char*)cf + JN_OFF(CompletableFuture_result), expected, new_value);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_CompletableFuture_Ljava_lang_Void_Ljava_lang_Object__Z(
@@ -1699,7 +1668,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (cf == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(cf, (void**)((char*)cf + 8), expected, new_value);
+    return cas_ref(cf, (char*)cf + JN_OFF(CompletableFuture_result), expected, new_value);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concurrent_CompletableFuture_Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion__Z(
@@ -1707,7 +1676,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (cf == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(cf, (void**)((char*)cf + 16), expected, new_value);
+    return cas_ref(cf, (char*)cf + JN_OFF(CompletableFuture_stack), expected, new_value);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion__V(
@@ -1715,7 +1684,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_Completa
     if (completion == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(completion, (void**)((char*)completion + 16), new_value);
+    store_ref(completion, (char*)completion + JN_OFF(CFCompletion_next), new_value);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion_T_V(
@@ -1729,7 +1698,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_util_concur
     if (completion == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(completion, (void**)((char*)completion + 16), expected, new_value);
+    return cas_ref(completion, (char*)completion + JN_OFF(CFCompletion_next), expected, new_value);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_concurrent_CompletableFuture_Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion__Z(
@@ -1737,7 +1706,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
     if (cf == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(cf, (void**)((char*)cf + 16), expected, new_value);
+    return cas_ref(cf, (char*)cf + JN_OFF(CompletableFuture_stack), expected, new_value);
 }
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion_Ljava_util_concurrent_CompletableFuture_Completion__Z(
@@ -1745,7 +1714,7 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_weakCompareAndSet__Ljava_util_co
     if (completion == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_ref(completion, (void**)((char*)completion + 16), expected, new_value);
+    return cas_ref(completion, (char*)completion + JN_OFF(CFCompletion_next), expected, new_value);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_CompletableFuture_Ljava_lang_Object__V(
@@ -1753,7 +1722,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_setRelease__Ljava_util_concurrent_C
     if (cf == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(cf, (void**)((char*)cf + 8), new_value);
+    store_ref(cf, (char*)cf + JN_OFF(CompletableFuture_result), new_value);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_CompletableFuture_Completion_Ljava_lang_Void__V(
@@ -1761,7 +1730,7 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_Completa
     if (completion == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(completion, (void**)((char*)completion + 16), value);
+    store_ref(completion, (char*)completion + JN_OFF(CFCompletion_next), value);
 }
 
 void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_CompletableFuture_BiCompletion_Ljava_lang_Void__V(
@@ -1769,13 +1738,12 @@ void __jnative_fn_java_lang_invoke_VarHandle_set__Ljava_util_concurrent_Completa
     if (bicomp == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    store_ref(bicomp, (void**)((char*)bicomp + 16), value);
+    store_ref(bicomp, (char*)bicomp + JN_OFF(CFCompletion_next), value);
 }
 
 /* ===========================================================================
  *  java.net.Socket.state
  *
- *      +40 int state
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_getAndBitwiseOr__Ljava_net_Socket_I_I(
@@ -1783,13 +1751,12 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_getAndBitwiseOr__Ljava_net_Socke
     if (socket == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return __atomic_fetch_or((int32_t*)((char*)socket + 40), mask, __ATOMIC_SEQ_CST);
+    return __atomic_fetch_or((int32_t*)((char*)socket + JN_OFF(Socket_state)), mask, __ATOMIC_SEQ_CST);
 }
 
 /* ===========================================================================
  *  java.nio.channels.spi.AbstractSelector.closed
  *
- *      +24 boolean closed
  * =========================================================================== */
 
 int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_nio_channels_spi_AbstractSelector_ZZ_Z(
@@ -1797,5 +1764,5 @@ int32_t __jnative_fn_java_lang_invoke_VarHandle_compareAndSet__Ljava_nio_channel
     if (selector == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    return cas_bool((uint8_t*)((char*)selector + 24), expected, new_value);
+    return cas_bool((uint8_t*)((char*)selector + JN_OFF(AbstractSelector_closed)), expected, new_value);
 }

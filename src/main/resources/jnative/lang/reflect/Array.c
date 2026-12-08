@@ -16,14 +16,14 @@
  * Primitive classes are identified by their canonical names ("int", "long",
  * ...). Anything else is treated as a reference (8 bytes on x86_64). */
 static int element_size_for_class(struct ReflectionClass* cls) {
-    if (cls == NULL || cls->cname == NULL) return 8;
+    if (cls == NULL || cls->cname == NULL) return JNATIVE_ELEM_SIZE_REFERENCE;
     const char* name = cls->cname;
 
     if (strcmp(name, "boolean") == 0 || strcmp(name, "byte") == 0) return 1;
     if (strcmp(name, "short")   == 0 || strcmp(name, "char") == 0) return 2;
     if (strcmp(name, "int")     == 0 || strcmp(name, "float") == 0) return 4;
     if (strcmp(name, "long")    == 0 || strcmp(name, "double") == 0) return 8;
-    return 8;   /* reference type */
+    return JNATIVE_ELEM_SIZE_REFERENCE;
 }
 
 /*
@@ -494,7 +494,7 @@ void* __jnative_fn_java_lang_reflect_Array_get__Ljava_lang_Object_I_Ljava_lang_O
     }
 
     struct ReflectionClass* arr_cls =
-        *(struct ReflectionClass**)((char*)array + JAVA_ARR_KLASS_OFFSET);
+        (struct ReflectionClass*)jn_obj_class(array);
     const char* desc = (arr_cls != NULL) ? arr_cls->cname : NULL;
     if (desc == NULL || desc[0] != '[') {
         __jnative_throw_exception(NULL);
@@ -507,7 +507,7 @@ void* __jnative_fn_java_lang_reflect_Array_get__Ljava_lang_Object_I_Ljava_lang_O
     char type_char = desc[1];
 
     if (type_char == 'L' || type_char == '[') {
-        return *(void**)elem;
+        return jn_ref_get(elem);
     }
 
     if (type_char == 'Z' || type_char == 'B' || type_char == 'S'
@@ -534,8 +534,8 @@ void __jnative_fn_java_lang_reflect_Array_set__Ljava_lang_Object_ILjava_lang_Obj
         if (!reference_store_allowed(cls->cname, value)) {
             array_throw_iae("array element type mismatch");
         }
-        void** slot = (void**)array_element_address(array, index, (int32_t)sizeof(void*));
-        __jnative_rc_store(slot, value, array);
+        void* slot = array_element_address(array, index, JNATIVE_ELEM_SIZE_REFERENCE);
+        __jnative_rc_store_ref(slot, value, array);
         return;
     }
 

@@ -64,10 +64,9 @@ static void ni_set_static(void** slot, void* v) {
 static void* make_java_string_array(int count, char** strings) {
     void* arr = jnative_ref_array_of_class(NULL, count, "[Ljava/lang/String;");
     if (!arr) return NULL;
-    void** slots = (void**)((char*)arr + JAVA_ARR_HDR);
     for (int i = 0; i < count; i++) {
-        slots[i] = strings[i] ? __jnative_make_string_obj(strings[i], (int32_t)strlen(strings[i])) : NULL;
-        __jnative_ref_acquire(arr, slots[i]);
+        jn_arr_put(arr, i, strings[i] ? __jnative_make_string_obj(strings[i], (int32_t)strlen(strings[i])) : NULL);
+        __jnative_ref_acquire(arr, jn_arr_get(arr, i));
     }
     return arr;
 }
@@ -89,25 +88,14 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     struct sockaddr_in6* sin6 = (struct sockaddr_in6*)sa;
     void* ia = jnative_make_inet_address(sin6->sin6_addr.s6_addr, 16, NULL);
     if (!ia || sin6->sin6_scope_id == 0) return ia;
-    ReflectionClass* h6_cls = jnative_class_by_name("java/net/Inet6Address$Inet6AddressHolder");
-    int o_holder6 = jnative_field_offset(jnative_class_by_name("java/net/Inet6Address"), "holder6");
-    int o_sid = jnative_field_offset(h6_cls, "scope_id");
-    int o_sid_set = jnative_field_offset(h6_cls, "scope_id_set");
-    int o_sif = jnative_field_offset(h6_cls, "scope_ifname");
-    int o_sif_set = jnative_field_offset(h6_cls, "scope_ifname_set");
-    if (o_holder6 < 0) return ia;
-    void* holder6 = *(void**)((char*)ia + o_holder6);
-    if (o_sid >= 0 && o_sid_set >= 0) {
-        *(int32_t*)((char*)holder6 + o_sid) = (int32_t)sin6->sin6_scope_id;
-        *(int8_t*)((char*)holder6 + o_sid_set) = 1;
-    }
-    if (o_sif >= 0 && o_sif_set >= 0) {
-        void* old_sif = *(void**)((char*)holder6 + o_sif);
-        __jnative_ref_acquire(holder6, iface);
-        *(void**)((char*)holder6 + o_sif) = iface;
-        __jnative_ref_release(holder6, old_sif);
-        *(int8_t*)((char*)holder6 + o_sif_set) = 1;
-    }
+    void* holder6 = JN_FIELD_REF(ia, JN_OFF(Inet6Address_holder6));
+    *(int32_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id)) = (int32_t)sin6->sin6_scope_id;
+    *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id_set)) = 1;
+    void* old_sif = JN_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname));
+    __jnative_ref_acquire(holder6, iface);
+    JN_SET_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname), iface);
+    __jnative_ref_release(holder6, old_sif);
+    *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname_set)) = 1;
     return ia;
 }
 
@@ -140,26 +128,26 @@ static void* allocate_network_interface(const char* name, const char* display_na
     ReflectionClass* ni_cls = jnative_class_by_name("java/net/NetworkInterface");
     if (!ni_cls) return NULL;
     int size = ni_cls->object_size > 0 ? ni_cls->object_size : 64;
-    void* obj = calloc(1, (size_t)size);
+    void* obj = __jnative_obj_alloc((size_t)size);
     if (!obj) return NULL;
     void* vt = jnative_lookup_class_vtable(ni_cls);
-    if (!vt) { free(obj); return NULL; }
-    *(void**)obj = vt;
-    *(void**)((char*)obj + 8)  = __jnative_make_string_obj(name, (int32_t)strlen(name));
-    __jnative_ref_acquire(obj, *(void**)((char*)obj + 8));
-    *(void**)((char*)obj + 16) = __jnative_make_string_obj(display_name, (int32_t)strlen(display_name));
-    __jnative_ref_acquire(obj, *(void**)((char*)obj + 16));
-    *(int32_t*)((char*)obj + 24) = index;
+    if (!vt) { __jnative_obj_free(obj); return NULL; }
+    jn_obj_set_class(obj, vt);
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_name), __jnative_make_string_obj(name, (int32_t)strlen(name)));
+    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_name)));
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName), __jnative_make_string_obj(display_name, (int32_t)strlen(display_name)));
+    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName)));
+    *(int32_t*)((char*)obj + JN_OFF(NetworkInterface_index)) = index;
 #if defined(_WIN32)
-    *(void**)((char*)obj + 32) = jnative_empty_ref_array();
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), jnative_empty_ref_array());
 #else
-    *(void**)((char*)obj + 32) = collect_iface_addrs(name, obj);
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(name, obj));
 #endif
-    __jnative_ref_acquire(obj, *(void**)((char*)obj + 32));
-    *(void**)((char*)obj + 40) = jnative_empty_ref_array();
-    __jnative_ref_acquire(obj, *(void**)((char*)obj + 40));
-    *(void**)((char*)obj + 48) = jnative_empty_ref_array();
-    __jnative_ref_acquire(obj, *(void**)((char*)obj + 48));
+    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs)));
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings), jnative_empty_ref_array());
+    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings)));
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_childs), jnative_empty_ref_array());
+    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_childs)));
     return obj;
 }
 
@@ -331,18 +319,18 @@ void* __jnative_fn_java_net_NetworkInterface_getByName0__Ljava_lang_String__Ljav
     int32_t count = jnative_array_length(namesArr);
     if (count <= 0) return NULL;
 
-    void** nameSlots    = (void**)jnative_array_data(namesArr);
-    void** displaySlots = (void**)jnative_array_data(displayArr);
+    jn_ref_t* nameSlots    = jn_arr_slots(namesArr);
+    jn_ref_t* displaySlots = jn_arr_slots(displayArr);
     int32_t* idxSlots   = (int32_t*)jnative_array_data(indicesArr);
 
     for (int32_t i = 0; i < count; i++) {
         int32_t cur_len = 0;
-        const char* cur = nameSlots[i]
-            ? __jnative_read_string_bytes(nameSlots[i], &cur_len)
+        const char* cur = jn_decode(nameSlots[i])
+            ? __jnative_read_string_bytes(jn_decode(nameSlots[i]), &cur_len)
             : NULL;
         if (cur && cur_len == req_len && memcmp(cur, req, (size_t)req_len) == 0) {
-            const char* disp = displaySlots[i]
-                ? __jnative_read_string_bytes(displaySlots[i], NULL) : "";
+            const char* disp = jn_decode(displaySlots[i])
+                ? __jnative_read_string_bytes(jn_decode(displaySlots[i]), NULL) : "";
             return allocate_network_interface(cur, disp ? disp : "", idxSlots[i]);
         }
     }
@@ -363,20 +351,18 @@ void* __jnative_fn_java_net_NetworkInterface_getAll____Ljava_net_NetworkInterfac
     int32_t count = jnative_array_length(namesArr);
     if (count <= 0) return jnative_empty_ref_array();
 
-    void** nameSlots    = (void**)jnative_array_data(namesArr);
-    void** displaySlots = (void**)jnative_array_data(displayArr);
+    jn_ref_t* nameSlots    = jn_arr_slots(namesArr);
+    jn_ref_t* displaySlots = jn_arr_slots(displayArr);
     int32_t* idxSlots   = (int32_t*)jnative_array_data(indicesArr);
 
     void* arr = jnative_ref_array_of_class(NULL, count,
                                             "[Ljava/net/NetworkInterface;");
     if (!arr) return jnative_empty_ref_array();
-    void** slots = (void**)((char*)arr + JAVA_ARR_HDR);
-
     for (int32_t i = 0; i < count; i++) {
-        const char* nm  = nameSlots[i]    ? __jnative_read_string_bytes(nameSlots[i], NULL)    : "";
-        const char* dsp = displaySlots[i] ? __jnative_read_string_bytes(displaySlots[i], NULL) : "";
-        slots[i] = allocate_network_interface(nm ? nm : "", dsp ? dsp : "", idxSlots[i]);
-        __jnative_ref_acquire(arr, slots[i]);
+        const char* nm  = jn_decode(nameSlots[i])    ? __jnative_read_string_bytes(jn_decode(nameSlots[i]), NULL)    : "";
+        const char* dsp = jn_decode(displaySlots[i]) ? __jnative_read_string_bytes(jn_decode(displaySlots[i]), NULL) : "";
+        jn_arr_put(arr, i, allocate_network_interface(nm ? nm : "", dsp ? dsp : "", idxSlots[i]));
+        __jnative_ref_acquire(arr, jn_arr_get(arr, i));
     }
     return arr;
 }

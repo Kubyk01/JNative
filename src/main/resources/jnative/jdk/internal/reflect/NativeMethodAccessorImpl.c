@@ -66,9 +66,8 @@ static int build_parameter_list(void* parameter_types_array,
     if (parameter_types_array != NULL) {
         int32_t count = jnative_array_length(parameter_types_array);
         if (count < 0) return -1;
-        void** slots = (void**)jnative_array_data(parameter_types_array);
         for (int32_t i = 0; i < count; i++) {
-            ReflectionClass* p = (ReflectionClass*)slots[i];
+            ReflectionClass* p = (ReflectionClass*)jn_arr_get(parameter_types_array, i);
             int written = append_class_descriptor(p, buf + pos, buf_size - pos);
             if (written < 0) return -1;
             pos += (size_t)written;
@@ -173,7 +172,6 @@ extern void* fn_java_lang_Float_valueOf__F_Ljava_lang_Float_(float)            _
 extern void* fn_java_lang_Double_valueOf__D_Ljava_lang_Double_(double)         __attribute__((weak));
 extern void fn_java_lang_reflect_InvocationTargetException__init___Ljava_lang_Throwable__V(void*, void*) __attribute__((weak));
 
-#define REFLECT_BOXED_VALUE_OFFSET 8
 #define REFLECT_ACC_PRIVATE 0x0002
 #define REFLECT_ACC_STATIC  0x0008
 
@@ -227,12 +225,26 @@ static int reflect_read_integral(char src, const char* p, int64_t* out)
     }
 }
 
+static int reflect_boxed_value_offset(char src)
+{
+    switch (src) {
+        case 'Z': return JN_OFF(Boolean_value);
+        case 'B': return JN_OFF(Byte_value);
+        case 'C': return JN_OFF(Character_value);
+        case 'S': return JN_OFF(Short_value);
+        case 'I': return JN_OFF(Integer_value);
+        case 'J': return JN_OFF(Long_value);
+        case 'F': return JN_OFF(Float_value);
+        default:  return JN_OFF(Double_value);
+    }
+}
+
 static int reflect_unbox_widen(void* boxed, char dst, void** slot)
 {
     if (boxed == NULL) return 0;
     char src = reflect_wrapper_code(boxed);
     if (src == 0) return 0;
-    const char* p = (const char*)boxed + REFLECT_BOXED_VALUE_OFFSET;
+    const char* p = (const char*)boxed + reflect_boxed_value_offset(src);
     int64_t iv = 0;
     int integral = reflect_read_integral(src, p, &iv);
     *slot = NULL;
@@ -329,13 +341,12 @@ static void** reflect_prepare_args(void* parameter_types_array, void* args_array
 
     void** slots = (void**)calloc((size_t)expected, sizeof(void*));
     if (slots == NULL) __jnative_throw_out_of_memory_error();
-    void** types = (void**)jnative_array_data(parameter_types_array);
-    void** values = (void**)jnative_array_data(args_array);
     for (int32_t i = 0; i < expected; i++) {
-        char code = reflect_primitive_code((ReflectionClass*)types[i]);
+        char code = reflect_primitive_code((ReflectionClass*)jn_arr_get(parameter_types_array, i));
+        void* value = jn_arr_get(args_array, i);
         if (code == 0) {
-            slots[i] = values[i];
-        } else if (!reflect_unbox_widen(values[i], code, &slots[i])) {
+            slots[i] = value;
+        } else if (!reflect_unbox_widen(value, code, &slots[i])) {
             free(slots);
             reflect_throw("vtable_java_lang_IllegalArgumentException",
                           "argument type mismatch");
@@ -419,12 +430,12 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
         __jnative_throw_null_pointer_exception();
     }
 
-    void* clazz = *(void**)((char*)method_obj + JNATIVE_METHOD_CLAZZ_OFFSET);
-    void* name_str = *(void**)((char*)method_obj + JNATIVE_METHOD_NAME_OFFSET);
+    void* clazz = JN_FIELD_REF(method_obj, JNATIVE_METHOD_CLAZZ_OFFSET);
+    void* name_str = JN_FIELD_REF(method_obj, JNATIVE_METHOD_NAME_OFFSET);
     void* return_class =
-        *(void**)((char*)method_obj + JNATIVE_METHOD_RETURN_TYPE_OFFSET);
+        JN_FIELD_REF(method_obj, JNATIVE_METHOD_RETURN_TYPE_OFFSET);
     void* parameter_types_array =
-        *(void**)((char*)method_obj + JNATIVE_METHOD_PARAM_TYPES_OFFSET);
+        JN_FIELD_REF(method_obj, JNATIVE_METHOD_PARAM_TYPES_OFFSET);
     int32_t modifiers =
         *(int32_t*)((char*)method_obj + JNATIVE_METHOD_MODIFIERS_OFFSET);
 
@@ -545,9 +556,9 @@ void* __jnative_impl_reflect_NativeConstructorAccessorImpl_newInstance0__(
         __jnative_throw_null_pointer_exception();
     }
 
-    void* clazz = *(void**)((char*)constructor_obj + JNATIVE_CTOR_CLAZZ_OFFSET);
+    void* clazz = JN_FIELD_REF(constructor_obj, JNATIVE_CTOR_CLAZZ_OFFSET);
     void* parameter_types_array =
-        *(void**)((char*)constructor_obj + JNATIVE_CTOR_PARAM_TYPES_OFFSET);
+        JN_FIELD_REF(constructor_obj, JNATIVE_CTOR_PARAM_TYPES_OFFSET);
 
     if (clazz == NULL) {
         __jnative_throw_null_pointer_exception();

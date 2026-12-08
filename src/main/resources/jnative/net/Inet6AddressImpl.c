@@ -105,7 +105,6 @@ void* __jnative_fn_java_net_Inet6AddressImpl_lookupAllHostAddr__Ljava_lang_Strin
         __jnative_throw_out_of_memory_error();
     }
 
-    void** slots = (void**)((char*)array + JAVA_ARR_HDR);
     int i = 0;
     for (struct addrinfo* p = res; p && i < count; p = p->ai_next) {
         const uint8_t* bytes = NULL;
@@ -121,8 +120,8 @@ void* __jnative_fn_java_net_Inet6AddressImpl_lookupAllHostAddr__Ljava_lang_Strin
         } else {
             continue;
         }
-        slots[i] = make_inet_address(bytes, java_family, host);
-        __jnative_ref_acquire(array, slots[i]);
+        jn_arr_put(array, i, make_inet_address(bytes, java_family, host));
+        __jnative_ref_acquire(array, jn_arr_get(array, i));
         i++;
     }
 
