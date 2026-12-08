@@ -42,6 +42,10 @@
 #endif
 
 #include "jnative_runtime.h"
+#define JN_LINE(T, name, ...) static union { T v; char pad[64]; } __attribute__((aligned(64))) name##_line = { __VA_ARGS__ }
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 /* ========================================================================
  *  POSIX process-image handle for symbol lookup.
@@ -443,7 +447,7 @@ typedef struct {
     uintptr_t   end;
     JnObjBatch* batches;
     jn_mutex_t  lock;
-} JnObjClass;
+} __attribute__((aligned(64))) JnObjClass;
 
 static uintptr_t  jn_obj_lo;
 static uintptr_t  jn_obj_hi;
@@ -556,7 +560,65 @@ static void jn_obj_publish(unsigned c, size_t count) {
     jn_mutex_unlock(&k->lock);
 }
 
+#define JN_CHECK_QUARANTINE ((size_t)1 << 18)
+#define JN_CHECK_SPAN       ((uintptr_t)1 << 20)
+
+static int             jn_check_on;
+static uintptr_t       jn_poison;
+static __thread void** jn_check_ring;
+static __thread size_t jn_check_pos;
+
+__attribute__((constructor)) static void jn_check_start(void) {
+    if (getenv("JN_RC_CHECK") == NULL) return;
+    char* region = (char*)jn_vm_reserve((size_t)JN_CHECK_SPAN);
+    if (region == NULL) return;
+    jn_poison = (uintptr_t)region + JN_CHECK_SPAN / 2;
+    jn_check_on = 1;
+    fprintf(stderr, "jnative: JN_RC_CHECK on, freed objects poisoned with %p\n", (void*)jn_poison);
+}
+
+static void jn_obj_release(void* p);
+
+static void jn_check_free(void* p) {
+    uintptr_t a = (uintptr_t)p;
+    size_t size;
+    if (a >= jn_obj_lo && a < jn_obj_hi) {
+        size = (size_t)((a - jn_obj_lo) / JN_OBJ_SPAN + 1) * JN_OBJ_GRAIN;
+    } else {
+#if defined(__GLIBC__)
+        size = malloc_usable_size(p);
+#else
+        size = 16;
+#endif
+    }
+    uintptr_t* w = (uintptr_t*)p;
+    if (size >= sizeof(uintptr_t) && w[0] == jn_poison) {
+        fprintf(stderr, "jnative: JN_RC_CHECK double free of %p\n", p);
+        *(volatile uintptr_t*)(jn_poison - 4096) = a;
+    }
+    for (size_t i = 0; i < size / sizeof(uintptr_t); i++) w[i] = jn_poison;
+    if (jn_check_ring == NULL) {
+        jn_check_ring = (void**)calloc(JN_CHECK_QUARANTINE, sizeof(void*));
+        if (jn_check_ring == NULL) {
+            jn_obj_release(p);
+            return;
+        }
+    }
+    void* old = jn_check_ring[jn_check_pos];
+    jn_check_ring[jn_check_pos] = p;
+    jn_check_pos = (jn_check_pos + 1) & (JN_CHECK_QUARANTINE - 1);
+    if (old != NULL) jn_obj_release(old);
+}
+
 static void jn_obj_free(void* p) {
+    if (jn_check_on) {
+        jn_check_free(p);
+        return;
+    }
+    jn_obj_release(p);
+}
+
+static void jn_obj_release(void* p) {
     uintptr_t a = (uintptr_t)p;
     if (a < jn_obj_lo || a >= jn_obj_hi) {
         free(p);
@@ -1209,7 +1271,8 @@ typedef struct {
 } JnEbrRetired;
 
 static JnEbrThread*            jn_ebr_threads;
-static uint64_t                jn_ebr_global = 2;
+JN_LINE(uint64_t, jn_ebr_global, 2);
+#define jn_ebr_global (jn_ebr_global_line.v)
 static __thread JnEbrThread*   jn_ebr_self;
 static __thread uintptr_t*     jn_ebr_frames;
 static __thread int            jn_ebr_frame_n;
@@ -1218,7 +1281,8 @@ static __thread JnEbrRetired*  jn_ebr_retired;
 static __thread int            jn_ebr_retired_n;
 static __thread int            jn_ebr_retired_cap;
 static __thread uint32_t       jn_ebr_ticks;
-static jn_mutex_t              jn_ebr_orphan_lock = JN_MUTEX_INITIALIZER;
+JN_LINE(jn_mutex_t, jn_ebr_orphan_lock, JN_MUTEX_INITIALIZER);
+#define jn_ebr_orphan_lock (jn_ebr_orphan_lock_line.v)
 static JnEbrRetired*           jn_ebr_orphans;
 static int                     jn_ebr_orphans_n;
 static int                     jn_ebr_orphans_cap;
@@ -1436,11 +1500,16 @@ static __thread size_t  jn_zct_cap;
 static __thread int     jn_recon_active;
 static void**           jn_recon_set;
 static size_t           jn_recon_mask;
-static uint64_t         jn_stat_zct_pushes;
-static uint64_t         jn_stat_recon_runs;
-static uint64_t         jn_stat_recon_freed;
-static uint64_t         jn_stat_recon_kept;
-static uint64_t         jn_stat_recon_waits;
+JN_LINE(uint64_t, jn_stat_zct_pushes, 0);
+#define jn_stat_zct_pushes (jn_stat_zct_pushes_line.v)
+JN_LINE(uint64_t, jn_stat_recon_runs, 0);
+#define jn_stat_recon_runs (jn_stat_recon_runs_line.v)
+JN_LINE(uint64_t, jn_stat_recon_freed, 0);
+#define jn_stat_recon_freed (jn_stat_recon_freed_line.v)
+JN_LINE(uint64_t, jn_stat_recon_kept, 0);
+#define jn_stat_recon_kept (jn_stat_recon_kept_line.v)
+JN_LINE(uint64_t, jn_stat_recon_waits, 0);
+#define jn_stat_recon_waits (jn_stat_recon_waits_line.v)
 
 static void jn_zct_append(void* p) {
     if (jn_zct_n == jn_zct_cap) {
@@ -1942,7 +2011,8 @@ static JnRcInfo* jn_rc_resolve(void* key) {
 }
 
 static JnRcInfo* jn_rc_info_slow(void* key);
-static void* jn_rc_class_vt;
+JN_LINE(void*, jn_rc_class_vt, 0);
+#define jn_rc_class_vt (jn_rc_class_vt_line.v)
 #define JN_RC_MCACHE 256
 static __thread void*     jn_rc_mcache_key[JN_RC_MCACHE];
 static __thread JnRcInfo* jn_rc_mcache_val[JN_RC_MCACHE];
@@ -2434,20 +2504,26 @@ typedef struct JnHoldThread {
     void**               exc_pp;
 } JnHoldThread;
 
-static uint64_t   jn_epoch = 1;
-static jn_mutex_t jn_orphan_lock = JN_MUTEX_INITIALIZER;
+JN_LINE(uint64_t, jn_epoch, 1);
+#define jn_epoch (jn_epoch_line.v)
+JN_LINE(jn_mutex_t, jn_orphan_lock, JN_MUTEX_INITIALIZER);
+#define jn_orphan_lock (jn_orphan_lock_line.v)
 static void**     jn_orphans;
-static size_t     jn_orphans_n;
+JN_LINE(size_t, jn_orphans_n, 0);
+#define jn_orphans_n (jn_orphans_n_line.v)
 static size_t     jn_orphans_cap;
 /* The hold-list lock protects the pending batch and serializes root collection. */
-static uint64_t   jn_recon_target;
+JN_LINE(uint64_t, jn_recon_target, 0);
+#define jn_recon_target (jn_recon_target_line.v)
 static void**     jn_sealed;
 static size_t     jn_sealed_n;
-static int        jn_recon_sweeping;
+JN_LINE(int, jn_recon_sweeping, 0);
+#define jn_recon_sweeping (jn_recon_sweeping_line.v)
 static void** jn_exc_slot(void);
 
 static JnHoldThread*           jn_hold_threads;
-static jn_mutex_t              jn_hold_list_lock = JN_MUTEX_INITIALIZER;
+JN_LINE(jn_mutex_t, jn_hold_list_lock, JN_MUTEX_INITIALIZER);
+#define jn_hold_list_lock (jn_hold_list_lock_line.v)
 static __thread JnHoldThread*  jn_hold_self;
 static __thread JnHoldChunk*   jn_hold_cur;
 static __thread JnHoldFrame*   jn_hold_frames;
@@ -2576,9 +2652,11 @@ static int jn_recon_entry(void* p) {
 
 #define JN_RECON_CHUNK 512
 
-static size_t jn_recon_next;
+JN_LINE(size_t, jn_recon_next, 0);
+#define jn_recon_next (jn_recon_next_line.v)
 static int    jn_recon_workers;
-static int    jn_recon_gate;
+JN_LINE(int, jn_recon_gate, 0);
+#define jn_recon_gate (jn_recon_gate_line.v)
 
 static size_t jn_recon_drain(void) {
     size_t kept = 0;
@@ -3203,7 +3281,8 @@ typedef struct __attribute__((aligned(64))) {
 } JnArbShard;
 
 static JnArbShard jn_arb_shards[1u << JN_ARB_SHARD_BITS];
-static int64_t    jn_arb_birth_rank;
+JN_LINE(int64_t, jn_arb_birth_rank, 0);
+#define jn_arb_birth_rank (jn_arb_birth_rank_line.v)
 
 #define JN_ARB_READER_SLOTS 64
 
@@ -3212,9 +3291,11 @@ typedef struct __attribute__((aligned(64))) {
 } JnArbReaders;
 
 static JnArbReaders     jn_arb_readers[JN_ARB_READER_SLOTS];
-static int              jn_arb_writer;
-static jn_mutex_t       jn_arb_write_lock = JN_MUTEX_INITIALIZER;
-#define JN_ARB_SLOW_BATCH 64
+JN_LINE(int, jn_arb_writer, 0);
+#define jn_arb_writer (jn_arb_writer_line.v)
+JN_LINE(jn_mutex_t, jn_arb_write_lock, JN_MUTEX_INITIALIZER);
+#define jn_arb_write_lock (jn_arb_write_lock_line.v)
+#define JN_ARB_SLOW_BATCH 4096
 static int              jn_arb_slot_counter;
 static __thread int     jn_arb_slot = -1;
 static __thread int     jn_arb_read_depth;
@@ -3349,7 +3430,8 @@ static int jn_arb_shard_grow(JnArbShard* s) {
     return 1;
 }
 
-static uint64_t jn_arb_live_nodes;
+JN_LINE(uint64_t, jn_arb_live_nodes, 0);
+#define jn_arb_live_nodes (jn_arb_live_nodes_line.v)
 
 static JnArbNode** jn_arb_objslot(void* obj) {
     JnRcInfo* info = jn_rc_of(obj);
@@ -3371,8 +3453,10 @@ typedef struct JnArbBatch {
 
 static __thread JnArbFree* jn_arb_free_local;
 static __thread size_t     jn_arb_free_local_n;
-static JnArbBatch*         jn_arb_free_batches;
-static jn_mutex_t          jn_arb_free_lock = JN_MUTEX_INITIALIZER;
+JN_LINE(JnArbBatch*, jn_arb_free_batches, 0);
+#define jn_arb_free_batches (jn_arb_free_batches_line.v)
+JN_LINE(jn_mutex_t, jn_arb_free_lock, JN_MUTEX_INITIALIZER);
+#define jn_arb_free_lock (jn_arb_free_lock_line.v)
 
 static JnArbNode* jn_arb_slab_alloc(void) {
     if (jn_arb_free_local == NULL) {
@@ -3451,7 +3535,7 @@ static JnArbNode* jn_arb_new_node(void* obj) {
     if (n == NULL) return NULL;
     n->obj = obj;
     n->rank = __atomic_sub_fetch(&jn_arb_birth_rank, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
+    if (jn_stats_on) __atomic_add_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
     return n;
 }
 
@@ -3528,7 +3612,7 @@ static void jn_arb_unmap(JnArbNode* n) {
 }
 
 static void jn_arb_node_free(JnArbNode* n) {
-    __atomic_sub_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
+    if (jn_stats_on) __atomic_sub_fetch(&jn_arb_live_nodes, 1, __ATOMIC_RELAXED);
     jn_arb_slab_free(n);
 }
 
@@ -5627,6 +5711,8 @@ static void __jnative_fatal_signal_handler(int sig, siginfo_t* info, void* ucont
     if (fault_addr == 0) fault_kind = "NULL pointer dereference";
     else if (fault_addr < 0x1000) fault_kind = "near-NULL pointer dereference (likely NULL + offset)";
     else if (fault_addr < 0x10000) fault_kind = "small-offset pointer dereference";
+    else if (jn_poison != 0 && fault_addr - (jn_poison - JN_CHECK_SPAN / 2) < JN_CHECK_SPAN)
+        fault_kind = fault_addr == jn_poison - 4096 ? "double free (JN_RC_CHECK)" : "use of a freed object (JN_RC_CHECK poison)";
     else fault_kind = "invalid memory access";
     n = snprintf(line, sizeof(line),
         "\n=== JNative fatal error ===\nSignal  : %s (SIG%d)\nAddress : %p   (%s)\n",
