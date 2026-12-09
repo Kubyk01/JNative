@@ -583,8 +583,10 @@ void __jnative_fn_java_lang_Thread_yield0___V(void) {
     __jnative_fn_java_lang_Thread_yield__V();
 }
 
-void __jnative_fn_java_lang_Thread_sleep0__J_V(long millis) {
-    __jnative_fn_java_lang_Thread_sleep__J(millis);
+void __jnative_fn_java_lang_Thread_sleepNanos0__J_V(int64_t nanos);
+
+void __jnative_fn_java_lang_Thread_sleep0__J_V(int64_t nanos) {
+    __jnative_fn_java_lang_Thread_sleepNanos0__J_V(nanos);
 }
 
 __attribute__((noreturn))

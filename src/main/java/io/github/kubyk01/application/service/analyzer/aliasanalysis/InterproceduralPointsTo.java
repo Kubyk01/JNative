@@ -1,6 +1,8 @@
 package io.github.kubyk01.application.service.analyzer.aliasanalysis;
 
+import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
+import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FieldCell;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FunctionSummary;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToGraph;
@@ -77,6 +79,8 @@ public class InterproceduralPointsTo {
     private final int unknownId = AllocationSite.UNKNOWN.getId();
 
     private final ConcurrentHashMap<String, CallInfo> callInfos = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CallInfo> dispatchInfos = new ConcurrentHashMap<>();
+    private final DependencyResolver resolver;
     private final ConcurrentLinkedQueue<FnState> queue = new ConcurrentLinkedQueue<>();
     private final AtomicLong pending = new AtomicLong();
     private final AtomicLong evaluations = new AtomicLong();
@@ -92,15 +96,11 @@ public class InterproceduralPointsTo {
 
     public InterproceduralPointsTo(Module module,
                                    Map<String, FunctionSummary> summaries,
-                                   Scheduler scheduler) {
-        this(module, summaries, scheduler, Runtime.getRuntime().availableProcessors());
-    }
-
-    public InterproceduralPointsTo(Module module,
-                                   Map<String, FunctionSummary> summaries,
+                                   DependencyResolver resolver,
                                    Scheduler scheduler,
                                    int parallelism) {
         this.module = module;
+        this.resolver = resolver;
         this.summaries = summaries;
         this.scheduler = (scheduler != null) ? scheduler : Schedulers.single();
         this.parallelism = (scheduler != null) ? Math.max(1, parallelism) : 1;
@@ -114,6 +114,7 @@ public class InterproceduralPointsTo {
         final PointsToSet returned;
         final FieldCell[] staticWrites;
         final boolean returnsObject;
+        Dispatch dispatch;
 
         CallInfo(FunctionSummary summary, Parameter[] params, FnState callee, int[] paramsReturned,
                  PointsToSet returned, FieldCell[] staticWrites, boolean returnsObject) {
@@ -217,6 +218,7 @@ public class InterproceduralPointsTo {
         states = null;
         stateOf = null;
         callInfos.clear();
+        dispatchInfos.clear();
         queue.clear();
         return graph;
     }
@@ -265,6 +267,98 @@ public class InterproceduralPointsTo {
             ? NO_CELLS
             : summary.getStaticFieldWrites().stream().sorted().map(graph::staticCell).toArray(FieldCell[]::new);
         return new CallInfo(summary, params, callee, returnedParams, returned, staticWrites, summary.isReturnsObject());
+    }
+
+    private CallInfo dispatchInfo(String calleeName, String calleeKey) {
+        CallInfo ci = dispatchInfos.get(calleeName);
+        if (ci != null) return ci;
+        return dispatchInfos.computeIfAbsent(calleeName, n -> {
+            CallInfo base = callInfo(calleeKey);
+            CallInfo d = new CallInfo(base.summary, base.params, base.callee, base.paramsReturned,
+                base.returned, base.staticWrites, base.summary == null || base.returnsObject);
+            d.dispatch = new Dispatch(n, base);
+            return d;
+        });
+    }
+
+    private final class Dispatch {
+        final String name;
+        final String descriptor;
+        final CallInfo fallback;
+        final ConcurrentHashMap<Integer, CallInfo> bySite = new ConcurrentHashMap<>();
+
+        Dispatch(String calleeName, CallInfo fallback) {
+            int paren = calleeName.indexOf('(');
+            int dot = paren < 0 ? -1 : calleeName.lastIndexOf('.', paren);
+            this.name = dot < 0 ? null : calleeName.substring(dot + 1, paren);
+            this.descriptor = dot < 0 ? null : calleeName.substring(paren);
+            this.fallback = fallback;
+        }
+
+        CallInfo target(int siteId) {
+            CallInfo t = bySite.get(siteId);
+            if (t != null) return t;
+            t = resolve(AllocationSite.byId(siteId));
+            CallInfo prev = bySite.putIfAbsent(siteId, t);
+            return prev != null ? prev : t;
+        }
+
+        private CallInfo resolve(AllocationSite site) {
+            if (name == null || site.getId() == unknownId || site.getType().isUnknown()) return fallback;
+            String cls = site.getType().isArray() ? "java/lang/Object" : site.getTypeName();
+            if (resolver.getClassNode(cls) == null) return fallback;
+            String[] holder = new String[1];
+            MethodNode impl = resolver.findMethodInHierarchy(cls, name, descriptor, holder);
+            if (impl == null || holder[0] == null || impl.isAbstract()) return fallback;
+            String key = canonicalCalleeKey(holder[0] + "." + name + descriptor);
+            CallInfo t = callInfo(key);
+            if (t.summary == null && module.getFunction(key) == null) return fallback;
+            return t;
+        }
+    }
+
+    private boolean evalDispatch(Instruction inst, PointsToSet[] last, int o, Dispatch d) {
+        Value res = inst.getResult();
+        int argc = argCount(inst, true);
+        boolean changed = false;
+        for (int j = 0; j < argc; j++) {
+            Value a = arg(inst, j, true);
+            PointsToSet s = a == null ? PointsToSet.EMPTY : graph.get(a);
+            if (s != last[o + j]) {
+                last[o + j] = s;
+                changed = true;
+            }
+        }
+        PointsToSet recv = argc == 0 ? null : last[o];
+        if (!changed || recv == null || recv.isEmpty()) return false;
+        IdentityHashMap<CallInfo, SiteSetBuilder> groups = new IdentityHashMap<>();
+        for (long c = recv.cursor(); recv.has(c); c = recv.next(c)) {
+            int id = recv.id(c);
+            groups.computeIfAbsent(d.target(id), k -> SiteSetBuilder.acquire()).add(id);
+        }
+        boolean local = false;
+        for (Map.Entry<CallInfo, SiteSetBuilder> e : groups.entrySet()) {
+            CallInfo t = e.getKey();
+            PointsToSet receivers = e.getValue().build();
+            e.getValue().release();
+            if (t.summary == null) {
+                if (res != null && graph.merge(res, unknownSet)) local = true;
+                continue;
+            }
+            for (FieldCell cell : t.staticWrites) {
+                if (!cell.get().containsUnknown() && cell.merge(unknownSet)) cell.forEachReader(enqueuer);
+            }
+            if (res != null && !t.returned.isEmpty() && graph.merge(res, t.returned)) local = true;
+            boolean bound = false;
+            for (int j = 0; j < argc; j++) {
+                PointsToSet s = j == 0 ? receivers : last[o + j];
+                if (s == null || s.isEmpty()) continue;
+                if (j < t.params.length && graph.merge(t.params[j], s)) bound = true;
+                if (res != null && t.returnsParam(j) && graph.merge(res, s)) local = true;
+            }
+            if (bound && t.callee != null) enqueue(t.callee);
+        }
+        return local;
     }
 
     private static boolean isVirtualLike(Opcode op) {
@@ -354,10 +448,11 @@ public class InterproceduralPointsTo {
                         if (calleeName == null) continue;
                         String calleeKey = canonicalCalleeKey(calleeName);
                         if (isLazyClinitWrapper(calleeKey)) continue;
-                        CallInfo ci = callInfo(calleeKey);
-                        if (ci.summary == null && res == null) continue;
+                        CallInfo ci = op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL
+                            ? dispatchInfo(calleeName, calleeKey) : callInfo(calleeKey);
+                        if (ci.summary == null && ci.dispatch == null && res == null) continue;
                         boolean virtualLike = isVirtualLike(op);
-                        int argc = ci.summary == null ? 0 : argCount(inst, virtualLike);
+                        int argc = ci.summary == null && ci.dispatch == null ? 0 : argCount(inst, virtualLike);
                         rel.add(inst); kinds.add(K_CALL); auxs.add(virtualLike ? 1 : 0); inputs.add(argc); infos.add(ci);
                     }
                     default -> { }
@@ -422,7 +517,7 @@ public class InterproceduralPointsTo {
                 }
                 case K_CALL -> {
                     CallInfo ci = (CallInfo) f.info[i];
-                    if (ci.summary == null) continue;
+                    if (ci.summary == null && ci.dispatch == null) continue;
                     boolean vl = f.aux[i] == 1;
                     int argc = argCount(inst, vl);
                     for (int j = 0; j < argc; j++) {
@@ -741,6 +836,7 @@ public class InterproceduralPointsTo {
 
     private boolean evalCall(FnState f, int i, Instruction inst, PointsToSet[] last, int o) {
         CallInfo ci = (CallInfo) f.info[i];
+        if (ci.dispatch != null) return evalDispatch(inst, last, o, ci.dispatch);
         Value res = inst.getResult();
         byte flags = f.flags[i];
         boolean local = false;
@@ -811,6 +907,12 @@ public class InterproceduralPointsTo {
             } else if (k == K_CALL) {
                 CallInfo ci = (CallInfo) f.info[i];
                 Value res = inst.getResult();
+                if (ci.dispatch != null) {
+                    if (res == null || !ci.returnsObject || !graph.get(res).isEmpty()) continue;
+                    f.flags[i] |= F_UNKNOWN_FALLBACK;
+                    if (graph.merge(res, unknownSet)) any = true;
+                    continue;
+                }
                 if (ci.summary == null || res == null || !ci.returnsObject || !ci.returned.isEmpty()) continue;
                 boolean virtualLike = f.aux[i] == 1;
                 int argc = argCount(inst, virtualLike);

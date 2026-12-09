@@ -316,12 +316,12 @@ typedef uint32_t jn_ref_t;
 
 static inline __attribute__((always_inline)) void* jn_decode(jn_ref_t r)
 {
-    return (void*)((uintptr_t)r << 3);
+    return (void*)((uintptr_t)r << JN_REF_SHIFT);
 }
 
 static inline __attribute__((always_inline)) jn_ref_t jn_encode(const void* p)
 {
-    return (jn_ref_t)((uintptr_t)p >> 3);
+    return (jn_ref_t)((uintptr_t)p >> JN_REF_SHIFT);
 }
 
 static inline __attribute__((always_inline)) void* jn_ref_get(const void* slot)

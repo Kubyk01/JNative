@@ -1,22 +1,22 @@
 #ifndef JNATIVE_LAYOUT_H
 #define JNATIVE_LAYOUT_H
 
-#define JN_REF_SHIFT                 3
+#define JN_REF_SHIFT                 4
 #define JN_REF_SIZE                  4
-#define JN_HEAP_LIMIT_GB             32
+#define JN_HEAP_LIMIT_GB             64
 #define JN_HEAP_START_GB             4
 
 #define OBJECT_HEADER_SIZE           8
 #define OBJECT_CLASS_OFFSET          0
 #define OBJECT_RC_OFFSET             4
-#define OBJECT_ALIGN                 8
+#define OBJECT_ALIGN                 16
 
 #define JAVA_ARR_KLASS_OFFSET        0
 #define JAVA_ARR_RC_OFFSET           4
 #define JAVA_ARR_LENGTH_OFFSET       8
 #define JAVA_ARR_ELEM_SIZE_OFFSET    12
 #define JAVA_ARR_HDR                 16
-#define JAVA_ARR_PREFIX              8
+#define JAVA_ARR_PREFIX              16
 #define JAVA_ARR_PREFIX_ARB_OFFSET   8
 #define JAVA_ARR_ELEM_MASK           0x000000ff
 #define JAVA_ARR_FLAG_PREFIXED       0x40000000

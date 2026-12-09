@@ -158,7 +158,7 @@ public class Analyzer {
             deferredClinits);
         initGraph = null;
 
-        AliasAnalysisResult aliasResult = new AliasAnalyzer(module, scheduler, parallelism).analyze();
+        AliasAnalysisResult aliasResult = new AliasAnalyzer(module, resolver, scheduler, parallelism).analyze();
         if (showAlias) {
             System.out.println("\n--- Alias Analysis ---");
             System.out.println("Alias analysis complete.");

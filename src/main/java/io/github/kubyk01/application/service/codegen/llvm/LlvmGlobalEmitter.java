@@ -1096,7 +1096,7 @@ public class LlvmGlobalEmitter {
         // chain of evidence.
         return "\n; ----- Unnamed module singleton (mutable) -----\n"
             + "@jnative_unnamed_module = global " + structName
-            + " { " + init + " }, align 8\n\n";
+            + " { " + init + " }, align 16\n\n";
     }
 
     /**
@@ -1477,7 +1477,7 @@ public class LlvmGlobalEmitter {
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
                 .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(", i8* null }\n");
+                .append(ifaceNameRef).append(", i8* null }, align 16\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1604,7 +1604,7 @@ public class LlvmGlobalEmitter {
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                 .append("  i8* ").append(classNameRef).append(",\n")
                 .append("  i8* null\n")
-                .append("}\n");
+                .append("}, align 16\n");
 
             vtableNames.put(className, vtableName);
         }
@@ -2039,7 +2039,7 @@ public class LlvmGlobalEmitter {
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                     .append("  i8* ").append(lambdaNameRef).append(",\n")
                     .append("  i8* null\n")
-                    .append("}\n");
+                    .append("}, align 16\n");
 
             vtableLengths.put(lambdaClassName, methodLen);
         }
@@ -2959,7 +2959,7 @@ public class LlvmGlobalEmitter {
                 .append("  i32 ").append(JNativeLayout.JNATIVE_ELEM_SIZE_BYTE).append(",\n")
                 .append("  [").append(payloadLen).append(" x i8] c\"")
                 .append(escaped).append("\"\n")
-                .append("}, align 8\n");
+                .append("}, align 16\n");
         addRefFixup("@" + bytesGlobal, bytesType, JNativeLayout.JAVA_ARR_KLASS_OFFSET,
                 "bitcast (%ReflectionClass* " + byteArrayKlassRef + " to i8*)");
 
@@ -2991,7 +2991,7 @@ public class LlvmGlobalEmitter {
         sb.append("@").append(objGlobal)
                 .append(" = global ").append(stringStruct).append(" {\n")
                 .append(init)
-                .append("\n}, align 8\n");
+                .append("\n}, align 16\n");
         addRefFixup("@" + objGlobal, stringStruct, JNativeLayout.OBJECT_CLASS_OFFSET,
                 "bitcast (%JNativeVTable* " + vtableName + " to i8*)");
         return sb.toString();
@@ -4225,7 +4225,7 @@ public class LlvmGlobalEmitter {
                 .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null")
                 .append(", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0")
                 .append(", [").append(JNativeLayout.JN_CLASS_RESERVED_SLOTS).append(" x i32] zeroinitializer")
-                .append(" }\n");
+                .append(" }, align 16\n");
             addRefFixup(classVarName, "%ReflectionClass", JNativeLayout.JN_CLASS_OFF_KLASS,
                 "bitcast (%JNativeVTable* " + classVtableRef + " to i8*)");
             if (!"null".equals(superClassPtr)) {
