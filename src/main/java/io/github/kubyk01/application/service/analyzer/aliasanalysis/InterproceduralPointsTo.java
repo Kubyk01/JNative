@@ -2,7 +2,9 @@ package io.github.kubyk01.application.service.analyzer.aliasanalysis;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
+import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
+import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FieldCell;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FunctionSummary;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToGraph;
@@ -22,7 +24,11 @@ import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -81,6 +87,10 @@ public class InterproceduralPointsTo {
     private final ConcurrentHashMap<String, CallInfo> callInfos = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CallInfo> dispatchInfos = new ConcurrentHashMap<>();
     private final DependencyResolver resolver;
+    private static final Set<String> ANY_TYPE = Set.of("<any>");
+    private static final Set<String> ARRAY_TYPE = Set.of("<array>");
+    private final ConcurrentHashMap<String, Set<String>> classAncestors = new ConcurrentHashMap<>();
+    private AtomicReferenceArray<Set<String>> siteAncestors = new AtomicReferenceArray<>(0);
     private final ConcurrentLinkedQueue<FnState> queue = new ConcurrentLinkedQueue<>();
     private final AtomicLong pending = new AtomicLong();
     private final AtomicLong evaluations = new AtomicLong();
@@ -172,6 +182,7 @@ public class InterproceduralPointsTo {
 
     public PointsToGraph analyze() {
         collectAllocationSites();
+        siteAncestors = new AtomicReferenceArray<>(AllocationSite.count());
 
         List<Function> live = new ArrayList<>();
         List<? extends Function> jnLoop1 = module.getFunctions();
@@ -419,7 +430,9 @@ public class InterproceduralPointsTo {
                     }
                     case CAST, CHECKCAST -> {
                         if (res == null || ops.isEmpty() || ops.getFirst() == null) continue;
-                        rel.add(inst); kinds.add(K_COPY); auxs.add(0); inputs.add(1); infos.add(null);
+                        Object target = op == Opcode.CHECKCAST && ops.size() > 1 && ops.get(1) instanceof Constant c
+                            ? c.getValue().toString() : null;
+                        rel.add(inst); kinds.add(K_COPY); auxs.add(0); inputs.add(1); infos.add(target);
                     }
                     case GET_FIELD, ALOAD -> {
                         if (ops.size() < 2 || res == null) continue;
@@ -675,6 +688,7 @@ public class InterproceduralPointsTo {
                     PointsToSet src = graph.get(inst.getOperands().getFirst());
                     if (src == last[o]) continue;
                     last[o] = src;
+                    if (f.info[i] instanceof String target) src = castFilter(src, target);
                     if (!src.isEmpty() && graph.merge(inst.getResult(), src)) local = true;
                 }
                 case K_GET_FIELD -> {
@@ -760,6 +774,7 @@ public class InterproceduralPointsTo {
                     while (old.has(oldPosition) && old.id(oldPosition) < id) oldPosition = old.next(oldPosition);
                     known = old.has(oldPosition) && old.id(oldPosition) == id;
                 }
+                if (!fieldApplies(id, (String) f.info[i])) continue;
                 PointsToSet s;
                 if (id == unknownId) {
                     if (known) continue;
@@ -815,6 +830,7 @@ public class InterproceduralPointsTo {
             int id = base.id(position);
             while (old.has(previous) && old.id(previous) < id) previous = old.next(previous);
             boolean known = old.has(previous) && old.id(previous) == id;
+            if (!fieldApplies(id, field)) continue;
             if (!known) writeField(id, fieldId, field, rhs, null, null);
             else if (!added.isEmpty()) writeField(id, fieldId, field, added, lastRhs, rhs);
         }
@@ -823,6 +839,68 @@ public class InterproceduralPointsTo {
         }
         last[o] = base;
         last[o + 1] = rhs;
+    }
+
+    private Set<String> ancestorsOf(int siteId) {
+        if (siteId == unknownId || siteId >= siteAncestors.length()) return ANY_TYPE;
+        Set<String> a = siteAncestors.get(siteId);
+        if (a != null) return a;
+        AllocationSite site = AllocationSite.byId(siteId);
+        if (site.getType().isArray()) a = ARRAY_TYPE;
+        else if (site.getType().isUnknown()) a = ANY_TYPE;
+        else a = ancestorsOf(site.getTypeName());
+        siteAncestors.set(siteId, a);
+        return a;
+    }
+
+    private Set<String> ancestorsOf(String cls) {
+        Set<String> a = classAncestors.get(cls);
+        if (a != null) return a;
+        Set<String> out = new HashSet<>();
+        ArrayDeque<String> work = new ArrayDeque<>();
+        work.add(cls);
+        while (!work.isEmpty()) {
+            String c = work.poll();
+            if (!out.add(c)) continue;
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null) {
+                if (!c.equals("java/lang/Object")) {
+                    out = null;
+                    break;
+                }
+                continue;
+            }
+            if (node.getSuperName() != null) work.add(node.getSuperName());
+            if (node.getInterfaces() != null) work.addAll(node.getInterfaces());
+        }
+        Set<String> result = out == null ? ANY_TYPE : Set.copyOf(out);
+        Set<String> prev = classAncestors.putIfAbsent(cls, result);
+        return prev != null ? prev : result;
+    }
+
+    private boolean fieldApplies(int siteId, String field) {
+        Set<String> a = ancestorsOf(siteId);
+        if (a == ANY_TYPE) return true;
+        if (PointsToGraph.ARRAY_ELEMENT_FIELD.equals(field)) return a == ARRAY_TYPE;
+        if (a == ARRAY_TYPE) return false;
+        int dot = field.lastIndexOf('.');
+        return dot <= 0 || a.contains(field.substring(0, dot));
+    }
+
+    private PointsToSet castFilter(PointsToSet src, String target) {
+        if (src.isEmpty() || target.startsWith("[") || target.equals("java/lang/Object")) return src;
+        boolean arrayOk = target.equals("java/lang/Cloneable") || target.equals("java/io/Serializable");
+        SiteSetBuilder kept = SiteSetBuilder.acquire();
+        try {
+            for (long c = src.cursor(); src.has(c); c = src.next(c)) {
+                int id = src.id(c);
+                Set<String> a = ancestorsOf(id);
+                if (a == ANY_TYPE || (a == ARRAY_TYPE ? arrayOk : a.contains(target))) kept.add(id);
+            }
+            return kept.size() == src.size() ? src : kept.build();
+        } finally {
+            kept.release();
+        }
     }
 
     private void writeField(int siteId, int fieldId, String field, PointsToSet added,

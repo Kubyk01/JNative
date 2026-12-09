@@ -65,6 +65,7 @@ final class RefCountPlanner {
     private final RefCountPlan plan = new RefCountPlan();
     private final BitSet counted = new BitSet();
     private final BitSet erasedArrayOwners = new BitSet();
+    private final List<Instruction> fallbackArrays = new ArrayList<>();
     private boolean managesArrays;
     private final BitSet captured = new BitSet();
     private final BitSet weakTargets = new BitSet();
@@ -140,6 +141,7 @@ final class RefCountPlanner {
         List<CountedSites> countedParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
             BitSet part = new BitSet();
             List<Instruction> arrays = new ArrayList<>();
+            List<Instruction> fallback = new ArrayList<>();
             boolean arraysManaged = false;
             for (int id = r[0]; id < r[1]; id++) {
                 AllocationSite site = AllocationSite.byId(id);
@@ -149,23 +151,25 @@ final class RefCountPlanner {
                 }
                 // A primitive array can have several owners once it flows through
                 // erased storage. Give that allocation the same lifetime as an object.
-                if (erasedArrayOwners.get(id) && alias.getAllocationSiteToValue().get(site) instanceof Temporary value
+                if ((erasedArrayOwners.get(id) || !freed.get(id)) && alias.getAllocationSiteToValue().get(site) instanceof Temporary value
                         && value.getType() != null && value.getType().isArray()
-                        && value.getType().getElementType().isPrimitive()) {
+                        && (value.getType().getElementType().isPrimitive() || !freed.get(id))) {
                     Instruction allocation = value.getDefiningInstruction();
                     if (allocation != null && allocation.getOpcode() == Opcode.NEW_ARRAY
                             && allocation.getOperands().size() == 2) {
                         arrays.add(allocation);
+                        if (!erasedArrayOwners.get(id) || !value.getType().getElementType().isPrimitive()) fallback.add(allocation);
                         part.set(id);
                         arraysManaged = true;
                     }
                 }
             }
-            return new CountedSites(part, arrays, arraysManaged);
+            return new CountedSites(part, arrays, fallback, arraysManaged);
         });
         for (CountedSites part : countedParts) {
             counted.or(part.bits());
             for (Instruction allocation : part.arrays()) allocation.setRcManagedArray(true);
+            fallbackArrays.addAll(part.fallback());
             if (part.managesArrays()) managesArrays = true;
         }
         if (counted.isEmpty()) {
@@ -641,7 +645,51 @@ final class RefCountPlanner {
         }
     }
 
-    private record CountedSites(BitSet bits, List<Instruction> arrays, boolean managesArrays) {}
+    private record CountedSites(BitSet bits, List<Instruction> arrays, List<Instruction> fallback, boolean managesArrays) {}
+
+    int releaseStaticallyOwnedArrays(Set<String> ownedFields) {
+        if (fallbackArrays.isEmpty()) return 0;
+        BitSet candidates = new BitSet();
+        for (Instruction allocation : fallbackArrays) {
+            PointsToSet pts = alias.getPointsTo(allocation.getResult());
+            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) candidates.set(pts.id(c));
+        }
+        PointsToGraph graph = alias.getGraph();
+        BitSet owned = new BitSet();
+        BitSet foreign = new BitSet();
+        for (int src = 0; src < AllocationSite.count(); src++) {
+            for (FieldCell cell : graph.fieldCells(src)) {
+                boolean ownedField = ownedFields.contains(cell.field());
+                PointsToSet pts = cell.get();
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                    int id = pts.id(c);
+                    if (candidates.get(id)) (ownedField ? owned : foreign).set(id);
+                }
+            }
+        }
+        graph.getStaticFieldPointsToMap().forEach((field, pts) -> {
+            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) foreign.set(pts.id(c));
+        });
+        owned.andNot(foreign);
+        owned.andNot(lifetime.getReturnedSites().stream().mapToInt(AllocationSite::getId)
+            .collect(BitSet::new, BitSet::set, BitSet::or));
+        for (Map.Entry<AllocationSite, Set<DestructionPoint>> e : lifetime.getDestructionPoints().entrySet()) {
+            if (!e.getValue().isEmpty()) owned.clear(e.getKey().getId());
+        }
+        int released = 0;
+        for (Instruction allocation : fallbackArrays) {
+            PointsToSet pts = alias.getPointsTo(allocation.getResult());
+            boolean all = !pts.isEmpty();
+            for (long c = pts.cursor(); all && pts.has(c); c = pts.next(c)) all = owned.get(pts.id(c));
+            if (all) {
+                allocation.setRcManagedArray(false);
+                released++;
+            }
+        }
+        System.out.println("RefCount: " + (fallbackArrays.size() - released) + " array allocation(s) counted as fallback, "
+            + released + " left to container-array ownership");
+        return released;
+    }
 
     private record Holders(List<String> arrayTypes, List<String[]> fields) {}
 

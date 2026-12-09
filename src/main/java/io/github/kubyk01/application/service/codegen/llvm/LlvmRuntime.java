@@ -138,6 +138,7 @@ public class LlvmRuntime {
             declare void @__jnative_rc_capture(i8*, i8*)
             declare void @__jnative_rc_dec(i8*)
             declare void @__jnative_rc_drop(i8*)
+            declare void @__jnative_rc_temp_dead(i8*)
             declare void @__jnative_weak_forget(i8*)
             declare void @__jnative_weak_store_ref(i8*, i8*)
             declare i8* @__jnative_weak_load_ref(i8*, i8**)

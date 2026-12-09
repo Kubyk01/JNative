@@ -3632,6 +3632,12 @@ public class LlvmFunctionEmitter {
             sb.append(", i8* ").append(p);
         }
         sb.append(")\n");
+        for (String p : parts) {
+            if (p.startsWith("%aux_to_str")) sb.append("  call void @__jnative_rc_temp_dead(i8* ").append(p).append(")\n");
+        }
+        if (inst.getResult() == null || resultName == null) {
+            sb.append("  call void @__jnative_rc_temp_dead(i8* ").append(concatResult).append(")\n");
+        }
 
         if (inst.getResult() != null && resultName != null) {
             String casted = newAux("concat_cast");

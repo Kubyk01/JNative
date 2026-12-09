@@ -194,6 +194,9 @@ public class DestructorInserter {
         });
         containerBorrows = new ContainerArrayBorrows(module, resolver, aliasResult, escapeResult, scheduler);
         containerBorrows.compute();
+        Set<String> ownedArrayFields = new HashSet<>();
+        for (List<String> keys : containerBorrows.ownedArrayFields().values()) ownedArrayFields.addAll(keys);
+        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields);
         createStorageReleases();
         instrumentContainerArrays();
         atomicSlots = new AtomicSlotArrays(module, resolver, aliasResult, escapeResult, reflectInfo, scheduler);
@@ -1255,8 +1258,10 @@ public class DestructorInserter {
         return ownsEverythingDestroyed(baseSites, fieldKey, fieldSites, liveOutSet);
     }
 
-    private int[] inboundStart;
-    private int[] inboundSrc;
+    private static final int INBOUND_SHIFT = 28;
+    private static final long INBOUND_CHUNK = 1L << INBOUND_SHIFT;
+    private long[] inboundStart;
+    private int[][] inboundSrc;
 
     private void buildInboundEdges() {
         if (inboundStart != null) return;
@@ -1280,46 +1285,61 @@ public class DestructorInserter {
         for (BitSet part : managedParts) destructible.or(part);
         List<int[]> counts = LlvmUtil.parallelMapOrdered(ranges, scheduler, range -> {
             int[] local = new int[n];
+            int[] mark = new int[n];
+            Arrays.fill(mark, -1);
             for (int src = range[0]; src < range[1]; src++) {
                 for (FieldCell cell : graph.fieldCells(src)) {
                     PointsToSet pts = cell.get();
                     for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                         int dst = pts.id(c);
-                        if (destructible.get(dst)) local[dst]++;
+                        if (destructible.get(dst) && mark[dst] != src) {
+                            mark[dst] = src;
+                            local[dst]++;
+                        }
                     }
                 }
             }
             return local;
         });
 
-        int[] start = new int[n + 1];
+        long[] start = new long[n + 1];
         for (int dst = 0; dst < n; dst++) {
-            int total = 0;
+            long total = 0;
             for (int[] local : counts) total += local[dst];
             start[dst + 1] = start[dst] + total;
         }
+        List<long[]> cursors = new ArrayList<>(counts.size());
+        for (int r = 0; r < counts.size(); r++) cursors.add(new long[n]);
         for (int dst = 0; dst < n; dst++) {
-            int cursor = start[dst];
-            for (int[] local : counts) {
-                int count = local[dst];
-                local[dst] = cursor;
-                cursor += count;
+            long cursor = start[dst];
+            for (int r = 0; r < counts.size(); r++) {
+                cursors.get(r)[dst] = cursor;
+                cursor += counts.get(r)[dst];
             }
         }
+        counts.clear();
 
-        int[] sources = new int[start[n]];
+        long total = start[n];
+        int[][] sources = new int[(int) ((total + INBOUND_CHUNK - 1) >>> INBOUND_SHIFT)][];
+        for (int k = 0; k < sources.length; k++) {
+            sources[k] = new int[(int) Math.min(INBOUND_CHUNK, total - ((long) k << INBOUND_SHIFT))];
+        }
         List<Integer> indexes = new ArrayList<>(ranges.size());
         for (int i = 0; i < ranges.size(); i++) indexes.add(i);
         LlvmUtil.parallelMapOrdered(indexes, scheduler, index -> {
             int[] range = ranges.get(index);
-            int[] cursor = counts.get(index);
+            long[] cursor = cursors.get(index);
+            int[] mark = new int[n];
+            Arrays.fill(mark, -1);
             for (int src = range[0]; src < range[1]; src++) {
                 for (FieldCell cell : graph.fieldCells(src)) {
                     PointsToSet pts = cell.get();
                     for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                         int dst = pts.id(c);
-                        if (!destructible.get(dst)) continue;
-                        sources[cursor[dst]++] = src;
+                        if (!destructible.get(dst) || mark[dst] == src) continue;
+                        mark[dst] = src;
+                        long e = cursor[dst]++;
+                        sources[(int) (e >>> INBOUND_SHIFT)][(int) (e & (INBOUND_CHUNK - 1))] = src;
                     }
                 }
             }
@@ -1328,6 +1348,10 @@ public class DestructorInserter {
 
         inboundSrc = sources;
         inboundStart = start;
+    }
+
+    private int inboundSource(long e) {
+        return inboundSrc[(int) (e >>> INBOUND_SHIFT)][(int) (e & (INBOUND_CHUNK - 1))];
     }
 
     private boolean hasOnlyOwnerFieldEdge(PointsToGraph graph, int src, int dst, int ownerFieldId) {
@@ -1371,8 +1395,8 @@ public class DestructorInserter {
             if (staticFieldSites.contains(site) || liveOutSet.contains(site)
                     || refCounts.isCapturedSite(site)) return false;
             if (id + 1 >= inboundStart.length) return false;
-            for (int e = inboundStart[id]; e < inboundStart[id + 1]; e++) {
-                int src = inboundSrc[e];
+            for (long e = inboundStart[id]; e < inboundStart[id + 1]; e++) {
+                int src = inboundSource(e);
                 if (destroyed.contains(src)) continue;
                 if (baseSites.containsId(src)
                         && roots.containsId(id)

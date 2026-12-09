@@ -1065,6 +1065,7 @@ extern void    __jnative_rc_hold(void** hold, void* object);
 extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
+extern void    __jnative_rc_temp_dead(void* p);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
 extern int32_t __jnative_rc_native_enter(void);

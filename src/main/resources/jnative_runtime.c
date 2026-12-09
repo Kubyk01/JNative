@@ -2509,6 +2509,10 @@ void __jnative_rc_inc(void* p) {
     if (p != NULL) jn_rc_inc_locked(p);
 }
 
+void __jnative_rc_temp_dead(void* p) {
+    if (p != NULL) jn_zct_note(p);
+}
+
 void __jnative_rc_pin(void* p) {
     uint32_t* word = p == NULL ? NULL : jn_rc_word_locked(p);
     if (word != NULL && !(__atomic_load_n(word, __ATOMIC_RELAXED) & JN_RC_STACK)) {
@@ -6843,12 +6847,12 @@ static void* jn_make_string(const char* bytes, int32_t len, uint16_t* units, int
         blen = nunits << coder;
     }
     ReflectionClass* ba_cls = jnative_get_byte_array_class();
-    void* value = jnative_array_alloc_with_class(
-        ba_cls, blen + 1, JNATIVE_ELEM_SIZE_BYTE);
+    void* value = jnative_array_alloc_ex(ba_cls, blen + 1, JNATIVE_ELEM_SIZE_BYTE, 1);
     if (value == NULL) {
         free(units);
         __jnative_throw_out_of_memory_error_ctx("jn_make_string");
     }
+    jn_rc_array_add(value, 0);
     *(int32_t*)((char*)value + JAVA_ARR_LENGTH_OFFSET) = blen;
     uint8_t* payload = (uint8_t*)value + JAVA_ARR_HDR;
     if (units == NULL) {
