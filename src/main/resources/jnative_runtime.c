@@ -4767,6 +4767,11 @@ void __jnative_rc_cloned(void* copy) {
         int32_t len = *(int32_t*)((char*)copy + JAVA_ARR_LENGTH_OFFSET);
         jn_ref_t* slots = jn_arr_slots(copy);
         for (int32_t i = 0; i < len; i++) jn_ref_acquire(copy, jn_ref_get(&slots[i]));
+        if (jn_rc_word_locked(copy) == NULL) jn_rc_array_add(copy, 0);
+        return;
+    }
+    if (info->flags & JN_RC_IS_ARRAY) {
+        if (jn_rc_word_locked(copy) == NULL) jn_rc_array_add(copy, 0);
         return;
     }
     if (info->offset >= 0) {
