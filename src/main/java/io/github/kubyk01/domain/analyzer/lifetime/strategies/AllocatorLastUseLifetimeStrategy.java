@@ -205,16 +205,12 @@ public final class AllocatorLastUseLifetimeStrategy implements LifetimeAnalysisS
     private void addAlias(Value v, int[] ids, List<Set<Value>> sets, AliasAnalysisResult aliasResult) {
         if (v == null) return;
         PointsToSet pts = aliasResult.getPointsTo(v);
-        if (pts.isEmpty()) return;
-        if (pts.size() <= ids.length) {
-            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
-                int i = Arrays.binarySearch(ids, pts.id(c));
-                if (i >= 0) sets.get(i).add(v);
-            }
-        } else {
-            for (int i = 0; i < ids.length; i++) {
-                if (pts.containsId(ids[i])) sets.get(i).add(v);
-            }
+        if (pts.isEmpty() || pts.size() > ids.length) return;
+        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+            if (Arrays.binarySearch(ids, pts.id(c)) < 0) return;
+        }
+        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+            sets.get(Arrays.binarySearch(ids, pts.id(c))).add(v);
         }
     }
 

@@ -146,13 +146,6 @@ public class DestructorInserter {
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
-        Map<Function, Set<AllocationSite>> shallowFreed = new HashMap<>();
-        for (AllocationSite site : lifetimeResult.getShallowSites()) {
-            for (DestructionPoint dp : lifetimeResult.getDestructionPoints().getOrDefault(site, Set.of())) {
-                shallowFreed.computeIfAbsent(dp.getBlock().getFunction(), k -> new HashSet<>())
-                    .addAll(aliasResult.getPointsTo(dp.getObjectRef()).getSites());
-            }
-        }
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> entry
             : lifetimeResult.getDestructionPoints().entrySet()) {
 
@@ -185,18 +178,24 @@ public class DestructorInserter {
             }
         }
         LlvmUtil.parallelMapOrdered(new ArrayList<>(byFunction.values()), scheduler, pending -> {
+            Set<AllocationSite> shallowFreed = new HashSet<>();
             for (int jnIdx3 = 0; jnIdx3 < pending.size(); jnIdx3++) {
                 PendingDestructor p = ((List<? extends PendingDestructor>) pending).get(jnIdx3);
                 DestructionPoint dp = p.point();
-                if (!isLiveReference(dp.getObjectRef())) continue;
+                if (p.dtor() != null || !isLiveReference(dp.getObjectRef())) continue;
                 if (!objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) continue;
-                if (p.dtor() != null && shallowFreed.getOrDefault(dp.getBlock().getFunction(), Set.of()).contains(p.site())) continue;
-                if (p.dtor() == null) {
-                    insertShallowFree(dp, lifetimeResult.getFrameSites().contains(p.site())
-                        ? "__jnative_free_container_storage" : "__jnative_free_container");
-                } else {
-                    insertDestructorCall(p.site(), dp, p.dtor());
+                Set<AllocationSite> pts = aliasResult.getPointsTo(dp.getObjectRef()).getSites();
+                if (insertShallowFree(dp, lifetimeResult.getFrameSites().contains(p.site())
+                        ? "__jnative_free_container_storage" : "__jnative_free_container") && pts.size() == 1) {
+                    shallowFreed.addAll(pts);
                 }
+            }
+            for (int jnIdx3 = 0; jnIdx3 < pending.size(); jnIdx3++) {
+                PendingDestructor p = ((List<? extends PendingDestructor>) pending).get(jnIdx3);
+                DestructionPoint dp = p.point();
+                if (p.dtor() == null || shallowFreed.contains(p.site()) || !isLiveReference(dp.getObjectRef())) continue;
+                if (!objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) continue;
+                insertDestructorCall(p.site(), dp, p.dtor());
             }
             return null;
         });
@@ -2507,9 +2506,9 @@ private void emitDestructionGuard(BasicBlock entry,
         return new DestructorPlacement(insertIndex, lastStore);
     }
 
-    private void insertDestructorCall(AllocationSite site, DestructionPoint dp, Function dtor) {
+    private Instruction insertDestructorCall(AllocationSite site, DestructionPoint dp, Function dtor) {
         DestructorPlacement placement = destructorPlacement(site, dp);
-        if (placement == null) return;
+        if (placement == null) return null;
         BasicBlock block = dp.getBlock();
         List<Instruction> insts = block.getInstructions();
         int insertIndex = placement.index();
@@ -2523,7 +2522,7 @@ private void emitDestructionGuard(BasicBlock entry,
         // or an array type, so the call is well-typed.
         boolean countedSite = refCounts.isCountedType(site.getType());
         // A live closure can still reach this allocation after the local reference dies.
-        if (refCounts.isCapturedSite(site) && (isHeap || !countedSite)) return;
+        if (refCounts.isCapturedSite(site) && (isHeap || !countedSite)) return null;
         String target = countedSite ? "__jnative_rc_drop" : dtor.getName();
         Instruction call = new Instruction(Opcode.STATIC_CALL);
         call.addOperand(new Constant(Type.reference(target), target));
@@ -2545,22 +2544,25 @@ private void emitDestructionGuard(BasicBlock entry,
             if (countedSite) nullOut.setRcStore(true);
             insts.add(insertIndex + 1, nullOut);
             deathStores.add(nullOut);
+            return null;
         }
+        return call;
     }
 
-    private void insertShallowFree(DestructionPoint dp, String callee) {
+    private boolean insertShallowFree(DestructionPoint dp, String callee) {
         BasicBlock block = dp.getBlock();
         Value objRef = dp.getObjectRef();
         List<Instruction> insts = block.getInstructions();
         Instruction before = dp.getBeforeInstruction();
         int index = before == null ? insts.size() : insts.indexOf(before);
-        if (index < 0) return;
-        if (!noLaterUse(objRef, block, index)) return;
+        if (index < 0) return false;
+        if (!noLaterUse(objRef, block, index)) return false;
         Instruction free = new Instruction(Opcode.STATIC_CALL);
         free.addOperand(new Constant(Type.reference(callee), callee));
         free.addOperand(objRef);
         free.setParent(block);
         insts.add(index, free);
+        return true;
     }
 
     private static boolean isLiveReference(Value v) {
