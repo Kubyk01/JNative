@@ -170,6 +170,11 @@ final class RefCountPlanner {
             counted.or(part.bits());
             for (Instruction allocation : part.arrays()) allocation.setRcManagedArray(true);
             fallbackArrays.addAll(part.fallback());
+            for (Instruction allocation : part.fallback()) {
+                Type type = allocation.getResult().getType();
+                String desc = type.getElementType().isPrimitive() ? null : siteArrayDescriptor(type);
+                if (desc != null) plan.getCountedArrayTypes().add(desc);
+            }
             if (part.managesArrays()) managesArrays = true;
         }
         if (counted.isEmpty()) {
@@ -569,7 +574,7 @@ final class RefCountPlanner {
     private boolean maybeCountedType(Type t) {
         if (t == null || t.isUnknown()) return true;
         if (t.isArray()) {
-            if (managesArrays && t.getElementType().isPrimitive()) return true;
+            if (managesArrays) return true;
             String desc = arrayDescriptor(t);
             return desc != null && plan.getTrackedArrays().contains(desc);
         }

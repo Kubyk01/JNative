@@ -552,6 +552,61 @@ static __thread void**     jn_asan_ring;
 static __thread size_t     jn_asan_pos;
 #endif
 
+#define JN_SITE_DEPTH 6
+#define JN_SITE_CAP   ((size_t)1 << 20)
+
+typedef struct {
+    uint64_t  key;
+    uintptr_t pc[JN_SITE_DEPTH];
+} JnSite;
+
+static int       jn_sites_on;
+static uint32_t* jn_site_of;
+static JnSite*   jn_sites;
+
+static void jn_sites_start(void) {
+    if (getenv("JN_RC_SITES") == NULL) return;
+    size_t bytes = (size_t)((jn_obj_hi - jn_obj_lo) >> 4) * sizeof(uint32_t);
+    void* table = jn_vm_reserve(bytes);
+    jn_sites = (JnSite*)calloc(JN_SITE_CAP, sizeof(JnSite));
+    if (table == NULL || jn_sites == NULL || !jn_vm_commit(table, bytes)) return;
+    jn_site_of = (uint32_t*)table;
+    jn_sites_on = 1;
+    fprintf(stderr, "jnative: JN_RC_SITES on\n");
+}
+
+static uint32_t jn_site_intern(const uintptr_t* pc) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < JN_SITE_DEPTH; i++) h = (h ^ (uint64_t)pc[i]) * 0xff51afd7ed558ccdULL;
+    h |= 1;
+    size_t i = (size_t)(h >> 32) & (JN_SITE_CAP - 1);
+    for (size_t n = 0; n < JN_SITE_CAP; n++, i = (i + 1) & (JN_SITE_CAP - 1)) {
+        uint64_t k = __atomic_load_n(&jn_sites[i].key, __ATOMIC_ACQUIRE);
+        if (k == 0) {
+            uint64_t expected = 0;
+            if (__atomic_compare_exchange_n(&jn_sites[i].key, &expected, h, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                memcpy(jn_sites[i].pc, pc, sizeof(jn_sites[i].pc));
+                return (uint32_t)i + 1;
+            }
+            k = expected;
+        }
+        if (k == h) return (uint32_t)i + 1;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static void jn_site_note(void* p) {
+    uintptr_t pc[JN_SITE_DEPTH] = {0};
+    uintptr_t* fp = (uintptr_t*)__builtin_frame_address(0);
+    for (int i = 0; i < JN_SITE_DEPTH; i++) {
+        pc[i] = fp[1];
+        uintptr_t* next = (uintptr_t*)fp[0];
+        if (next <= fp || (uintptr_t)next - (uintptr_t)fp > ((uintptr_t)1 << 20) || ((uintptr_t)next & 7)) break;
+        fp = next;
+    }
+    jn_site_of[((uintptr_t)p - jn_obj_lo) >> 4] = jn_site_intern(pc);
+}
+
 static int jn_obj_ready(void) {
     int st = __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE);
     if (st != 0) return st == 1;
@@ -580,6 +635,7 @@ static int jn_obj_ready(void) {
                 jn_obj_cls[c].lock = init;
             }
             st = 1;
+            jn_sites_start();
             break;
         }
         if (st != 1) fprintf(stderr, "jnative: could not reserve the Java heap below %d GB; objects fall back to malloc\n", JN_HEAP_LIMIT_GB);
@@ -735,11 +791,15 @@ static void* jn_large_alloc(size_t size) {
     return (void*)(base + JN_LARGE_HDR);
 }
 
+static void __jnative_unwind_with_backtrace(int skip);
+
 static void jn_large_free(void* p) {
     uintptr_t base = (uintptr_t)p - JN_LARGE_HDR;
     size_t pages = (size_t)((uint64_t*)base)[0];
     if (((uint64_t*)base)[1] != JN_LARGE_MAGIC || pages == 0) {
         fprintf(stderr, "jnative: corrupt large object header at %p\n", p);
+        fflush(stderr);
+        __jnative_unwind_with_backtrace(0);
         abort();
     }
     ((uint64_t*)base)[1] = 0;
@@ -814,6 +874,7 @@ void* __jnative_obj_alloc(size_t size) {
         p = f;
     }
     if (jn_stats_on) __atomic_add_fetch(&jn_stat_obj_allocs, 1, __ATOMIC_RELAXED);
+    if (jn_sites_on) jn_site_note(p);
     return p;
 }
 
@@ -7745,10 +7806,81 @@ static int jn_live_cmp(const void* a, const void* b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
+static int jn_site_runtime_frame(const char* s) {
+    return strncmp(s, "__jnative_", 10) == 0 || strncmp(s, "jn_", 3) == 0 || strncmp(s, "jnative_", 8) == 0;
+}
+
+static uint64_t* jn_site_rc[5];
+
+static void jn_site_rc_add(uint32_t k, uintptr_t obj, size_t room) {
+    if (room >= JAVA_ARR_PREFIX + JAVA_ARR_HDR) {
+        int32_t f = __atomic_load_n((int32_t*)(obj + JAVA_ARR_PREFIX + JAVA_ARR_ELEM_SIZE_OFFSET), __ATOMIC_RELAXED);
+        if (f & JAVA_ARR_FLAG_PREFIXED) obj += JAVA_ARR_PREFIX;
+    }
+    JnRcRef r;
+    if (jn_live_key_name(jn_obj_class((void*)obj)) == NULL || !jn_rc_get((void*)obj, &r) || r.word == NULL) {
+        jn_site_rc[3][k]++;
+        return;
+    }
+    uint32_t w = __atomic_load_n(r.word, __ATOMIC_RELAXED);
+    if (w & JN_RC_CYCLIC) jn_site_rc[4][k]++;
+    if (w & (JN_RC_COUNT | JN_RC_IMMORTAL | JN_RC_STACK)) jn_site_rc[0][k]++;
+    else if (w & JN_RC_ZCT) jn_site_rc[1][k]++;
+    else jn_site_rc[2][k]++;
+}
+
+static void jn_site_report(uint64_t* n, uint64_t* bytes) {
+    for (int r = 0; r < 40; r++) {
+        size_t best = 0;
+        for (size_t i = 1; i <= JN_SITE_CAP; i++) if (bytes[i] > bytes[best]) best = i;
+        if (bytes[best] == 0) break;
+        char line[4096];
+        int w = snprintf(line, sizeof(line), "RCSTATS   site: %llu/%lluMB", (unsigned long long)n[best], (unsigned long long)(bytes[best] >> 20));
+        if (best == 0) w += snprintf(line + w, sizeof(line) - (size_t)w, " <untracked>");
+        if (jn_site_rc[0] != NULL) {
+            w += snprintf(line + w, sizeof(line) - (size_t)w, " [rc>0=%llu zct=%llu zero=%llu norc=%llu cyc=%llu]",
+                          (unsigned long long)jn_site_rc[0][best], (unsigned long long)jn_site_rc[1][best],
+                          (unsigned long long)jn_site_rc[2][best], (unsigned long long)jn_site_rc[3][best],
+                          (unsigned long long)jn_site_rc[4][best]);
+        }
+        int shown = 0;
+        for (int d = 0; best > 0 && d < JN_SITE_DEPTH && shown < 4 && w < (int)sizeof(line) - 1200; d++) {
+            uintptr_t pc = jn_sites[best - 1].pc[d];
+            if (pc == 0) break;
+            jn_dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            if (jn_dladdr((void*)pc, &dli) && dli.dli_sname) {
+                if (!jn_site_runtime_frame(dli.dli_sname)) {
+                    char dem[1024];
+                    __jnative_demangle(dli.dli_sname, dem, sizeof(dem));
+                    w += snprintf(line + w, sizeof(line) - (size_t)w, "%s %.1000s", shown ? " <" : "", dem);
+                    shown++;
+                }
+            } else {
+                w += snprintf(line + w, sizeof(line) - (size_t)w, "%s 0x%lx", shown ? " <" : "", (unsigned long)pc);
+                shown++;
+            }
+            jn_dl_info_free(&dli);
+        }
+        fprintf(stderr, "%s\n", line);
+        bytes[best] = 0;
+    }
+}
+
 static void jn_live_report(void) {
     if (__atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE) != 1 || !jn_live_keys_refresh()) return;
     JnLiveEntry* h = (JnLiveEntry*)calloc(JN_LIVE_HIST, sizeof(JnLiveEntry));
     if (h == NULL) return;
+    uint64_t* site_n = jn_sites_on ? (uint64_t*)calloc(JN_SITE_CAP + 1, sizeof(uint64_t)) : NULL;
+    uint64_t* site_b = site_n != NULL ? (uint64_t*)calloc(JN_SITE_CAP + 1, sizeof(uint64_t)) : NULL;
+    for (int i = 0; i < 5; i++) jn_site_rc[i] = site_b != NULL ? (uint64_t*)calloc(JN_SITE_CAP + 1, sizeof(uint64_t)) : NULL;
+    for (int i = 0; i < 5; i++) if (jn_site_rc[i] == NULL) {
+        for (int j = 0; j < 5; j++) {
+            free(jn_site_rc[j]);
+            jn_site_rc[j] = NULL;
+        }
+        break;
+    }
     uint64_t total = 0, cells = 0;
     uintptr_t bump = __atomic_load_n(&jn_heap_bump, __ATOMIC_ACQUIRE);
     for (uintptr_t chunk = jn_obj_lo; chunk + JN_HEAP_CHUNK <= bump; chunk += JN_HEAP_CHUNK) {
@@ -7760,6 +7892,12 @@ static void jn_live_report(void) {
             uint32_t klass = __atomic_load_n((uint32_t*)cell, __ATOMIC_RELAXED);
             if (tag == JN_OBJ_FREE_TAG || (klass == 0 && tag == 0)) continue;
             jn_live_add(h, cell, sz, sz);
+            if (site_b != NULL) {
+                uint32_t k = jn_site_of[(cell - jn_obj_lo) >> 4];
+                site_n[k]++;
+                site_b[k] += sz;
+                if (jn_site_rc[0] != NULL) jn_site_rc_add(k, cell, sz);
+            }
             total += sz;
             cells++;
         }
@@ -7768,12 +7906,18 @@ static void jn_live_report(void) {
     for (uintptr_t base = large_lo; base + JN_HEAP_PAGE <= jn_obj_hi;) {
         uint64_t magic = __atomic_load_n((uint64_t*)base + 1, __ATOMIC_RELAXED);
         uint64_t pages = __atomic_load_n((uint64_t*)base, __ATOMIC_RELAXED);
-        if (magic != JN_LARGE_MAGIC || pages == 0 || base + pages * JN_HEAP_PAGE > jn_obj_hi) {
+        if (magic != JN_LARGE_MAGIC || pages == 0 || pages > (jn_obj_hi - base) / JN_HEAP_PAGE) {
             base += JN_HEAP_PAGE;
             continue;
         }
         size_t bytes = (size_t)(pages * JN_HEAP_PAGE);
         jn_live_add(h, base + JN_LARGE_HDR, bytes - JN_LARGE_HDR, bytes);
+        if (site_b != NULL) {
+            uint32_t k = jn_site_of[(base + JN_LARGE_HDR - jn_obj_lo) >> 4];
+            site_n[k]++;
+            site_b[k] += bytes;
+            if (jn_site_rc[0] != NULL) jn_site_rc_add(k, base + JN_LARGE_HDR, bytes - JN_LARGE_HDR);
+        }
         total += bytes;
         cells++;
         base += bytes;
@@ -7786,6 +7930,13 @@ static void jn_live_report(void) {
     }
     fprintf(stderr, "\n");
     free(h);
+    if (site_b != NULL) jn_site_report(site_n, site_b);
+    free(site_n);
+    free(site_b);
+    for (int i = 0; i < 5; i++) {
+        free(jn_site_rc[i]);
+        jn_site_rc[i] = NULL;
+    }
 }
 
 static void jn_stats_report(uint64_t elapsed) {

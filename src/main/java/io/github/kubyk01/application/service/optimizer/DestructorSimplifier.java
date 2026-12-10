@@ -727,12 +727,18 @@ public class DestructorSimplifier {
      * @return the new tail block, or {@code null} if the split cannot
      *         be performed (which leaves {@code block} unchanged)
      */
+    private static String inlineBase(BasicBlock block) {
+        String label = block.getLabel();
+        int i = label.indexOf("_inline_tail_");
+        return i < 0 ? label : label.substring(0, i);
+    }
+
     private BasicBlock splitBlockAt(Function func, BasicBlock block, int callIdx) {
         List<Instruction> insts = block.getInstructions();
         Terminator oldTerm = block.getTerminator();
 
         BasicBlock tail = new BasicBlock(
-            block.getLabel() + "_inline_tail_" + (++inlineSplitId));
+            inlineBase(block) + "_inline_tail_" + (++inlineSplitId));
         func.addBlock(tail);
 
         for (int i = callIdx + 1; i < insts.size(); i++) {
@@ -830,8 +836,8 @@ public class DestructorSimplifier {
         block.addInstruction(isNull);
 
         int id = ++inlineSplitId;
-        BasicBlock ownerCheck = new BasicBlock(block.getLabel() + "_inline_owner_" + id);
-        BasicBlock doFree = new BasicBlock(block.getLabel() + "_inline_free_" + id);
+        BasicBlock ownerCheck = new BasicBlock(inlineBase(block) + "_inline_owner_" + id);
+        BasicBlock doFree = new BasicBlock(inlineBase(block) + "_inline_free_" + id);
         func.addBlock(ownerCheck);
         func.addBlock(doFree);
 

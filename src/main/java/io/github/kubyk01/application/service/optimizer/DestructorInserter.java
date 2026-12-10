@@ -146,6 +146,13 @@ public class DestructorInserter {
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
+        Map<Function, Set<AllocationSite>> shallowFreed = new HashMap<>();
+        for (AllocationSite site : lifetimeResult.getShallowSites()) {
+            for (DestructionPoint dp : lifetimeResult.getDestructionPoints().getOrDefault(site, Set.of())) {
+                shallowFreed.computeIfAbsent(dp.getBlock().getFunction(), k -> new HashSet<>())
+                    .addAll(aliasResult.getPointsTo(dp.getObjectRef()).getSites());
+            }
+        }
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> entry
             : lifetimeResult.getDestructionPoints().entrySet()) {
 
@@ -183,6 +190,7 @@ public class DestructorInserter {
                 DestructionPoint dp = p.point();
                 if (!isLiveReference(dp.getObjectRef())) continue;
                 if (!objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) continue;
+                if (p.dtor() != null && shallowFreed.getOrDefault(dp.getBlock().getFunction(), Set.of()).contains(p.site())) continue;
                 if (p.dtor() == null) {
                     insertShallowFree(dp, lifetimeResult.getFrameSites().contains(p.site())
                         ? "__jnative_free_container_storage" : "__jnative_free_container");
@@ -2073,10 +2081,11 @@ private void emitDestructionGuard(BasicBlock entry,
         if (existing != null) return existing;
 
         Type elementType = arrayType.getElementType();
+        if (elementType.isUnknown()) return createTrivialArrayDestructor(arrayType, "__jnative_free_container");
         boolean elementsAreRefs = elementType.isArray() || elementType.isReference();
 
         if (!elementsAreRefs) {
-            return createTrivialArrayDestructor(arrayType);
+            return createTrivialArrayDestructor(arrayType, null);
         }
 
         Function func = new Function(funcName, Type.VOID);
@@ -2274,7 +2283,7 @@ private void emitDestructionGuard(BasicBlock entry,
         return func;
     }
 
-    private Function createTrivialArrayDestructor(Type arrayType) {
+    private Function createTrivialArrayDestructor(Type arrayType, String releasing) {
         String funcName = destructorName(arrayType);
         Function existing = module.getFunction(funcName);
         if (existing != null) return existing;
@@ -2300,16 +2309,17 @@ private void emitDestructionGuard(BasicBlock entry,
         emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow);
 
         // Fast path — no shutdown checks, no claim bookkeeping.
+        String fastCallee = releasing != null ? releasing : "__jnative_free_fast";
         Instruction freeFast = new Instruction(Opcode.STATIC_CALL);
-        freeFast.addOperand(new Constant(
-            Type.reference("__jnative_free_fast"), "__jnative_free_fast"));
+        freeFast.addOperand(new Constant(Type.reference(fastCallee), fastCallee));
         freeFast.addOperand(arrParam);
         bodyFast.addInstruction(freeFast);
         bodyFast.setTerminator(new ReturnTerminator(null));
 
         // Slow path — full semantics during shutdown.
         emitUnclaim(bodySlow, arrParam);
-        Instruction freeInst = new Instruction(Opcode.FREE);
+        Instruction freeInst = new Instruction(releasing != null ? Opcode.STATIC_CALL : Opcode.FREE);
+        if (releasing != null) freeInst.addOperand(new Constant(Type.reference(releasing), releasing));
         freeInst.addOperand(arrParam);
         bodySlow.addInstruction(freeInst);
         bodySlow.setTerminator(new ReturnTerminator(null));
@@ -2389,6 +2399,7 @@ private void emitDestructionGuard(BasicBlock entry,
     private boolean heapStackSite(AllocationSite site) {
         if (!(siteToValue.get(site) instanceof Temporary t)) return false;
         Instruction def = t.getDefiningInstruction();
+        if (def != null && (def.getOpcode() == Opcode.NEW_ARRAY || def.getOpcode() == Opcode.MULTI_NEW_ARRAY)) return true;
         BasicBlock block = def == null || def.getOpcode() != Opcode.NEW ? null : def.getParent();
         Function func = block == null ? null : block.getFunction();
         return func != null && loopBlocks.computeIfAbsent(func, ScalarReplacer::computeLoopBlocks).contains(block);

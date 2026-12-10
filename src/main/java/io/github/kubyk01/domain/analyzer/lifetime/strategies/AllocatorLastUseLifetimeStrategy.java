@@ -144,7 +144,7 @@ public final class AllocatorLastUseLifetimeStrategy implements LifetimeAnalysisS
         }
         if (returnBlocks.isEmpty()) return null;
         BasicBlock lca = dom.getLCA(returnBlocks);
-        if (lca == null || !availableAt(allocVal, lca, dom)) return null;
+        if (lca == null || !availableAt(allocVal, lca, dom) || liveness.getLiveOut(lca).contains(site)) return null;
         return List.of(new DestructionPoint(lca, null, allocVal));
     }
 
