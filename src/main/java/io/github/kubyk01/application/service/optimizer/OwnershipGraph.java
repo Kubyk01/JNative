@@ -247,7 +247,8 @@ final class OwnershipGraph {
         return new OwnershipGraph(n, total, comp, edgeStart, edgeLabel, edgeArray, arrays, labels, summary);
     }
 
-    static BitSet cyclicSites(PointsToGraph graph, int n, Scheduler scheduler) {
+    static int[] siteComponents(PointsToGraph graph, int n, int[][] extra, int[][] hubs, Scheduler scheduler) {
+        int h = hubs == null ? 0 : hubs.length;
         ConcurrentHashMap<PointsToSet, Integer> setIds = new ConcurrentHashMap<>();
         AtomicInteger setCount = new AtomicInteger();
         int[][] rawSet = new int[n][];
@@ -260,7 +261,7 @@ final class OwnershipGraph {
                 for (FieldCell cell : cells) {
                     PointsToSet pts = cell.get();
                     if (pts == null || pts.isEmpty()) continue;
-                    set[k++] = setIds.computeIfAbsent(pts, x -> setCount.getAndIncrement());
+                    set[k++] = n + h + setIds.computeIfAbsent(pts, x -> setCount.getAndIncrement());
                 }
                 rawSet[s] = k == 0 ? none : Arrays.copyOf(set, k);
             }
@@ -288,10 +289,14 @@ final class OwnershipGraph {
                 setById[a] = null;
             }
         });
-        int total = n + setTotal;
+        int total = n + h + setTotal;
         int[] outStart = new int[total + 1];
         forRanges(total, scheduler, (lo, hi) -> {
-            for (int v = lo; v < hi; v++) outStart[v + 1] = v < n ? rawSet[v].length : rawTargets[v - n].length;
+            for (int v = lo; v < hi; v++) {
+                outStart[v + 1] = v < n
+                    ? rawSet[v].length + (extra == null || extra[v] == null ? 0 : extra[v].length)
+                    : v < n + h ? hubs[v - n].length : rawTargets[v - n - h].length;
+            }
         });
         prefix(outStart);
         int[] out = new int[outStart[total]];
@@ -299,9 +304,12 @@ final class OwnershipGraph {
             for (int v = lo; v < hi; v++) {
                 int p = outStart[v];
                 if (v < n) {
-                    for (int a : rawSet[v]) out[p++] = n + a;
+                    for (int a : rawSet[v]) out[p++] = a;
+                    if (extra != null && extra[v] != null) for (int x : extra[v]) out[p++] = x;
+                } else if (v < n + h) {
+                    for (int x : hubs[v - n]) out[p++] = x;
                 } else {
-                    for (int x : rawTargets[v - n]) out[p++] = x;
+                    for (int x : rawTargets[v - n - h]) out[p++] = x;
                 }
             }
         });
@@ -327,19 +335,7 @@ final class OwnershipGraph {
             }
         });
         Scc scc = new Scc(total, outStart, out, inStart, in, scheduler);
-        int[] all = scc.run();
-        AtomicIntegerArray size = new AtomicIntegerArray(scc.ids.get());
-        forRanges(total, scheduler, (lo, hi) -> {
-            for (int v = lo; v < hi; v++) size.incrementAndGet(all[v]);
-        });
-        List<BitSet> parts = mapRanges(n, scheduler, (lo, hi) -> {
-            BitSet part = new BitSet();
-            for (int s = lo; s < hi; s++) if (size.get(all[s]) > 1) part.set(s);
-            return part;
-        });
-        BitSet cyclic = new BitSet(n);
-        for (BitSet part : parts) cyclic.or(part);
-        return cyclic;
+        return scc.run();
     }
 
     Result evaluate(Map<Integer, BitSet> goals, BitSet excluded) {

@@ -92,9 +92,9 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     *(int32_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id)) = (int32_t)sin6->sin6_scope_id;
     *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id_set)) = 1;
     void* old_sif = JN_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname));
-    __jnative_ref_acquire(holder6, iface);
+    __jnative_ref_acquire_at(holder6, (char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), iface);
     JN_SET_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname), iface);
-    __jnative_ref_release(holder6, old_sif);
+    __jnative_ref_release_at(holder6, (char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), old_sif);
     *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname_set)) = 1;
     return ia;
 }
@@ -134,20 +134,20 @@ static void* allocate_network_interface(const char* name, const char* display_na
     if (!vt) { __jnative_obj_free(obj); return NULL; }
     jn_obj_set_class(obj, vt);
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_name), __jnative_make_string_obj(name, (int32_t)strlen(name)));
-    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_name)));
+    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_name), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_name)));
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName), __jnative_make_string_obj(display_name, (int32_t)strlen(display_name)));
-    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName)));
+    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_displayName), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName)));
     *(int32_t*)((char*)obj + JN_OFF(NetworkInterface_index)) = index;
 #if defined(_WIN32)
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), jnative_empty_ref_array());
 #else
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(name, obj));
 #endif
-    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs)));
+    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_addrs), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs)));
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings), jnative_empty_ref_array());
-    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings)));
+    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_bindings), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings)));
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_childs), jnative_empty_ref_array());
-    __jnative_ref_acquire(obj, JN_FIELD_REF(obj, JN_OFF(NetworkInterface_childs)));
+    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_childs), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_childs)));
     return obj;
 }
 

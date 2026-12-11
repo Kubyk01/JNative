@@ -428,9 +428,9 @@ static void cmd_props_put(void* table, int table_size, void* node_vtable,
     void* key = __jnative_make_string_obj(key_cstr, klen);
     void* val = __jnative_make_string_obj(val_cstr, (int32_t)strlen(val_cstr));
     void* head = jn_arr_get(table, idx);
-    __jnative_ref_acquire(node, key);
-    __jnative_ref_acquire(node, val);
-    __jnative_ref_acquire(node, head);
+    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_key), key);
+    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_value), val);
+    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_next), head);
     __jnative_ref_acquire(table, node);
     JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_key), key);
     JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_value), val);
@@ -489,7 +489,7 @@ void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_
         cmd_count++;
     }
 
-    __jnative_ref_acquire(map, table);
+    __jnative_ref_acquire_at(map, (char*)map + JN_OFF(HashMap_table), table);
     JN_SET_FIELD_REF(map, JN_OFF(HashMap_table), table);
     *(int32_t*)((char*)map + JN_OFF(HashMap_size))       = cmd_count;
     *(int32_t*)((char*)map + JN_OFF(HashMap_modCount))   = cmd_count;
@@ -665,7 +665,7 @@ void* __jnative_make_bootstrap_props(
         "[Ljava/util/concurrent/ConcurrentHashMap$Node;");
     if (!chm_table) abort();
 
-    __jnative_ref_acquire(chm, chm_table);
+    __jnative_ref_acquire_at(chm, (char*)chm + chm_table_off, chm_table);
     JN_SET_FIELD_REF(chm, chm_table_off, chm_table);
     *(int32_t*)((char*)chm + chm_sizectl_off)    = 12;
 
@@ -676,7 +676,7 @@ void* __jnative_make_bootstrap_props(
     }
 
     *(float*)((char*)props + props_loadfactor_off)  = 0.75f;
-    __jnative_ref_acquire(props, chm);
+    __jnative_ref_acquire_at(props, (char*)props + props_map_off, chm);
     JN_SET_FIELD_REF(props, props_map_off, chm);
 
     int32_t entry_count = 0;
@@ -694,8 +694,8 @@ void* __jnative_make_bootstrap_props(
         if (_node) {                                                                      \
             jn_obj_set_class(_node, node_vtable);                                         \
             *(int32_t*)((char*)_node + JN_OFF(CHMNode_hash)) = (int32_t)_h;               \
-            __jnative_ref_acquire(_node, _k);                                            \
-            __jnative_ref_acquire(_node, _v);                                            \
+            __jnative_ref_acquire_at(_node, (char*)_node + JN_OFF(CHMNode_key), _k);     \
+            __jnative_ref_acquire_at(_node, (char*)_node + JN_OFF(CHMNode_val), _v);     \
             JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_key), _k);                             \
             JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_val), _v);                             \
             if (jn_arr_get(chm_table, _idx) == NULL) {                                    \
@@ -706,7 +706,7 @@ void* __jnative_make_bootstrap_props(
                 while (JN_FIELD_REF(_cur, JN_OFF(CHMNode_next)) != NULL) {                \
                     _cur = JN_FIELD_REF(_cur, JN_OFF(CHMNode_next));                      \
                 }                                                                         \
-                __jnative_ref_acquire(_cur, _node);                                       \
+                __jnative_ref_acquire_at(_cur, (char*)_cur + JN_OFF(CHMNode_next), _node); \
                 JN_SET_FIELD_REF(_cur, JN_OFF(CHMNode_next), _node);                      \
             }                                                                             \
             entry_count++;                                                                \

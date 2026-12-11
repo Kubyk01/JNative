@@ -2219,6 +2219,35 @@ public class LlvmGlobalEmitter {
                     .add("@" + sym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
             }
         }
+        if (!plan.getAcyclicFields().isEmpty()) {
+            for (String cls : plan.getCyclicClasses()) {
+                ClassNode node = resolver.getClassNode(cls);
+                if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
+                Set<String> counted = plan.getCountedFields().getOrDefault(cls, Set.of());
+                Set<Integer> offsets = new TreeSet<>();
+                Set<String> seen = new HashSet<>();
+                for (String c = cls; c != null && seen.add(c); ) {
+                    ClassNode cn = resolver.getClassNode(c);
+                    if (cn == null) break;
+                    if (cn.getFields() != null) {
+                        for (FieldNode f : cn.getFields()) {
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            String key = c + "." + f.getName();
+                            if (plan.getAcyclicFields().contains(key) && counted.contains(key)) {
+                                offsets.add(getFieldOffset(c, f.getName()));
+                            }
+                        }
+                    }
+                    c = cn.getSuperName();
+                }
+                if (offsets.isEmpty()) continue;
+                StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
+                for (int off : offsets) arr.append(", i32 ").append(off);
+                String sym = "__jnative_rcacyclic_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(sym, k -> new ArrayList<>())
+                    .add("@" + sym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
+            }
+        }
         StringBuilder sb = new StringBuilder("\n; ----- Reference counting tables -----\n");
         for (List<String> defs : lines.values()) {
             if (defs.size() == 1) sb.append(defs.getFirst()).append("\n");

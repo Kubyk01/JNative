@@ -1096,6 +1096,8 @@ extern int32_t __jnative_rc_cas_in_ref(void* slot, void* expected, void* desired
 extern void*   __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self);
 extern void    __jnative_ref_acquire(void* self, void* v);
 extern void    __jnative_ref_release(void* self, void* v);
+extern void    __jnative_ref_acquire_at(void* self, void* slot, void* v);
+extern void    __jnative_ref_release_at(void* self, void* slot, void* v);
 extern int32_t __jnative_rc_cas_in(void** addr, void* expected, void* desired, void* self);
 extern void*   __jnative_rc_swap_in(void** addr, void* value, void** hold, void* self);
 extern void    __jnative_array_born(void* arr);

@@ -20,6 +20,7 @@ public final class RefCountPlan {
     private final Set<String> countedArrayTypes = new HashSet<>();
     private final Set<String> cyclicClasses = new HashSet<>();
     private final Set<String> weakFields = new HashSet<>();
+    private final Set<String> acyclicFields = new HashSet<>();
     private final Set<String> trackedArrays = new HashSet<>();
     private final Set<String> trackedSupertypes = new HashSet<>();
     private final Map<String, Set<String>> ownedArrayFields = new java.util.concurrent.ConcurrentHashMap<>();

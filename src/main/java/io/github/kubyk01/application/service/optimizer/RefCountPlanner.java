@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.optimizer;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.FieldCell;
@@ -32,6 +33,7 @@ import org.objectweb.asm.Opcodes;
 import reactor.core.scheduler.Scheduler;
 
 import java.util.ArrayDeque;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -192,11 +194,13 @@ final class RefCountPlanner {
         collectHolders(n);
         collectTrackedHolders();
         int stores = markStores();
+        computeAcyclicFields(n);
         module.setRefCountPlan(plan);
         System.out.println("RefCount: " + leaking.size() + " counted class(es), " + counted.cardinality() + " site(s), "
             + stores + " counted store(s), " + weakStores + " weak store(s), " + pinned.size() + " function(s) with hold slots, "
             + plan.getCountedFields().size() + " holder class(es), " + plan.getCountedArrayTypes().size() + " holder array type(s), "
-            + plan.getCyclicClasses().size() + " cyclic class(es), " + plan.getWeakFields().size() + " weak back-edge field(s), "
+            + plan.getCyclicClasses().size() + " cyclic class(es), " + plan.getAcyclicFields().size() + " acyclic field(s), "
+            + plan.getWeakFields().size() + " weak back-edge field(s), "
             + borrowedLoads + " borrowed load(s) in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
     }
@@ -252,6 +256,406 @@ final class RefCountPlanner {
         Set<String> out = new HashSet<>();
         for (int i = cyclic.nextSetBit(0); i >= 0; i = cyclic.nextSetBit(i + 1)) out.add(classes.get(i));
         return out;
+    }
+
+    private static final String OBJECT_DESC = "Ljava/lang/Object;";
+    private static final String[] ARRAY_SUPERS = {OBJECT_DESC, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"};
+    private int[] conservativeComponents;
+    private Map<String, Integer> hubIds = new HashMap<>();
+    private final Map<String, Set<String>> supertypes = new ConcurrentHashMap<>();
+
+    private int[] conservativeComponents(int n) {
+        if (conservativeComponents != null) return conservativeComponents;
+        Map<String, Integer> ids = new HashMap<>();
+        Map<String, int[]> usage = new HashMap<>();
+        conservativeComponents = buildComponents(n, d -> true, true, ids, usage);
+        hubIds = ids;
+        int giant = logComponents(n, "full", conservativeComponents);
+        logComponents(n, "no-object-hub", buildComponents(n, d -> !d.equals(OBJECT_DESC), true, new HashMap<>(), null));
+        logComponents(n, "no-captures", buildComponents(n, d -> true, false, new HashMap<>(), null));
+        logComponents(n, "neither", buildComponents(n, d -> !d.equals(OBJECT_DESC), false, new HashMap<>(), null));
+        logComponents(n, "no-hubs", buildComponents(n, d -> false, true, new HashMap<>(), null));
+        List<String> top = new ArrayList<>();
+        for (var e : usage.entrySet()) {
+            Integer j = ids.get(e.getKey());
+            if (j != null && conservativeComponents[n + j] == giant) top.add(e.getKey());
+        }
+        top.sort((a, b) -> Long.compare((long) usage.get(b)[0] * usage.get(b)[1], (long) usage.get(a)[0] * usage.get(a)[1]));
+        StringBuilder sb = new StringBuilder();
+        for (String d : top.subList(0, Math.min(12, top.size()))) {
+            int[] u = usage.get(d);
+            sb.append(' ').append(d).append('=').append(u[0]).append('/').append(u[1]);
+        }
+        System.out.println("RefCount: " + top.size() + " type hub(s) inside the largest component, top cells/targets:" + sb);
+        return conservativeComponents;
+    }
+
+    private int logComponents(int n, String label, int[] comp) {
+        int ids = 0;
+        for (int c : comp) ids = Math.max(ids, c + 1);
+        int[] size = new int[ids];
+        for (int s = 0; s < n; s++) size[comp[s]]++;
+        int[] all = new int[ids];
+        for (int c : comp) all[c]++;
+        int biggest = 0, second = 0, cyclic = 0, giant = -1;
+        for (int c = 0; c < ids; c++) {
+            if (size[c] > biggest) {
+                second = biggest;
+                biggest = size[c];
+                giant = c;
+            } else if (size[c] > second) {
+                second = size[c];
+            }
+        }
+        for (int s = 0; s < n; s++) if (all[comp[s]] > 1) cyclic++;
+        System.out.println("RefCount: components[" + label + "]: largest " + biggest + " site(s), second "
+            + second + ", " + cyclic + " cyclic site(s) of " + n);
+        return giant;
+    }
+
+    private int[] buildComponents(int n, java.util.function.Predicate<String> hubOn, boolean withCaptures,
+                                  Map<String, Integer> ids, Map<String, int[]> usage) {
+        PointsToGraph graph = alias.getGraph();
+        Map<Integer, List<Value>> captures = withCaptures ? closureCaptures() : Map.of();
+        BitSet sources = new BitSet(n);
+        for (int s = 0; s < n; s++) if (graph.fieldCells(s).length != 0 || captures.containsKey(s)) sources.set(s);
+        List<String> hubDescs = new ArrayList<>();
+        int[][] extra = new int[n][];
+        for (int s = sources.nextSetBit(0); s >= 0; s = sources.nextSetBit(s + 1)) {
+            BitSet targets = new BitSet();
+            for (FieldCell cell : graph.fieldCells(s)) {
+                PointsToSet pts = cell.get();
+                if (pts == null || !pts.containsUnknown()) continue;
+                String desc = cellDescriptor(s, cell.field());
+                if (nonReferenceDescriptor(desc)) continue;
+                int j = hub(desc, hubDescs, ids);
+                targets.set(n + j);
+                if (usage != null) usage.computeIfAbsent(hubDescs.get(j), x -> new int[2])[0]++;
+            }
+            List<Value> captured = captures.get(s);
+            if (captured != null) {
+                for (Value v : captured) {
+                    PointsToSet pts = alias.getPointsTo(v);
+                    if (pts == null || pts.isEmpty() || pts.containsUnknown()) {
+                        targets.set(n + hub(descriptorOf(v.getType()), hubDescs, ids));
+                    }
+                    if (pts == null) continue;
+                    for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                        int id = pts.id(c);
+                        if (id >= 0 && id < n) targets.set(id);
+                    }
+                }
+            }
+            if (!targets.isEmpty()) extra[s] = targets.stream().toArray();
+        }
+        Map<String, BitSet> byDesc = new HashMap<>();
+        BitSet any = new BitSet(n);
+        BitSet anyArray = new BitSet(n);
+        BitSet all = new BitSet(n);
+        for (int s = sources.nextSetBit(0); s >= 0; s = sources.nextSetBit(s + 1)) {
+            all.set(s);
+            Type type = siteType(s);
+            Set<String> keys = typeKeys(type);
+            if (keys == null) {
+                if (type != null && type.isArray()) anyArray.set(s);
+                else any.set(s);
+                continue;
+            }
+            for (String k : keys) byDesc.computeIfAbsent(k, x -> new BitSet(n)).set(s);
+        }
+        int[][] hubs = new int[hubDescs.size()][];
+        for (int j = 0; j < hubs.length; j++) {
+            String d = hubDescs.get(j);
+            BitSet t;
+            if (!hubOn.test(d)) {
+                t = new BitSet();
+            } else if (d.equals(OBJECT_DESC)) {
+                t = all;
+            } else {
+                t = (BitSet) any.clone();
+                BitSet exact = byDesc.get(d);
+                if (exact != null) t.or(exact);
+                if (d.charAt(0) == '[' || d.equals(ARRAY_SUPERS[1]) || d.equals(ARRAY_SUPERS[2])) t.or(anyArray);
+            }
+            hubs[j] = t.stream().toArray();
+            if (usage != null) usage.computeIfAbsent(d, x -> new int[2])[1] = hubs[j].length;
+        }
+        return OwnershipGraph.siteComponents(graph, n, extra, hubs, scheduler);
+    }
+
+    private static int hub(String desc, List<String> hubDescs, Map<String, Integer> ids) {
+        String key = desc == null ? OBJECT_DESC : desc;
+        return ids.computeIfAbsent(key, k -> {
+            hubDescs.add(k);
+            return hubDescs.size() - 1;
+        });
+    }
+
+    private String cellDescriptor(int site, String field) {
+        if (PointsToGraph.ARRAY_ELEMENT_FIELD.equals(field)) {
+            Type t = siteType(site);
+            if (t == null || !t.isArray() || t.getElementType() == null) return null;
+            return descriptorOf(t.getElementType());
+        }
+        int dot = field == null ? -1 : field.lastIndexOf('.');
+        if (dot <= 0) return null;
+        FieldNode f = resolver.getField(field.substring(0, dot), field.substring(dot + 1));
+        return f == null ? null : f.getDescriptor();
+    }
+
+    private Type siteType(int id) {
+        AllocationSite site = AllocationSite.byId(id);
+        if (site == null) return null;
+        if (alias.getAllocationSiteToValue().get(site) instanceof Temporary value && value.getType() != null
+                && (value.getType().isArray() || value.getType().isReference())) {
+            return value.getType();
+        }
+        return site.getType();
+    }
+
+    private static boolean nonReferenceDescriptor(String desc) {
+        return desc != null && !desc.isEmpty() && desc.charAt(0) != 'L' && desc.charAt(0) != '[';
+    }
+
+    private static String descriptorOf(Type t) {
+        if (t == null) return null;
+        if (t.isPrimitive()) {
+            return switch (t.toString()) {
+                case "boolean" -> "Z";
+                case "byte" -> "B";
+                case "short" -> "S";
+                case "char" -> "C";
+                case "int" -> "I";
+                case "long" -> "J";
+                case "float" -> "F";
+                case "double" -> "D";
+                default -> null;
+            };
+        }
+        if (t.isArray()) {
+            String e = descriptorOf(t.getElementType());
+            return e == null ? null : "[" + e;
+        }
+        if (!t.isReference() || (t instanceof Type.ReferenceType r && r.isClosure())) return null;
+        String c = t.getClassName();
+        if (c == null) return null;
+        return c.startsWith("[") ? c : "L" + c + ";";
+    }
+
+    private Set<String> typeKeys(Type t) {
+        if (t == null) return null;
+        if (t.isArray()) {
+            Type e = t.getElementType();
+            if (e == null) return null;
+            Set<String> keys = new HashSet<>(Arrays.asList(ARRAY_SUPERS));
+            if (e.isPrimitive()) {
+                String d = descriptorOf(t);
+                if (d == null) return null;
+                keys.add(d);
+                return keys;
+            }
+            Set<String> inner = typeKeys(e);
+            if (inner == null) return null;
+            for (String k : inner) keys.add("[" + k);
+            return keys;
+        }
+        if (!t.isReference() || (t instanceof Type.ReferenceType r && r.isClosure())) return null;
+        String c = t.getClassName();
+        if (c == null) return null;
+        if (c.startsWith("[")) return typeKeys(Type.fromDescriptor(c));
+        Set<String> sup = supertypes(c);
+        if (sup == null) return null;
+        Set<String> keys = new HashSet<>();
+        for (String x : sup) keys.add("L" + x + ";");
+        keys.add(OBJECT_DESC);
+        return keys;
+    }
+
+    private Set<String> supertypes(String cls) {
+        Set<String> cached = supertypes.get(cls);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+        Set<String> out = new HashSet<>();
+        ArrayDeque<String> work = new ArrayDeque<>();
+        work.add(cls);
+        boolean complete = true;
+        while (!work.isEmpty()) {
+            String c = work.poll();
+            if (!out.add(c)) continue;
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null) {
+                if (!c.equals("java/lang/Object")) complete = false;
+                continue;
+            }
+            if (node.getSuperName() != null) work.add(node.getSuperName());
+            if (node.getInterfaces() != null) work.addAll(node.getInterfaces());
+        }
+        supertypes.put(cls, complete ? out : Set.of());
+        return complete ? out : null;
+    }
+
+    private BitSet conservativeCyclicSites(int n) {
+        int[] all = conservativeComponents(n);
+        int ids = 0;
+        for (int c : all) ids = Math.max(ids, c + 1);
+        int[] size = new int[ids];
+        for (int c : all) size[c]++;
+        BitSet cyclic = new BitSet(n);
+        for (int s = 0; s < n; s++) if (size[all[s]] > 1) cyclic.set(s);
+        return cyclic;
+    }
+
+    private void computeAcyclicFields(int n) {
+        if (plan.getCyclicClasses().isEmpty()) return;
+        PointsToGraph graph = alias.getGraph();
+        int[] comp = conservativeComponents(n);
+        List<Set<String>[]> parts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
+            @SuppressWarnings("unchecked")
+            Set<String>[] part = new Set[]{new HashSet<String>(), new HashSet<String>()};
+            for (int s = r[0]; s < r[1]; s++) {
+                for (FieldCell cell : graph.fieldCells(s)) {
+                    String key = fieldKey(cell.field());
+                    if (key == null) continue;
+                    part[0].add(key);
+                    PointsToSet pts = cell.get();
+                    if (pts == null) continue;
+                    if (pts.containsUnknown()) {
+                        String d = cellDescriptor(s, cell.field());
+                        Integer hub = nonReferenceDescriptor(d) ? null : hubIds.get(d == null ? OBJECT_DESC : d);
+                        if (!nonReferenceDescriptor(d) && (hub == null || comp[n + hub] == comp[s])) {
+                            part[1].add(key);
+                            continue;
+                        }
+                    }
+                    for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                        int t = pts.id(c);
+                        if (t < 0 || t >= n || t == s || comp[t] == comp[s]) {
+                            part[1].add(key);
+                            break;
+                        }
+                    }
+                }
+            }
+            return part;
+        });
+        Set<String> seen = new HashSet<>();
+        Set<String> cyclicKeys = new HashSet<>();
+        for (Set<String>[] part : parts) {
+            seen.addAll(part[0]);
+            cyclicKeys.addAll(part[1]);
+        }
+        int total = seen.size();
+        seen.removeAll(cyclicKeys);
+        int afterCyclic = seen.size();
+        seen.removeAll(plan.getWeakFields());
+        int afterWeak = seen.size();
+        seen.removeAll(indirectlyWrittenFields());
+        int afterIndirect = seen.size();
+        seen.removeIf(this::volatileField);
+        System.out.println("RefCount: acyclic field filter: " + total + " field(s) with cells, -" + (total - afterCyclic)
+            + " cyclic, -" + (afterCyclic - afterWeak) + " weak, -" + (afterWeak - afterIndirect)
+            + " reflection/VarHandle/Unsafe, -" + (afterIndirect - seen.size()) + " volatile/unresolved, "
+            + seen.size() + " left");
+        plan.getAcyclicFields().addAll(seen);
+    }
+
+    private boolean volatileField(String key) {
+        int dot = key.lastIndexOf('.');
+        FieldNode f = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+        return f == null || (f.getAccess() & Opcodes.ACC_VOLATILE) != 0;
+    }
+
+    private static final String[] REFLECTIVE_WRITERS = {
+        "java/lang/reflect/Field.set",
+        "java/lang/invoke/MethodHandles$Lookup.findSetter",
+        "java/lang/invoke/MethodHandles$Lookup.unreflectSetter",
+        "java/lang/invoke/MethodHandles$Lookup.unreflectVarHandle",
+        "jdk/internal/misc/Unsafe.objectFieldOffset(Ljava/lang/reflect/Field;)",
+        "sun/misc/Unsafe.objectFieldOffset(Ljava/lang/reflect/Field;)",
+        "java/util/concurrent/atomic/AtomicReferenceFieldUpdater.newUpdater",
+    };
+
+    private Set<String> indirectlyWrittenFields() {
+        Set<String> out = ConcurrentHashMap.newKeySet();
+        Map<String, Integer> writers = new ConcurrentHashMap<>();
+        VarHandleTargetResolver handles = new VarHandleTargetResolver(resolver);
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() != null) functions.add(f);
+        }
+        LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.isPolymorphicSignature()) {
+                        VarHandleTargetResolver.Target t = handles.resolveCallSite(inst);
+                        if (t != null && t.kind() == VarHandleTargetResolver.Kind.INSTANCE_FIELD) {
+                            String key = fieldKey(t.owner() + "." + t.fieldName());
+                            if (key != null) out.add(key);
+                        }
+                        continue;
+                    }
+                    Opcode op = inst.getOpcode();
+                    if (op != Opcode.CALL && op != Opcode.STATIC_CALL && op != Opcode.VIRTUAL_CALL
+                            && op != Opcode.SPECIAL_CALL && op != Opcode.INTERFACE_CALL) continue;
+                    String callee = LlvmUtil.extractCalleeName(inst);
+                    if (callee == null) continue;
+                    List<Value> ops = LlvmUtil.getCallArguments(inst);
+                    for (String w : REFLECTIVE_WRITERS) {
+                        if (callee.startsWith(w) && !constantUpdater(callee, ops)) writers.merge(w, 1, Integer::sum);
+                    }
+                    String cls = null, name = null;
+                    if (callee.startsWith("jdk/internal/misc/Unsafe.objectFieldOffset")
+                            || callee.startsWith("sun/misc/Unsafe.objectFieldOffset")) {
+                        for (Value v : ops) {
+                            if (!(v instanceof Constant c) || c.getValue() == null) continue;
+                            if (c.getValue() instanceof String str) name = str;
+                            else cls = c.getValue().toString();
+                        }
+                        if (cls == null || name == null) writers.merge("Unsafe.objectFieldOffset(dynamic)", 1, Integer::sum);
+                    } else if (callee.startsWith("java/util/concurrent/atomic/AtomicReferenceFieldUpdater.newUpdater")) {
+                        for (Value v : ops) {
+                            if (!(v instanceof Constant c) || c.getValue() == null) continue;
+                            if (c.getValue() instanceof String str) name = str;
+                            else if (cls == null) cls = c.getValue().toString();
+                        }
+                    }
+                    if (cls == null || name == null) continue;
+                    String key = fieldKey(cls + "." + name);
+                    if (key != null) out.add(key);
+                }
+            }
+            return null;
+        });
+        int direct = out.size();
+        Map<String, Integer> byPackage = new HashMap<>();
+        int reflected = 0;
+        if (reflectInfo != null && !writers.isEmpty()) {
+            for (var e : reflectInfo.getClassInfoMap().entrySet()) {
+                for (var ref : e.getValue().getFields()) {
+                    String key = fieldKey(e.getKey() + "." + ref.getName());
+                    if (key == null || !out.add(key)) continue;
+                    reflected++;
+                    int slash = e.getKey().lastIndexOf('/');
+                    byPackage.merge(slash < 0 ? "" : e.getKey().substring(0, slash), 1, Integer::sum);
+                }
+            }
+        }
+        List<Map.Entry<String, Integer>> top = new ArrayList<>(byPackage.entrySet());
+        top.sort(Map.Entry.<String, Integer>comparingByValue().reversed());
+        System.out.println("RefCount: indirect writes: " + direct + " field(s) by VarHandle/Unsafe/updater constants, "
+            + reflected + " by reflection metadata; reflective writers " + writers
+            + "; top packages " + top.subList(0, Math.min(10, top.size())));
+        return out;
+    }
+
+    private static boolean constantUpdater(String callee, List<Value> ops) {
+        if (!callee.startsWith("java/util/concurrent/atomic/AtomicReferenceFieldUpdater.newUpdater")) return false;
+        boolean cls = false, name = false;
+        for (Value v : ops) {
+            if (!(v instanceof Constant c) || c.getValue() == null) continue;
+            if (c.getValue() instanceof String) name = true;
+            else cls = true;
+        }
+        return cls && name;
     }
 
     private Set<String> ancestors(String cls) {
@@ -1263,7 +1667,7 @@ final class RefCountPlanner {
 
     private void markCyclicAllocations(int n) {
         if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
-        BitSet cyclic = OwnershipGraph.cyclicSites(alias.getGraph(), n, scheduler);
+        BitSet cyclic = conservativeCyclicSites(n);
         List<Function> functions = new ArrayList<>();
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() != null) functions.add(f);
