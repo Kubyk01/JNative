@@ -514,16 +514,23 @@ typedef struct JnObjFree {
     struct JnObjFree* next;
 } JnObjFree;
 
-typedef struct JnObjBatch {
-    JnObjFree*         head;
-    size_t             n;
-    struct JnObjBatch* next;
-} JnObjBatch;
+#define JN_OBJ_BLOCK_SHIFT 16
+#define JN_OBJ_BLOCK       ((uintptr_t)1 << JN_OBJ_BLOCK_SHIFT)
+#define JN_OBJ_BUCKETS     8
+
+typedef struct {
+    JnObjFree* head;
+    JnObjFree* tail;
+    uint32_t   n;
+    uint32_t   prev;
+    uint32_t   next;
+    uint8_t    bucket;
+} JnObjBlock;
 
 typedef struct {
     uintptr_t   cur;
     uintptr_t   end;
-    JnObjBatch* batches;
+    uint32_t    buckets[JN_OBJ_BUCKETS];
     jn_mutex_t  lock;
 } __attribute__((aligned(64))) JnObjClass;
 
@@ -546,6 +553,7 @@ static JnLargeRun* jn_large_runs;
 static size_t      jn_large_runs_n;
 static size_t      jn_large_runs_cap;
 static JnObjClass  jn_obj_cls[JN_OBJ_CLASSES];
+static JnObjBlock* jn_obj_blocks;
 static __thread JnObjFree* jn_obj_local[JN_OBJ_CLASSES];
 static __thread size_t     jn_obj_local_n[JN_OBJ_CLASSES];
 #if JN_ASAN
@@ -628,6 +636,9 @@ static int jn_obj_ready(void) {
             size_t chunks = size / JN_HEAP_CHUNK;
             jn_chunk_cls = (uint8_t*)calloc(chunks, 1);
             if (jn_chunk_cls == NULL) break;
+            size_t block_bytes = (size_t)(size >> JN_OBJ_BLOCK_SHIFT) * sizeof(JnObjBlock);
+            jn_obj_blocks = (JnObjBlock*)jn_vm_reserve(block_bytes);
+            if (jn_obj_blocks == NULL || !jn_vm_commit(jn_obj_blocks, block_bytes)) break;
             jn_obj_lo = start;
             jn_obj_hi = start + size;
             jn_heap_bump = start;
@@ -819,6 +830,16 @@ static void jn_page_sweep(void) {
 
 static void jn_pools_sweep(void);
 
+static void jn_large_sweep(void) {
+    jn_mutex_lock(&jn_heap_lock);
+    for (size_t i = 0; i < jn_large_runs_n; i++) {
+        if (jn_large_runs[i].dirty == 0) continue;
+        jn_vm_discard((void*)jn_large_runs[i].start, jn_large_runs[i].pages * JN_HEAP_PAGE);
+        jn_large_runs[i].dirty = 0;
+    }
+    jn_mutex_unlock(&jn_heap_lock);
+}
+
 static void* jn_page_sweeper(void* arg) {
     (void)arg;
     for (;;) {
@@ -829,6 +850,7 @@ static void* jn_page_sweeper(void* arg) {
         nanosleep(&ts, NULL);
 #endif
         jn_page_sweep();
+        jn_large_sweep();
         jn_pools_sweep();
     }
     return NULL;
@@ -861,18 +883,81 @@ static void jn_pages_start(void) {
     }
 }
 
+static inline size_t jn_obj_block_of(uintptr_t a) {
+    return (size_t)((a - jn_obj_lo) >> JN_OBJ_BLOCK_SHIFT);
+}
+
+static unsigned jn_obj_bucket(const JnObjBlock* b, size_t sz) {
+    size_t cells = JN_OBJ_BLOCK / sz;
+    if (cells == 0) cells = 1;
+    size_t q = (size_t)b->n * JN_OBJ_BUCKETS / cells;
+    return q >= JN_OBJ_BUCKETS ? JN_OBJ_BUCKETS - 1 : (unsigned)q;
+}
+
+static void jn_obj_block_unlink(JnObjClass* k, size_t i) {
+    JnObjBlock* b = &jn_obj_blocks[i];
+    if (b->bucket == 0) return;
+    if (b->prev != 0) jn_obj_blocks[b->prev - 1].next = b->next;
+    else k->buckets[b->bucket - 1] = b->next;
+    if (b->next != 0) jn_obj_blocks[b->next - 1].prev = b->prev;
+    b->prev = 0;
+    b->next = 0;
+    b->bucket = 0;
+}
+
+static void jn_obj_block_link(JnObjClass* k, size_t i, size_t sz) {
+    JnObjBlock* b = &jn_obj_blocks[i];
+    unsigned q = jn_obj_bucket(b, sz);
+    if (b->bucket == q + 1) return;
+    jn_obj_block_unlink(k, i);
+    b->bucket = (uint8_t)(q + 1);
+    b->prev = 0;
+    b->next = k->buckets[q];
+    if (b->next != 0) jn_obj_blocks[b->next - 1].prev = (uint32_t)i + 1;
+    k->buckets[q] = (uint32_t)i + 1;
+}
+
+static inline void jn_obj_set_next(JnObjFree* f, JnObjFree* next, size_t sz) {
+    jn_page_claim((uintptr_t)f, sz);
+    f->next = next;
+    jn_page_unclaim((uintptr_t)f, sz);
+}
+
+static JnObjFree* jn_obj_take_blocks(JnObjClass* k, size_t sz, size_t want, size_t* got) {
+    JnObjFree* head = NULL;
+    JnObjFree* tail = NULL;
+    size_t n = 0;
+    for (unsigned q = 0; q < JN_OBJ_BUCKETS && n < want; q++) {
+        while (k->buckets[q] != 0 && n < want) {
+            size_t i = k->buckets[q] - 1;
+            JnObjBlock* b = &jn_obj_blocks[i];
+            jn_obj_block_unlink(k, i);
+            if (head == NULL) head = b->head;
+            else jn_obj_set_next(tail, b->head, sz);
+            tail = b->tail;
+            n += b->n;
+            b->head = NULL;
+            b->tail = NULL;
+            b->n = 0;
+        }
+    }
+    *got = n;
+    return head;
+}
+
 static JnObjFree* jn_obj_refill(unsigned c) {
     JnObjClass* k = &jn_obj_cls[c];
     size_t sz = jn_obj_class_size(c);
+    size_t want = JN_OBJ_REFILL_BYTES / sz;
+    if (want == 0) want = 1;
     jn_mutex_lock(&k->lock);
-    JnObjBatch* b = k->batches;
-    if (b != NULL) {
-        k->batches = b->next;
+    size_t got = 0;
+    JnObjFree* taken = jn_obj_take_blocks(k, sz, want, &got);
+    if (taken != NULL) {
         jn_mutex_unlock(&k->lock);
-        jn_obj_local[c] = b->head;
-        jn_obj_local_n[c] = b->n;
-        free(b);
-        return jn_obj_local[c];
+        jn_obj_local[c] = taken;
+        jn_obj_local_n[c] = got;
+        return taken;
     }
     if (k->cur + sz > k->end) {
         jn_mutex_lock(&jn_heap_lock);
@@ -886,8 +971,6 @@ static JnObjFree* jn_obj_refill(unsigned c) {
         k->cur = chunk;
         k->end = chunk + JN_HEAP_CHUNK;
     }
-    size_t want = JN_OBJ_REFILL_BYTES / sz;
-    if (want == 0) want = 1;
     size_t room = (size_t)((k->end - k->cur) / sz);
     size_t n = want < room ? want : room;
     uintptr_t start = k->cur;
@@ -1093,33 +1176,51 @@ void* __jnative_obj_alloc(size_t size) {
     return p;
 }
 
+static int jn_obj_addr_cmp(const void* a, const void* b) {
+    uintptr_t x = (uintptr_t)*(JnObjFree* const*)a;
+    uintptr_t y = (uintptr_t)*(JnObjFree* const*)b;
+    return x < y ? -1 : x > y;
+}
+
 static void jn_obj_publish(unsigned c, size_t count) {
-    JnObjFree* head = jn_obj_local[c];
-    if (head == NULL || count == 0) return;
+    JnObjFree* cells[JN_OBJ_FREE_BATCH];
+    JnObjFree* p = jn_obj_local[c];
+    if (p == NULL || count == 0) return;
+    if (count > JN_OBJ_FREE_BATCH) count = JN_OBJ_FREE_BATCH;
     size_t sz = jn_obj_class_size(c);
-    JnObjFree* tail = head;
-    size_t n = 1;
-    for (;;) {
-        jn_page_claim((uintptr_t)tail, sz);
-        JnObjFree* next = tail->next;
-        jn_page_unclaim((uintptr_t)tail, sz);
-        if (n >= count || next == NULL) break;
-        tail = next;
-        n++;
+    size_t n = 0;
+    while (p != NULL && n < count) {
+        cells[n++] = p;
+        jn_page_claim((uintptr_t)p, sz);
+        JnObjFree* next = p->next;
+        jn_page_unclaim((uintptr_t)p, sz);
+        p = next;
     }
-    JnObjBatch* b = (JnObjBatch*)malloc(sizeof(JnObjBatch));
-    if (b == NULL) return;
-    jn_page_claim((uintptr_t)tail, sz);
-    jn_obj_local[c] = tail->next;
+    jn_obj_local[c] = p;
     jn_obj_local_n[c] -= n;
-    tail->next = NULL;
-    jn_page_unclaim((uintptr_t)tail, sz);
-    b->head = head;
-    b->n = n;
+    qsort(cells, n, sizeof(JnObjFree*), jn_obj_addr_cmp);
+    for (size_t i = 0; i < n; i++) {
+        int last = i + 1 == n || jn_obj_block_of((uintptr_t)cells[i + 1]) != jn_obj_block_of((uintptr_t)cells[i]);
+        jn_obj_set_next(cells[i], last ? NULL : cells[i + 1], sz);
+    }
     JnObjClass* k = &jn_obj_cls[c];
     jn_mutex_lock(&k->lock);
-    b->next = k->batches;
-    k->batches = b;
+    size_t i = 0;
+    while (i < n) {
+        size_t blk = jn_obj_block_of((uintptr_t)cells[i]);
+        size_t j = i + 1;
+        while (j < n && jn_obj_block_of((uintptr_t)cells[j]) == blk) j++;
+        JnObjBlock* b = &jn_obj_blocks[blk];
+        if (b->n == 0) {
+            b->tail = cells[j - 1];
+        } else {
+            jn_obj_set_next(cells[j - 1], b->head, sz);
+        }
+        b->head = cells[i];
+        b->n += (uint32_t)(j - i);
+        jn_obj_block_link(k, blk, sz);
+        i = j;
+    }
     jn_mutex_unlock(&k->lock);
 }
 
@@ -2685,6 +2786,7 @@ static void jn_arb_thread_exit(void);
 static void jn_arb_read_enter(void);
 static void jn_arb_read_exit(void);
 static void jn_arb_slow_all(void);
+static void jn_arb_slow_flush(void);
 static void jn_rc_release_now(void* p);
 
 static int jn_rc_claim_zero(void* p, uint32_t* word) {
@@ -3197,6 +3299,7 @@ void* __jnative_block_begin(void) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL || __atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING || jn_recon_active) return NULL;
     jn_zct_handoff(0);
+    jn_arb_slow_flush();
     jn_enter_native(t);
     return t;
 }
@@ -3770,12 +3873,21 @@ JN_LINE(int, jn_arb_writer, 0);
 #define jn_arb_writer (jn_arb_writer_line.v)
 JN_LINE(jn_mutex_t, jn_arb_write_lock, JN_MUTEX_INITIALIZER);
 #define jn_arb_write_lock (jn_arb_write_lock_line.v)
+JN_LINE(jn_mutex_t, jn_arb_gate_lock, JN_MUTEX_INITIALIZER);
+#define jn_arb_gate_lock (jn_arb_gate_lock_line.v)
+static jn_cond_t        jn_arb_gate_cond = JN_COND_INITIALIZER;
+static int              jn_arb_gate_waiters;
+JN_LINE(int, jn_arb_slow_busy, 0);
+#define jn_arb_slow_busy (jn_arb_slow_busy_line.v)
 #define JN_ARB_SLOW_BATCH 4096
 static int              jn_arb_slot_counter;
 static __thread int     jn_arb_slot = -1;
 static __thread int     jn_arb_read_depth;
 static __thread int     jn_arb_writing;
 static jn_mutex_t       jn_arb_slow_lock = JN_MUTEX_INITIALIZER;
+#define JN_ARB_SLOW_LOCAL 256
+static __thread JnArbNode* jn_arb_slow_local[JN_ARB_SLOW_LOCAL];
+static __thread size_t  jn_arb_slow_local_n;
 static JnArbNode**      jn_arb_slow;
 static size_t           jn_arb_slow_n;
 static size_t           jn_arb_slow_cap;
@@ -3787,6 +3899,7 @@ static __thread int     jn_arb_draining;
 static int jn_arb_tracked(void* p);
 static void jn_arb_drain(void);
 static void jn_arb_slow_all(void);
+static void jn_arb_slow_batches(void);
 
 static int jn_arb_info_tracked(JnRcInfo* info) {
     return info != NULL && (info->flags & JN_RC_ARB) != 0;
@@ -3818,10 +3931,12 @@ static void jn_arb_read_enter(void) {
         __atomic_add_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) return;
         __atomic_sub_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) {
-            jn_mutex_lock(&jn_arb_write_lock);
-            jn_mutex_unlock(&jn_arb_write_lock);
-        }
+        if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) continue;
+        jn_mutex_lock(&jn_arb_gate_lock);
+        jn_arb_gate_waiters++;
+        while (__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) pthread_cond_wait(&jn_arb_gate_cond, &jn_arb_gate_lock);
+        jn_arb_gate_waiters--;
+        jn_mutex_unlock(&jn_arb_gate_lock);
     }
 }
 
@@ -3844,7 +3959,10 @@ static void jn_arb_write_enter(void) {
 
 static void jn_arb_write_exit(void) {
     jn_arb_writing = 0;
+    jn_mutex_lock(&jn_arb_gate_lock);
     __atomic_store_n(&jn_arb_writer, 0, __ATOMIC_SEQ_CST);
+    if (jn_arb_gate_waiters != 0) pthread_cond_broadcast(&jn_arb_gate_cond);
+    jn_mutex_unlock(&jn_arb_gate_lock);
     jn_mutex_unlock(&jn_arb_write_lock);
 }
 
@@ -4433,9 +4551,17 @@ static void jn_arb_defer_slow(JnArbNode* n) {
     if (!skip) n->state |= JN_ARB_SLOW;
     jn_arb_node_unlock(n);
     if (skip) return;
+    jn_arb_slow_local[jn_arb_slow_local_n++] = n;
+    if (jn_arb_slow_local_n == JN_ARB_SLOW_LOCAL) jn_arb_slow_flush();
+}
+
+static void jn_arb_slow_flush(void) {
+    size_t k = jn_arb_slow_local_n;
+    if (k == 0) return;
     jn_mutex_lock(&jn_arb_slow_lock);
-    if (jn_arb_slow_n == jn_arb_slow_cap) {
-        size_t cap = jn_arb_slow_cap == 0 ? 1024 : jn_arb_slow_cap * 2;
+    if (jn_arb_slow_n + k > jn_arb_slow_cap) {
+        size_t cap = jn_arb_slow_cap == 0 ? 1024 : jn_arb_slow_cap;
+        while (cap < jn_arb_slow_n + k) cap *= 2;
         JnArbNode** grown = (JnArbNode**)realloc(jn_arb_slow, cap * sizeof(JnArbNode*));
         if (grown == NULL) {
             jn_mutex_unlock(&jn_arb_slow_lock);
@@ -4444,8 +4570,9 @@ static void jn_arb_defer_slow(JnArbNode* n) {
         jn_arb_slow = grown;
         jn_arb_slow_cap = cap;
     }
-    jn_arb_slow[jn_arb_slow_n] = n;
-    __atomic_store_n(&jn_arb_slow_n, jn_arb_slow_n + 1, __ATOMIC_RELAXED);
+    memcpy(jn_arb_slow + jn_arb_slow_n, jn_arb_slow_local, k * sizeof(JnArbNode*));
+    __atomic_store_n(&jn_arb_slow_n, jn_arb_slow_n + k, __ATOMIC_RELEASE);
+    jn_arb_slow_local_n = 0;
     jn_mutex_unlock(&jn_arb_slow_lock);
 }
 
@@ -4985,7 +5112,17 @@ static void jn_arb_repair(JnArbNode* root) {
 }
 
 static void jn_arb_slow_all(void) {
+    jn_arb_slow_flush();
     if (jn_arb_read_depth != 0 || jn_arb_writing) return;
+    while (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_ACQUIRE) != 0
+           && !__atomic_load_n(&jn_arb_slow_busy, __ATOMIC_RELAXED)
+           && !__atomic_exchange_n(&jn_arb_slow_busy, 1, __ATOMIC_ACQUIRE)) {
+        jn_arb_slow_batches();
+        __atomic_store_n(&jn_arb_slow_busy, 0, __ATOMIC_SEQ_CST);
+    }
+}
+
+static void jn_arb_slow_batches(void) {
     for (;;) {
         jn_mutex_lock(&jn_arb_slow_lock);
         JnArbNode** batch = jn_arb_slow;
