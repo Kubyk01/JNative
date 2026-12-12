@@ -842,7 +842,7 @@ static void jn_large_sweep(void) {
 
 static void* jn_page_sweeper(void* arg) {
     (void)arg;
-    for (;;) {
+    for (unsigned tick = 1;; tick++) {
 #if defined(_WIN32)
         Sleep(JN_PAGE_SWEEP_MS);
 #else
@@ -852,6 +852,9 @@ static void* jn_page_sweeper(void* arg) {
         jn_page_sweep();
         jn_large_sweep();
         jn_pools_sweep();
+#if defined(__GLIBC__)
+        if (tick % 10 == 0) malloc_trim(0);
+#endif
     }
     return NULL;
 }
@@ -8616,6 +8619,36 @@ typedef struct {
     uint64_t n;
 } JnWhyEntry;
 
+typedef struct {
+    const char* root;
+    const char* parent;
+    uint32_t    flags;
+    uint32_t    depth;
+    uint64_t    n;
+} JnWhyKind;
+
+static int jn_why_kind_cmp(const void* a, const void* b) {
+    uint64_t x = ((const JnWhyKind*)a)->n;
+    uint64_t y = ((const JnWhyKind*)b)->n;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void jn_why_kind_add(JnWhyKind* t, size_t cap, const char* root, const char* parent, uint32_t flags, uint32_t depth) {
+    size_t k = (size_t)(jnative_mix((uintptr_t)root ^ ((uintptr_t)parent << 1) ^ flags) & (cap - 1));
+    for (size_t probe = 0; probe < cap; probe++, k = (k + 1) & (cap - 1)) {
+        if (t[k].n == 0) {
+            t[k].root = root;
+            t[k].parent = parent;
+            t[k].flags = flags;
+        }
+        if (t[k].root == root && t[k].parent == parent && t[k].flags == flags) {
+            t[k].n++;
+            if (depth > t[k].depth) t[k].depth = depth;
+            return;
+        }
+    }
+}
+
 static int jn_why_cmp(const void* a, const void* b) {
     uint64_t x = ((const JnWhyEntry*)a)->n;
     uint64_t y = ((const JnWhyEntry*)b)->n;
@@ -8644,7 +8677,13 @@ static void jn_why_report(uint64_t nodes_end) {
     if (filter == NULL || *filter == 0) return;
     size_t cap = (size_t)1 << 16;
     JnWhyEntry* t = (JnWhyEntry*)calloc(cap, sizeof(JnWhyEntry));
-    if (t == NULL) return;
+    size_t kcap = (size_t)1 << 14;
+    JnWhyKind* kinds = (JnWhyKind*)calloc(kcap, sizeof(JnWhyKind));
+    if (t == NULL || kinds == NULL) {
+        free(t);
+        free(kinds);
+        return;
+    }
     uint64_t matched = 0, broken = 0, overflow = 0;
     for (uint64_t i = 1; i < nodes_end; i++) {
         JnArbNode* n = JN_ARB_NODE((jn_ref_t)i);
@@ -8659,6 +8698,13 @@ static void jn_why_report(uint64_t nodes_end) {
             broken++;
             continue;
         }
+        JnArbNode* rn = JN_ARB_NODE(root);
+        jn_ref_t pid = __atomic_load_n(&n->parent, __ATOMIC_RELAXED);
+        const char* pcls = pid != 0 ? jn_arb_cls(JN_ARB_OBJ(__atomic_load_n(&JN_ARB_NODE(pid)->obj, __ATOMIC_RELAXED))) : "-";
+        uint8_t rstate = __atomic_load_n(&rn->state, __ATOMIC_RELAXED);
+        uint32_t flags = (jn_arb_rc(n) == 0 ? 1u : 0u) | (jn_arb_rc(rn) == 0 ? 2u : 0u)
+                       | ((rstate & JN_ARB_SLOW) ? 4u : 0u) | ((rstate & JN_ARB_DEAD) ? 8u : 0u);
+        jn_why_kind_add(kinds, kcap, jn_arb_cls(JN_ARB_OBJ(__atomic_load_n(&rn->obj, __ATOMIC_RELAXED))), pcls, flags, depth);
         size_t k = (size_t)(jnative_mix((uintptr_t)root) & (cap - 1));
         size_t probe = 0;
         for (; probe < cap; probe++, k = (k + 1) & (cap - 1)) {
@@ -8699,6 +8745,14 @@ static void jn_why_report(uint64_t nodes_end) {
         fprintf(stderr, "\n");
     }
     free(t);
+    qsort(kinds, kcap, sizeof(JnWhyKind), jn_why_kind_cmp);
+    for (int r = 0; r < 16 && kinds[r].n != 0; r++) {
+        fprintf(stderr, "RCSTATS     kind n=%llu root=%s parent=%s self_rc0=%u root_rc0=%u root_slow=%u root_dead=%u max_depth=%u\n",
+                (unsigned long long)kinds[r].n, kinds[r].root, kinds[r].parent,
+                kinds[r].flags & 1u, (kinds[r].flags >> 1) & 1u, (kinds[r].flags >> 2) & 1u, (kinds[r].flags >> 3) & 1u,
+                kinds[r].depth);
+    }
+    free(kinds);
 }
 
 static void jn_stats_report(uint64_t elapsed) {

@@ -247,7 +247,7 @@ final class OwnershipGraph {
         return new OwnershipGraph(n, total, comp, edgeStart, edgeLabel, edgeArray, arrays, labels, summary);
     }
 
-    static int[] siteComponents(PointsToGraph graph, int n, int[][] extra, int[][] hubs, Scheduler scheduler) {
+    static int[] siteComponents(java.util.function.IntFunction<FieldCell[]> cellsOf, int n, int[][] extra, int[][] hubs, int excluded, Scheduler scheduler) {
         int h = hubs == null ? 0 : hubs.length;
         ConcurrentHashMap<PointsToSet, Integer> setIds = new ConcurrentHashMap<>();
         AtomicInteger setCount = new AtomicInteger();
@@ -255,7 +255,7 @@ final class OwnershipGraph {
         int[] none = new int[0];
         forRanges(n, scheduler, (lo, hi) -> {
             for (int s = lo; s < hi; s++) {
-                FieldCell[] cells = graph.fieldCells(s);
+                FieldCell[] cells = s == excluded ? new FieldCell[0] : cellsOf.apply(s);
                 int[] set = new int[cells.length];
                 int k = 0;
                 for (FieldCell cell : cells) {
@@ -277,13 +277,13 @@ final class OwnershipGraph {
                 int count = 0;
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                     int id = pts.id(c);
-                    if (id >= 0 && id < n) count++;
+                    if (id >= 0 && id < n && id != excluded) count++;
                 }
                 int[] targets = new int[count];
                 int k = 0;
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                     int id = pts.id(c);
-                    if (id >= 0 && id < n) targets[k++] = id;
+                    if (id >= 0 && id < n && id != excluded) targets[k++] = id;
                 }
                 rawTargets[a] = targets;
                 setById[a] = null;

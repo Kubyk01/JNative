@@ -269,6 +269,9 @@ final class RefCountPlanner {
         Map<String, Integer> ids = new HashMap<>();
         Map<String, int[]> usage = new HashMap<>();
         conservativeComponents = buildComponents(n, d -> true, true, ids, usage);
+        int[][] fullExtra = lastExtra;
+        int[][] fullHubs = lastHubs;
+        List<String> fullHubNames = lastHubNames;
         hubIds = ids;
         int giant = logComponents(n, "full", conservativeComponents);
         logComponents(n, "no-object-hub", buildComponents(n, d -> !d.equals(OBJECT_DESC), true, new HashMap<>(), null));
@@ -287,6 +290,9 @@ final class RefCountPlanner {
             sb.append(' ').append(d).append('=').append(u[0]).append('/').append(u[1]);
         }
         System.out.println("RefCount: " + top.size() + " type hub(s) inside the largest component, top cells/targets:" + sb);
+        lastExtra = fullExtra;
+        lastHubs = fullHubs;
+        lastHubNames = fullHubNames;
         return conservativeComponents;
     }
 
@@ -313,17 +319,71 @@ final class RefCountPlanner {
         return giant;
     }
 
+    private int[][] lastExtra;
+    private int[][] lastHubs;
+    private List<String> lastHubNames;
+
     private int[] buildComponents(int n, java.util.function.Predicate<String> hubOn, boolean withCaptures,
                                   Map<String, Integer> ids, Map<String, int[]> usage) {
         PointsToGraph graph = alias.getGraph();
+        int unknown = AllocationSite.UNKNOWN.getId();
         Map<Integer, List<Value>> captures = withCaptures ? closureCaptures() : Map.of();
-        BitSet sources = new BitSet(n);
-        for (int s = 0; s < n; s++) if (graph.fieldCells(s).length != 0 || captures.containsKey(s)) sources.set(s);
+        for (int s = 0; s < n; s++) liveCells(s);
         List<String> hubDescs = new ArrayList<>();
+        Map<String, BitSet> byDesc = new HashMap<>();
+        BitSet any = new BitSet(n);
+        BitSet anyArray = new BitSet(n);
+        for (int s = 0; s < n; s++) {
+            if (s == unknown) continue;
+            Type type = siteType(s);
+            Set<String> keys = typeKeys(type);
+            if (keys == null) {
+                if (type != null && type.isArray()) anyArray.set(s);
+                else any.set(s);
+                continue;
+            }
+            for (String k : keys) byDesc.computeIfAbsent(k, x -> new BitSet(n)).set(s);
+        }
+        List<String> cellOwners = new ArrayList<>();
+        List<String> cellValues = new ArrayList<>();
+        List<int[]> writeTargets = new ArrayList<>();
+        List<String> writeNames = new ArrayList<>();
+        if (unknown >= 0 && unknown < n) {
+            for (FieldCell cell : graph.fieldCells(unknown)) {
+                PointsToSet pts = cell.get();
+                if (pts == null || pts.isEmpty()) continue;
+                String field = cell.field();
+                String owner;
+                String valueDesc;
+                if (PointsToGraph.ARRAY_ELEMENT_FIELD.equals(field)) {
+                    owner = null;
+                    valueDesc = OBJECT_DESC;
+                } else {
+                    int dot = field == null ? -1 : field.lastIndexOf('.');
+                    if (dot <= 0) continue;
+                    valueDesc = fieldDescriptorOf(field);
+                    if (nonReferenceDescriptor(valueDesc)) continue;
+                    owner = field.substring(0, dot);
+                }
+                BitSet targets = new BitSet();
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                    int id = pts.id(c);
+                    if (id >= 0 && id < n && id != unknown) targets.set(id);
+                }
+                cellOwners.add(owner);
+                cellValues.add(pts.containsUnknown() ? (valueDesc == null ? OBJECT_DESC : valueDesc) : null);
+                writeTargets.add(targets.stream().toArray());
+                writeNames.add("write via unknown " + field);
+            }
+        }
+        BitSet sources = new BitSet(n);
+        for (int s = 0; s < n; s++) {
+            if (s != unknown && (liveCells(s).length != 0 || captures.containsKey(s))) sources.set(s);
+        }
         int[][] extra = new int[n][];
         for (int s = sources.nextSetBit(0); s >= 0; s = sources.nextSetBit(s + 1)) {
             BitSet targets = new BitSet();
-            for (FieldCell cell : graph.fieldCells(s)) {
+            for (FieldCell cell : liveCells(s)) {
                 PointsToSet pts = cell.get();
                 if (pts == null || !pts.containsUnknown()) continue;
                 String desc = cellDescriptor(s, cell.field());
@@ -342,29 +402,20 @@ final class RefCountPlanner {
                     if (pts == null) continue;
                     for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                         int id = pts.id(c);
-                        if (id >= 0 && id < n) targets.set(id);
+                        if (id >= 0 && id < n && id != unknown) targets.set(id);
                     }
                 }
             }
             if (!targets.isEmpty()) extra[s] = targets.stream().toArray();
         }
-        Map<String, BitSet> byDesc = new HashMap<>();
-        BitSet any = new BitSet(n);
-        BitSet anyArray = new BitSet(n);
-        BitSet all = new BitSet(n);
-        for (int s = sources.nextSetBit(0); s >= 0; s = sources.nextSetBit(s + 1)) {
-            all.set(s);
-            Type type = siteType(s);
-            Set<String> keys = typeKeys(type);
-            if (keys == null) {
-                if (type != null && type.isArray()) anyArray.set(s);
-                else any.set(s);
-                continue;
-            }
-            for (String k : keys) byDesc.computeIfAbsent(k, x -> new BitSet(n)).set(s);
-        }
-        int[][] hubs = new int[hubDescs.size()][];
-        for (int j = 0; j < hubs.length; j++) {
+        BitSet all = (BitSet) sources.clone();
+        for (String v : cellValues) if (v != null) hub(v, hubDescs, ids);
+        int typedCount = hubDescs.size();
+        Map<String, List<Integer>> cellsByOwner = new HashMap<>();
+        for (int c = 0; c < cellOwners.size(); c++) cellsByOwner.computeIfAbsent(cellOwners.get(c), x -> new ArrayList<>()).add(c);
+        int[][] hubs = new int[typedCount + writeTargets.size()][];
+        List<String> hubNames = new ArrayList<>(hubDescs);
+        for (int j = 0; j < typedCount; j++) {
             String d = hubDescs.get(j);
             BitSet t;
             if (!hubOn.test(d)) {
@@ -373,14 +424,98 @@ final class RefCountPlanner {
                 t = all;
             } else {
                 t = (BitSet) any.clone();
+                t.and(all);
                 BitSet exact = byDesc.get(d);
-                if (exact != null) t.or(exact);
-                if (d.charAt(0) == '[' || d.equals(ARRAY_SUPERS[1]) || d.equals(ARRAY_SUPERS[2])) t.or(anyArray);
+                if (exact != null) {
+                    BitSet e = (BitSet) exact.clone();
+                    e.and(all);
+                    t.or(e);
+                }
+                if (d.charAt(0) == '[' || d.equals(ARRAY_SUPERS[1]) || d.equals(ARRAY_SUPERS[2])) {
+                    BitSet a = (BitSet) anyArray.clone();
+                    a.and(all);
+                    t.or(a);
+                }
+            }
+            if (hubOn.test(d)) {
+                t = (BitSet) t.clone();
+                for (var e : cellsByOwner.entrySet()) {
+                    if (!reachesField(d, e.getKey())) continue;
+                    for (int c : e.getValue()) {
+                        t.set(n + typedCount + c);
+                        if (cellValues.get(c) != null) t.set(n + ids.get(cellValues.get(c)));
+                    }
+                }
             }
             hubs[j] = t.stream().toArray();
             if (usage != null) usage.computeIfAbsent(d, x -> new int[2])[1] = hubs[j].length;
         }
-        return OwnershipGraph.siteComponents(graph, n, extra, hubs, scheduler);
+        for (int w = 0; w < writeTargets.size(); w++) {
+            hubs[typedCount + w] = writeTargets.get(w);
+            hubNames.add(writeNames.get(w));
+        }
+        lastExtra = extra;
+        lastHubs = hubs;
+        lastHubNames = hubNames;
+        return OwnershipGraph.siteComponents(this::liveCells, n, extra, hubs, unknown, scheduler);
+    }
+
+    private FieldCell[][] liveCells;
+    private final Map<String, Boolean> primitiveFields = new ConcurrentHashMap<>();
+
+    private FieldCell[] liveCells(int s) {
+        if (liveCells == null) liveCells = new FieldCell[AllocationSite.count() + 1][];
+        if (s >= liveCells.length) return alias.getGraph().fieldCells(s);
+        FieldCell[] cached = liveCells[s];
+        if (cached != null) return cached;
+        FieldCell[] cells = alias.getGraph().fieldCells(s);
+        Type type = siteType(s);
+        boolean empty = zeroLengthArray(s) || type != null && type.isArray() && type.getElementType() != null && type.getElementType().isPrimitive();
+        int k = 0;
+        FieldCell[] kept = new FieldCell[cells.length];
+        for (FieldCell cell : cells) {
+            String field = cell.field();
+            if (PointsToGraph.ARRAY_ELEMENT_FIELD.equals(field) ? empty : primitiveField(field)) continue;
+            kept[k++] = cell;
+        }
+        FieldCell[] out = k == cells.length ? cells : Arrays.copyOf(kept, k);
+        liveCells[s] = out;
+        return out;
+    }
+
+    private boolean primitiveField(String field) {
+        if (field == null) return false;
+        return primitiveFields.computeIfAbsent(field, x -> nonReferenceDescriptor(fieldDescriptorOf(x)));
+    }
+
+    private boolean zeroLengthArray(int s) {
+        AllocationSite site = AllocationSite.byId(s);
+        if (site == null || !(alias.getAllocationSiteToValue().get(site) instanceof Temporary t)) return false;
+        Instruction def = t.getDefiningInstruction();
+        if (def == null || def.getOpcode() != Opcode.NEW_ARRAY || def.getResult() != t || def.getOperands().isEmpty()) return false;
+        return def.getOperands().getFirst() instanceof Constant c && c.getValue() instanceof Number len && len.longValue() == 0;
+    }
+
+    private boolean reachesField(String desc, String owner) {
+        if (desc == null || desc.equals(OBJECT_DESC)) return true;
+        if (owner == null) return desc.charAt(0) == '[' || desc.equals(ARRAY_SUPERS[1]) || desc.equals(ARRAY_SUPERS[2]);
+        if (desc.charAt(0) != 'L' || !desc.endsWith(";")) return false;
+        String c = desc.substring(1, desc.length() - 1);
+        if (c.equals(owner)) return true;
+        ClassNode node = resolver.getClassNode(c);
+        ClassNode ownerNode = resolver.getClassNode(owner);
+        if (node == null || node.isInterface() || ownerNode == null || ownerNode.isInterface()) return true;
+        Set<String> up = supertypes(owner);
+        if (up == null || up.contains(c)) return true;
+        Set<String> down = supertypes(c);
+        return down == null || down.contains(owner);
+    }
+
+    private String fieldDescriptorOf(String field) {
+        int dot = field == null ? -1 : field.lastIndexOf('.');
+        if (dot <= 0) return null;
+        FieldNode f = resolver.getField(field.substring(0, dot), field.substring(dot + 1));
+        return f == null ? null : f.getDescriptor();
     }
 
     private static int hub(String desc, List<String> hubDescs, Map<String, Integer> ids) {
@@ -1708,6 +1843,89 @@ final class RefCountPlanner {
         }
         System.out.println("RefCount: " + cyclic.cardinality() + " cyclic allocation site(s) of " + n
             + ", " + marked + " of " + total + " allocation(s) tracked by the cycle collector");
+        explainCycles(n, cyclic);
+    }
+
+    private void explainCycles(int n, BitSet cyclic) {
+        String spec = System.getProperty("jnative.rc.explain");
+        if (spec == null || spec.isBlank() || lastExtra == null) return;
+        for (String cls : spec.split(",")) {
+            int sites = 0, shown = 0;
+            for (int s = cyclic.nextSetBit(0); s >= 0; s = cyclic.nextSetBit(s + 1)) {
+                Type t = siteType(s);
+                String name = t == null ? null : t.isArray() ? descriptorOf(t) : t.isReference() ? t.getClassName() : null;
+                if (!cls.trim().equals(name)) continue;
+                sites++;
+                if (shown++ < 4) {
+                    System.out.println("RcExplain: " + cls.trim() + " " + AllocationSite.byId(s) + " cycle: " + explainCycle(s, n));
+                }
+            }
+            System.out.println("RcExplain: " + cls.trim() + ": " + sites + " cyclic site(s)");
+        }
+    }
+
+    private String explainCycle(int start, int n) {
+        PointsToGraph graph = alias.getGraph();
+        int unknown = AllocationSite.UNKNOWN.getId();
+        Map<Integer, Integer> prev = new HashMap<>();
+        Map<Integer, String> how = new HashMap<>();
+        ArrayDeque<Integer> work = new ArrayDeque<>();
+        work.add(start);
+        prev.put(start, -1);
+        int back = -1;
+        String backHow = null;
+        while (!work.isEmpty() && back < 0) {
+            int u = work.poll();
+            List<Integer> next = new ArrayList<>();
+            List<String> labels = new ArrayList<>();
+            if (u < n) {
+                if (u != unknown) {
+                    for (FieldCell cell : liveCells(u)) {
+                        PointsToSet pts = cell.get();
+                        if (pts == null) continue;
+                        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                            int id = pts.id(c);
+                            if (id >= 0 && id < n && id != unknown) {
+                                next.add(id);
+                                labels.add("." + cell.field());
+                            }
+                        }
+                    }
+                }
+                if (lastExtra[u] != null) {
+                    for (int x : lastExtra[u]) {
+                        next.add(x);
+                        labels.add(x < n ? " capture" : " " + lastHubNames.get(x - n) + (x - n < lastHubNames.size() && !lastHubNames.get(x - n).startsWith("write") ? " (cell with UNKNOWN)" : ""));
+                    }
+                }
+            } else {
+                for (int m : lastHubs[u - n]) {
+                    next.add(m);
+                    labels.add(" member of " + lastHubNames.get(u - n));
+                }
+            }
+            for (int i = 0; i < next.size(); i++) {
+                int v = next.get(i);
+                if (v == start) {
+                    back = u;
+                    backHow = labels.get(i);
+                    break;
+                }
+                if (prev.containsKey(v)) continue;
+                prev.put(v, u);
+                how.put(v, labels.get(i));
+                work.add(v);
+            }
+        }
+        if (back < 0) return "no path found";
+        List<String> steps = new ArrayList<>();
+        steps.add(backHow + " -> back to start");
+        for (int v = back; v != start; v = prev.get(v)) {
+            String node = v < n ? AllocationSite.byId(v).toString() : "<" + lastHubNames.get(v - n) + ">";
+            steps.add(how.get(v) + " -> " + node);
+        }
+        Collections.reverse(steps);
+        return String.join(" ; ", steps);
     }
 
     private void trackCyclicArrays(int n) {
