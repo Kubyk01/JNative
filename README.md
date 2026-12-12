@@ -37,7 +37,7 @@ JNative operates on JVM bytecode and can target code produced by:
 
 ## Prerequisites
 
-- **JDK 17+** to run the JNative CLI.
+- **JDK 21+** to run the JNative CLI.
 - **Clang** (primary) or **GCC** (fallback) to compile the C runtime and LLVM IR.
 
 ## Supported Target Platforms

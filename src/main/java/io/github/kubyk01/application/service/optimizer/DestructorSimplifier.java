@@ -236,8 +236,7 @@ public class DestructorSimplifier {
         entry.setTerminator(new ReturnTerminator(null));
         List<BasicBlock> toRemove = new ArrayList<>(func.getBlocks());
         toRemove.remove(entry);
-        List<? extends BasicBlock> jnLoop7 = toRemove;
-        for (BasicBlock block : jnLoop7) {
+        for (BasicBlock block : toRemove) {
             func.getBlocks().remove(block);
         }
         log.debug("Simplified destructor: {}", func.getName());
@@ -520,8 +519,7 @@ public class DestructorSimplifier {
         int before = countInlineableCallSites();
 
         List<Function> allFuncs = new ArrayList<>(module.getFunctions());
-        List<? extends Function> jnLoop10 = allFuncs;
-        for (Function func : jnLoop10) {
+        for (Function func : allFuncs) {
             if (func.getEntryBlock() == null) continue;
             inlineInFunction(func);
         }
@@ -663,8 +661,7 @@ public class DestructorSimplifier {
     private boolean isInsideTryRange(Function func, BasicBlock block) {
         List<TryCatchRange> ranges = func.getTryCatchRanges();
         if (ranges == null || ranges.isEmpty()) return false;
-        List<? extends TryCatchRange> jnLoop12 = ranges;
-        for (TryCatchRange range : jnLoop12) {
+        for (TryCatchRange range : ranges) {
             List<BasicBlock> body = range.body;
             if (body == null) {
                 // Body was not precomputed for this range; the emitter
@@ -864,8 +861,7 @@ public class DestructorSimplifier {
 
         ownerCheck.setTerminator(new CondBranchTerminator(stillSharedRes, tail, doFree));
 
-        List<? extends String> jnLoop15 = fields;
-        for (String fieldName : jnLoop15) {
+        for (String fieldName : fields) {
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(obj);
             getField.addOperand(new Constant(
