@@ -179,15 +179,19 @@ public class DestructorInserter {
         }
         LlvmUtil.parallelMapOrdered(new ArrayList<>(byFunction.values()), scheduler, pending -> {
             Set<AllocationSite> shallowFreed = new HashSet<>();
+            Set<DestructionPoint> shallowPlaced = new HashSet<>();
+            Map<DestructionPoint, Function> placed = new HashMap<>();
             for (int jnIdx3 = 0; jnIdx3 < pending.size(); jnIdx3++) {
                 PendingDestructor p = ((List<? extends PendingDestructor>) pending).get(jnIdx3);
                 DestructionPoint dp = p.point();
                 if (p.dtor() != null || !isLiveReference(dp.getObjectRef())) continue;
                 if (!objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) continue;
+                if (shallowPlaced.contains(dp)) continue;
                 Set<AllocationSite> pts = aliasResult.getPointsTo(dp.getObjectRef()).getSites();
                 if (insertShallowFree(dp, lifetimeResult.getFrameSites().contains(p.site())
-                        ? "__jnative_free_container_storage" : "__jnative_free_container") && pts.size() == 1) {
-                    shallowFreed.addAll(pts);
+                        ? "__jnative_free_container_storage" : "__jnative_free_container")) {
+                    shallowPlaced.add(dp);
+                    if (pts.size() == 1) shallowFreed.addAll(pts);
                 }
             }
             for (int jnIdx3 = 0; jnIdx3 < pending.size(); jnIdx3++) {
@@ -195,10 +199,21 @@ public class DestructorInserter {
                 DestructionPoint dp = p.point();
                 if (p.dtor() == null || shallowFreed.contains(p.site()) || !isLiveReference(dp.getObjectRef())) continue;
                 if (!objectRefAvailableAt(dp.getObjectRef(), dp.getBlock())) continue;
+                if (shallowPlaced.contains(dp)) continue;
+                Function prior = placed.get(dp);
+                if (prior != null) {
+                    if (prior != p.dtor()) mixedDestructionPoints.incrementAndGet();
+                    continue;
+                }
+                int before = dp.getBlock().getInstructions().size();
                 insertDestructorCall(p.site(), dp, p.dtor());
+                if (dp.getBlock().getInstructions().size() != before) placed.put(dp, p.dtor());
             }
             return null;
         });
+        if (mixedDestructionPoints.get() > 0) {
+            System.out.println("DestructorInserter: " + mixedDestructionPoints.get() + " destruction point(s) shared by sites with different destructors");
+        }
         containerBorrows = new ContainerArrayBorrows(module, resolver, aliasResult, escapeResult, scheduler);
         containerBorrows.compute();
         Set<String> ownedArrayFields = new HashSet<>();
@@ -220,6 +235,7 @@ public class DestructorInserter {
     }
 
     private record PendingDestructor(AllocationSite site, DestructionPoint point, Function dtor) {}
+    private final java.util.concurrent.atomic.AtomicInteger mixedDestructionPoints = new java.util.concurrent.atomic.AtomicInteger();
 
     /**
      * Adds a freshly created destructor to the module. When another thread
