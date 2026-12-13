@@ -35,6 +35,7 @@ import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.io.IOException;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -195,16 +196,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
 
         String structDefs   = globalEmitter.generateStructDefinitions();
         Map<String, GlobalDecl> knownGlobals = new HashMap<>();
-        List<Path> globalSpools = new ArrayList<>();
-        List<? extends java.util.function.Supplier<String>> jnLoop1 = globalEmitter.globalDefinitionParts();
-        for (java.util.function.Supplier<String> part : jnLoop1) {
-            String text = part.get();
-            knownGlobals.putAll(parseGlobalDecls(text));
-            Path spool = spoolDir.resolve(".globals" + globalSpools.size());
-            try (java.io.Writer w = openSpool(spool)) {
-                w.write(text);
-            }
-            globalSpools.add(spool);
+        Map<String, String> globalFunctionDecls = new HashMap<>();
+        List<AssemblyUnit> globalUnits = new ArrayList<>();
+        int partIndex = 0;
+        for (var part : globalEmitter.globalDefinitionParts()) {
+            spoolGlobalUnits(part.get(), spoolDir, partIndex++, globalUnits, knownGlobals, globalFunctionDecls);
         }
         // The lambda struct text and the reflection ABI types take part in the
         // per-file prelude filtering, so they are materialised once here.
@@ -222,6 +218,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         preludeDefs.putAll(parseSingleLineDefinitions(extraStructsText));
         preludeDefs.putAll(parseSingleLineDefinitions(structDefs));
         preludeDefs.putAll(parseSingleLineDefinitions(LlvmRuntime.getDeclarations()));
+        globalFunctionDecls.keySet().removeIf(name -> preludeDefs.containsKey("@" + name));
         RegionSet preludeKeys = new RegionSet(preludeDefs.size());
         for (String k : preludeDefs.keySet()) preludeKeys.add(k);
 
@@ -389,22 +386,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
 
         List<AssemblyUnit> assemblies = new ArrayList<>();
         assemblies.add(new AssemblyUnit("_module.ll", moduleTail, null));
-        for (int gi = 0; gi < globalSpools.size(); gi++) {
-            assemblies.add(new AssemblyUnit("_globals" + gi + ".ll", null, globalSpools.get(gi)));
-        }
+        assemblies.addAll(globalUnits);
         moduleTail = null;
 
         try {
+            for (var iterator = assemblies.iterator(); iterator.hasNext();) {
+                AssemblyUnit unit = iterator.next();
+                if (unit.spool() != null && Files.size(unit.spool()) > GLOBAL_UNIT_CHARS) {
+                    writeAssemblyUnit(outputDir, unit, knownGlobals, globalFunctionDecls, preludeDefs, preludeKeys);
+                    iterator.remove();
+                }
+            }
             LlvmUtil.parallelMapOrdered(assemblies, scheduler, unit -> {
                 try {
-                    String body = unit.body() != null ? unit.body() : readSpool(unit.spool());
-                    if (unit.spool() != null) Files.deleteIfExists(unit.spool());
-                    String externs = buildExterns(body, knownGlobals, module);
-                    String[] wrapped = wrapNativeCalls(body, externs);
-                    body = wrapped[0];
-                    externs = wrapped[1];
-                    String prelude = buildFilteredPrelude(body, externs, preludeDefs, preludeKeys);
-                    writeLl(outputDir.resolve(unit.name()), prelude, externs, body);
+                    writeAssemblyUnit(outputDir, unit, knownGlobals, globalFunctionDecls, preludeDefs, preludeKeys);
                     return unit.name();
                 } catch (IOException e) {
                     throw new java.io.UncheckedIOException(e);
@@ -431,7 +426,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());
-                String externs = buildExterns(body, knownGlobals, module);
+                String externs = buildExterns(body, knownGlobals, Map.of(), module);
                 String[] wrapped = wrapNativeCalls(body, externs);
                 body = wrapped[0];
                 externs = wrapped[1];
@@ -455,12 +450,107 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private static final int MAX_EMIT_BATCH = 4096;
     private static final int INITIAL_EMIT_BATCH = 256;
     private static final long TARGET_EMIT_BATCH_BYTES = 32L * 1024 * 1024;
+    private static final int GLOBAL_UNIT_CHARS = 8 * 1024 * 1024;
 
     private record ClassUnit(String name, List<Path> bodies) {}
 
     private record AssemblyUnit(String name, String body, Path spool) {}
 
     private record OwnerGroup(int start, int end, Path spool) {}
+
+    private void writeAssemblyUnit(Path outputDir, AssemblyUnit unit, Map<String, GlobalDecl> globals,
+                                   Map<String, String> functions, Map<String, String> preludeDefs,
+                                   RegionSet preludeKeys) throws IOException {
+        String body = unit.spool() == null ? unit.body() : readSpool(unit.spool());
+        String externs = buildExterns(body, globals, unit.spool() == null ? Map.of() : functions, module);
+        String[] wrapped = wrapNativeCalls(body, externs);
+        String prelude = buildFilteredPrelude(wrapped[0], wrapped[1], preludeDefs, preludeKeys);
+        writeLl(outputDir.resolve(unit.name()), prelude, wrapped[1], wrapped[0]);
+        if (unit.spool() != null) Files.deleteIfExists(unit.spool());
+    }
+
+    /**
+     * Keeps a complete definition together. Each unit later receives declarations
+     * for the definitions it references, including those from the same original part.
+     */
+    private static void spoolGlobalUnits(String text, Path spoolDir, int partIndex,
+                                         List<AssemblyUnit> units, Map<String, GlobalDecl> globals,
+                                         Map<String, String> functions) throws IOException {
+        int shardIndex = 0;
+        int shardChars = 0;
+        Writer writer = null;
+        try {
+            for (int start = 0; start < text.length();) {
+                int lineEnd = text.indexOf('\n', start);
+                if (lineEnd < 0) lineEnd = text.length();
+                int next = Math.min(lineEnd + 1, text.length());
+                int localLinkage = -1;
+                int linkageEnd = -1;
+
+                if (text.charAt(start) == '@') {
+                    GlobalDefinition definition = readGlobalDefinition(text, start, lineEnd);
+                    if (definition == null) {
+                        throw new IOException("Invalid global definition in part " + partIndex);
+                    }
+                    globals.put(definition.name(), definition.declaration());
+                    next = definition.end();
+                    localLinkage = definition.localLinkage();
+                    linkageEnd = definition.linkageEnd();
+                } else if (text.startsWith("declare ", start) || text.startsWith("define ", start)) {
+                    boolean defined = text.startsWith("define ", start);
+                    String header = text.substring(start, lineEnd);
+                    int at = header.indexOf('@');
+                    int paren = header.indexOf('(', at);
+                    int openingBrace = header.lastIndexOf('{');
+                    if (at < 0 || paren <= at || (defined && openingBrace <= paren)) {
+                        throw new IOException("Invalid function header in globals part " + partIndex);
+                    }
+                    String declaration = defined
+                        ? "declare " + header.substring("define ".length(), openingBrace).stripTrailing()
+                        : header;
+                    functions.putIfAbsent(header.substring(at + 1, paren), declaration);
+                    if (!defined) {
+                        // Reinsert declarations only in the units that reference them.
+                        start = next;
+                        continue;
+                    }
+                    next = skipInitializer(text, start + openingBrace, text.length());
+                } else if (text.charAt(start) == ';' || text.substring(start, lineEnd).isBlank()) {
+                    start = next;
+                    continue;
+                } else {
+                    throw new IOException("Unexpected top-level IR in globals part " + partIndex
+                        + " at character " + start);
+                }
+
+                int size = next - start;
+                if (writer == null || size > GLOBAL_UNIT_CHARS - shardChars) {
+                    if (writer != null) {
+                        writer.close();
+                        writer = null;
+                    }
+                    String name = "_globals" + partIndex + "_" + shardIndex++;
+                    Path spool = spoolDir.resolve(name + ".body");
+                    writer = Files.newBufferedWriter(spool, StandardCharsets.UTF_8);
+                    units.add(new AssemblyUnit(name + ".ll", null, spool));
+                    shardChars = 0;
+                }
+
+                if (localLinkage >= 0) {
+                    // This symbol can now be referenced from another unit in the same executable.
+                    writer.write(text, start, localLinkage - start);
+                    writer.write("hidden");
+                    writer.write(text, linkageEnd, next - linkageEnd);
+                } else {
+                    writer.write(text, start, size);
+                }
+                shardChars += size;
+                start = next;
+            }
+        } finally {
+            if (writer != null) writer.close();
+        }
+    }
 
     private static IOException unwrapIOException(RuntimeException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
@@ -718,71 +808,62 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         }
     }
 
-    /**
-     * Parses the textual form our own global emitter produces, mapping each
-     * top-level symbol to its LLVM type and whether it is a {@code constant}.
-     * Only the type string and the const flag are retained; the initializer
-     * is discarded, because the initializer is only ever needed in
-     * {@code _module.ll} which contains the full definitions.
-     *
-     * <p>A single {@code src} string carrying all sources (global defs,
-     * lambda vtables, deferred strings) is parsed in one pass. The parser is
-     * robust to multi-line initializers: after the type token the remainder
-     * of the definition — a brace/bracket-balanced initializer possibly
-     * spanning several lines — is skipped as a unit.</p>
-     *
-     * <p>Symbols emitted with {@code private}/{@code internal} linkage are
-     * skipped: they are file-local to {@code _module.ll} and must not be
-     * referenced from per-class files. Everything else is retained —
-     * {@code @.str.*} constants carry the default (external) linkage and the
-     * remaining globals are {@code linkonce_odr}, so both are visible across
-     * modules; per-class files reach them through a bare {@code external}
-     * declaration.</p>
-     */
+    private record GlobalDefinition(String name, GlobalDecl declaration, int end,
+                                    int localLinkage, int linkageEnd) {}
+
+    /** Indexes the globals that can be referenced from another translation unit. */
     private static Map<String, GlobalDecl> parseGlobalDecls(String src) {
         Map<String, GlobalDecl> out = new HashMap<>();
-        int i = 0, n = src.length();
-        while (i < n) {
-            // Find the start of a definition line: '@' at column 0.
-            if (src.charAt(i) != '@') {
-                int lineEnd = src.indexOf('\n', i);
-                if (lineEnd < 0) break;
-                i = lineEnd + 1;
-                continue;
-            }
-            int eq = src.indexOf('=', i);
+        for (int i = 0; i < src.length();) {
             int lineEnd = src.indexOf('\n', i);
-            if (eq < 0) break;
-            if (lineEnd >= 0 && lineEnd < eq) {   // '@' not followed by '='
-                i = lineEnd + 1;
+            if (lineEnd < 0) lineEnd = src.length();
+            GlobalDefinition definition = src.charAt(i) == '@'
+                ? readGlobalDefinition(src, i, lineEnd) : null;
+            if (definition == null) {
+                i = lineEnd < src.length() ? lineEnd + 1 : lineEnd;
                 continue;
             }
-
-            String name = src.substring(i, eq).trim();
-            int j = eq + 1;
-            int limit = lineEnd >= 0 ? lineEnd : n;
-            while (j < limit && Character.isWhitespace(src.charAt(j))) j++;
-
-            boolean isConst = false;
-            boolean isPrivate = false;
-            while (j < limit) {
-                int k = matchLinkageKeyword(src, j, limit);
-                if (k < 0) break;
-                String kw = src.substring(j, k);
-                if (kw.equals("private") || kw.equals("internal")) isPrivate = true;
-                if (kw.equals("constant")) isConst = true;
-                j = k;
-                while (j < limit && Character.isWhitespace(src.charAt(j))) j++;
+            if (definition.localLinkage() < 0) {
+                out.put(definition.name(), definition.declaration());
             }
-            int typeEnd = scanTypeToken(src, j, limit);
-            if (typeEnd > j && !isPrivate && !name.isEmpty()) {
-                out.put(name.substring(1),                       // strip '@'
-                    new GlobalDecl(src.substring(j, typeEnd).intern(), isConst));
-            }
-            i = skipInitializer(src, Math.max(typeEnd, j), n);
+            i = definition.end();
         }
         return out;
     }
+
+    private static GlobalDefinition readGlobalDefinition(String src, int start, int lineEnd) {
+        int eq = src.indexOf('=', start, lineEnd);
+        if (eq <= start + 1) return null;
+        int typeStart = eq + 1;
+        while (typeStart < lineEnd && Character.isWhitespace(src.charAt(typeStart))) typeStart++;
+        int localLinkage = -1;
+        int linkageEnd = -1;
+        boolean constant = false;
+        while (typeStart < lineEnd) {
+            int end = matchLinkageKeyword(src, typeStart, lineEnd);
+            if (end < 0) break;
+            String keyword = src.substring(typeStart, end);
+            if (keyword.equals("private") || keyword.equals("internal")) {
+                localLinkage = typeStart;
+                linkageEnd = end;
+            }
+            if (keyword.equals("constant")) constant = true;
+            typeStart = end;
+            while (typeStart < lineEnd && Character.isWhitespace(src.charAt(typeStart))) typeStart++;
+        }
+        int typeEnd = scanTypeToken(src, typeStart, lineEnd);
+        if (typeEnd <= typeStart) return null;
+        return new GlobalDefinition(src.substring(start + 1, eq).stripTrailing(),
+            new GlobalDecl(src.substring(typeStart, typeEnd).intern(), constant),
+            skipInitializer(src, typeEnd, src.length()), localLinkage, linkageEnd);
+    }
+
+    private static final String[] LLVM_GLOBAL_MODIFIERS = {
+        "private", "internal", "linkonce_odr", "weak_odr", "linkonce", "weak", "external",
+        "common", "appending", "extern_weak", "dllimport", "dllexport", "thread_local",
+        "hidden", "protected", "dso_local", "dso_preemptable",
+        "unnamed_addr", "local_unnamed_addr", "constant", "global"
+    };
 
     /**
      * Matches one LLVM linkage/precedence keyword at offset {@code i} and
@@ -790,11 +871,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
      * keyword. Never scans past {@code limit}.
      */
     private static int matchLinkageKeyword(String s, int i, int limit) {
-        String[] kws = {"private","internal","linkonce_odr","weak_odr",
-                        "linkonce","weak","external","common","appending",
-                        "extern_weak","dllimport","dllexport","thread_local",
-                        "unnamed_addr","local_unnamed_addr","constant","global"};
-        for (String kw : kws) {
+        for (String kw : LLVM_GLOBAL_MODIFIERS) {
             int after = i + kw.length();
             if (after > limit || after > s.length()) continue;
             if (!s.regionMatches(i, kw, 0, kw.length())) continue;
@@ -882,9 +959,14 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             } else {
                 if (c == '"') {
                     inString = true;
-                } else if (c == '{' || c == '[') {
+                } else if (c == ';') {
+                    int lineEnd = s.indexOf('\n', i);
+                    if (lineEnd < 0) return n;
+                    if (depth == 0) return lineEnd + 1;
+                    i = lineEnd;
+                } else if (c == '{' || c == '[' || c == '(') {
                     depth++;
-                } else if (c == '}' || c == ']') {
+                } else if (c == '}' || c == ']' || c == ')') {
                     depth--;
                 } else if (c == '\n' && depth == 0) {
                     return i + 1;
@@ -900,7 +982,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
      *
      * <ul>
      *   <li>an {@code external} global/constant declaration for each name
-     *       that maps to a known global defined in {@code _module.ll},</li>
+     *       that maps to a known global defined in another unit,</li>
      *   <li>a {@code declare} line for each referenced function the current
      *       file does not define ({@code module.getFunction(name)}).</li>
      * </ul>
@@ -938,6 +1020,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
      */
     private String buildExterns(String bodyContent,
                                 Map<String, GlobalDecl> knownGlobals,
+                                Map<String, String> knownFunctionDecls,
                                 Module module) {
         List<String> used = collectUsedSymbols(bodyContent);
         Set<String> definedHere = collectLocalDefinitions(bodyContent);
@@ -964,6 +1047,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     sb.append("@").append(name).append(" = external global ")
                       .append(d.type).append("\n");
                 }
+                continue;
+            }
+            String declaration = knownFunctionDecls.get(name);
+            if (declaration != null) {
+                sb.append(declaration).append('\n');
                 continue;
             }
             Function func = module.getFunction(name);

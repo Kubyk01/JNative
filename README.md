@@ -23,8 +23,8 @@ No JVM. No GC pauses. No runtime interpreter overhead.
 5. **Initialization scheduling** — Topologically sorts `<clinit>` bodies and `System.initPhase1/2/3` according to field-writer-before-reader dependencies. Cyclic groups use lazy-triggered initialization; independent groups at the same level can initialize in parallel at startup.
 6. **Destructor insertion** — Inserts destructor calls at each allocation's last use. For heap-escaped sites, pairs cleanup with nulling the containing field so later overwrite instrumentation does not double-free.
 7. **Optimizations** — Performs scalar replacement of stack-escaping objects, dead-destructor elimination, and destructor inlining while preserving cycle safety through `__jnative_free`'s static-range check and shutdown guard.
-8. **LLVM IR generation** — Groups class bodies into LLVM translation units with a default body-size limit of 1 MiB; a larger class stays in its own unit. Shared globals, resources, `main`, and the initializer driver use separate units. Files include only the type definitions, externs, and function declarations they reference.
-9. **Native compile and link** — Compiles C and LLVM IR translation units in parallel, scheduling larger sources first. Optimized builds use ThinLTO bitcode and link with `clang -flto=thin -fuse-ld=lld` and parallel ThinLTO backends.
+8. **LLVM IR generation** — Groups class bodies with a default limit of 1 MiB and global definitions with a target of 8 MiB per unit before declarations are added. Each global definition stays intact so runtime tables retain their layout. Files include only the type definitions, externs, and function declarations they reference.
+9. **Native compile and link** — Compiles C and LLVM IR translation units in parallel, scheduling larger sources first. With ThinLTO enabled, C and LLVM IR units produce bitcode and link with `clang -flto=thin -fuse-ld=lld`.
 
 ## Supported Languages
 
@@ -166,11 +166,11 @@ Generated IR goes in `target/generated-jnative`, relative to the current working
 | `--target` | LLVM target triple; auto-detected from the build host if omitted. |
 | `--data-layout` | Override the data layout derived from `--target`. |
 
-Linker parallelism follows `--cores` (or `Runtime.availableProcessors()` when `--cores` is `0`); the build prints the selected worker count before linking. Keep `--cores` low if the linker runs out of memory on large LTO builds.
+The `--cores` value sets the linker thread count and, with LTO enabled, the number of LTO backend jobs. With `--cores=0`, JNative uses `Runtime.availableProcessors()`. The build prints the selected worker count before linking.
 
 ThinLTO links use a persistent LLD cache. By default, its root is `target/generated-jnative/.jnative-thinlto-cache`, which JNative preserves while clearing generated output. The root contains separate entries for each target triple and compiler identity. Set the JVM property `-Djnative.thinLtoCacheDir=<path>` before `-jar` to choose another cache root. LLD prunes the cache on links using `cache_size=25%` by default; set `-Djnative.thinLtoCachePolicy=<policy>` to use another [LLD cache policy](https://clang.llvm.org/docs/ThinLTO.html#cache-pruning). These settings apply to ThinLTO links only.
 
-For Windows MSVC targets, JNative passes the worker count directly to `lld-link` through `/threads:N` and `/opt:lldltojobs=N`, and the LTO optimization level through `/opt:lldlto=N`. This avoids relying on Clang to forward `-flto-jobs` or `-O` to the MSVC linker; see [LLVM's ThinLTO parallelism documentation](https://clang.llvm.org/docs/ThinLTO.html#controlling-backend-parallelism). Java's `-Xmx` limits the JNative JVM heap; it does not set the separate LLVM linker's memory budget.
+For Windows MSVC targets, JNative passes the worker count directly to `lld-link` through `/threads:N` and `/opt:lldltojobs=N`, and the LTO optimization level through `/opt:lldlto=N`. This avoids relying on Clang to forward `-flto-jobs` or `-O` to the MSVC linker; see [LLVM's ThinLTO parallelism documentation](https://clang.llvm.org/docs/ThinLTO.html#controlling-backend-parallelism).
 
 ## What Works
 
@@ -222,7 +222,7 @@ JNative uses static escape and lifetime analysis to classify each allocation sit
 
 ```bash
 mvn clean package
-java -jar target/JNative-0.1.jar ...
+java -jar target/JNative-0.0.1.jar ...
 ```
 
 ## License
