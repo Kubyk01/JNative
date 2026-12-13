@@ -120,7 +120,9 @@ mvn package
 
 The plugin reads the project JAR built at `target/<finalName>.jar` and writes the native executable next to it. All options from the table below are available as configuration elements (`<entryClass>`, `<outputFile>`, `<optimizationLevel>`, `<target>`, ...) or as `-Djnative.*` properties, for example `-Djnative.optimization-level=3`.
 
-To use JNative without Maven, download `JNative-0.1.jar` from the [releases](https://github.com/Kubyk01/JNative/releases) and run the CLI as shown in [Usage](#usage).
+The analysis runs in a separate JVM sized to 70% of the memory available to the JVM by default (`-XX:MaxRAMPercentage=70`). Override the percentage with `<ramPercent>` (`-Djnative.ram-percent=50`) or pin a fixed heap in gigabytes with `<ramGb>` (`-Djnative.ram-gb=8`); `ramGb` takes precedence. The limit is the JVM heap, so the JVM must be started with container support (the default) for the percentage to follow a container limit.
+
+To use JNative without Maven, download `JNative-0.0.1.jar` from the [releases](https://github.com/Kubyk01/JNative/releases) and run the CLI as shown in [Usage](#usage).
 
 ## Commands
 
