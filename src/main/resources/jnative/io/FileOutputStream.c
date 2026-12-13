@@ -71,12 +71,9 @@
  *   this     + 8 -> FileDescriptor object pointer
  *   fd_obj   + 8 -> raw kernel file descriptor (int32_t)
  */
-#define FOS_FD_OFFSET     8
-#define FOS_PATH_OFFSET   16
-#define FOS_APPEND_OFFSET 24
 
 static inline void* fos_fd_object(void* this_fos) {
-    return *(void**)((char*)this_fos + FOS_FD_OFFSET);
+    return JN_FIELD_REF(this_fos, JN_OFF(FileOutputStream_fd));
 }
 
 static inline int32_t fos_raw_fd(void* this_fos) {

@@ -222,7 +222,7 @@ static void net_sockaddr_from_inetaddress(void* ia, int32_t port, int prefer_ipv
 {
     if (ia == NULL) __jnative_throw_null_pointer_exception();
     int is6 = &vtable_java_net_Inet6Address != NULL
-        && *(void**)ia == (void*)&vtable_java_net_Inet6Address;
+        && jn_obj_class(ia) == (void*)&vtable_java_net_Inet6Address;
     void* bytes = NULL;
     if (is6) {
         if (fn_java_net_Inet6Address_getAddress____B != NULL)
@@ -498,11 +498,10 @@ int32_t __jnative_fn_sun_nio_ch_Net_accept__Ljava_io_FileDescriptor_Ljava_io_Fil
     net_set_fdval(new_fdo, (int32_t)(intptr_t)new_s);
 
     if (isaa_array != NULL) {
-        void** slots = (void**)((char*)isaa_array + JAVA_ARR_HDR);
-        void* old_isa = slots[0];
+        void* old_isa = jn_arr_get(isaa_array, 0);
         void* new_isa = net_make_socket_address(&ss);
         __jnative_rc_inc(new_isa);
-        slots[0] = new_isa;
+        jn_arr_put(isaa_array, 0, new_isa);
         __jnative_rc_dec(old_isa);
     }
     return 1;
@@ -667,11 +666,10 @@ int32_t __jnative_fn_sun_nio_ch_Net_recvFrom__Ljava_io_FileDescriptor_JILjava_ne
 #endif
 
     if (isaa_array != NULL) {
-        void** slots = (void**)((char*)isaa_array + JAVA_ARR_HDR);
-        void* old_isa = slots[0];
+        void* old_isa = jn_arr_get(isaa_array, 0);
         void* new_isa = net_make_socket_address(&ss);
         __jnative_rc_inc(new_isa);
-        slots[0] = new_isa;
+        jn_arr_put(isaa_array, 0, new_isa);
         __jnative_rc_dec(old_isa);
     }
     return (int32_t)n;

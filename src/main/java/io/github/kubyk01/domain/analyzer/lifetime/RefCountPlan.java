@@ -12,12 +12,17 @@ import java.util.Set;
 public final class RefCountPlan {
 
     public static final String COUNT_FIELD = "$jnrc";
+    public static final String ARB_FIELD = "$jnarb";
 
     private final Set<String> countedClasses = new LinkedHashSet<>();
     private final Set<String> countDeclarers = new HashSet<>();
     private final Map<String, Set<String>> countedFields = new HashMap<>();
     private final Set<String> countedArrayTypes = new HashSet<>();
     private final Set<String> cyclicClasses = new HashSet<>();
+    private final Set<String> weakFields = new HashSet<>();
+    private final Set<String> acyclicFields = new HashSet<>();
+    private final Set<String> trackedArrays = new HashSet<>();
+    private final Set<String> trackedSupertypes = new HashSet<>();
     private final Map<String, Set<String>> ownedArrayFields = new java.util.concurrent.ConcurrentHashMap<>();
 
     public boolean isCounted(String className) {
@@ -26,6 +31,18 @@ public final class RefCountPlan {
 
     public boolean declaresCount(String className) {
         return countDeclarers.contains(className);
+    }
+
+    public static String arrayDescriptorOf(io.github.kubyk01.domain.ir.Type t) {
+        if (t == null || !t.isArray()) return null;
+        io.github.kubyk01.domain.ir.Type e = t.getElementType();
+        if (e == null) return null;
+        if (e.isArray()) {
+            String inner = arrayDescriptorOf(e);
+            return inner == null ? null : "[" + inner;
+        }
+        if (e.isReference() && e.getClassName() != null) return "[L" + e.getClassName() + ";";
+        return null;
     }
 
     public static String symbolName(String name) {

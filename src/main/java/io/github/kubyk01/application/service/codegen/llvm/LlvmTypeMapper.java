@@ -45,6 +45,11 @@ public class LlvmTypeMapper {
         return "i8*";
     }
 
+    public static String toHeapType(Type type) {
+        String t = toLlvmType(type);
+        return "i8*".equals(t) ? "i32" : t;
+    }
+
     public static Type toCAbiType(Type type) {
         if (type == Type.BOOLEAN || type == Type.BYTE || type == Type.SHORT || type == Type.CHAR) return Type.INT;
         return type;

@@ -74,14 +74,14 @@ public class LlvmGlobalEmitter {
     private record ReflectionParameterData(String pointer, int count) {
     }
 
-    public static final int OBJECT_HEADER_SIZE = 8;
+    public static final int OBJECT_HEADER_SIZE = JNativeLayout.OBJECT_HEADER_SIZE;
 
     /**
      * First byte offset of the reserved tail of {@code struct
      * ReflectionClass}. Fields of {@code java.lang.Class} that the
      * emitter has not enumerated land here.
      */
-    private static final int CLASS_RESERVED_OFFSET_START = 160;
+    private static final int CLASS_RESERVED_OFFSET_START = JNativeLayout.JN_CLASS_OFF_RESERVED;
 
     /**
      * Authoritative mapping from {@code java.lang.Class} instance-field names to
@@ -128,30 +128,22 @@ public class LlvmGlobalEmitter {
         // each 8 bytes). An unknown java.lang.Class field falls back to
         // CLASS_RESERVED_OFFSET_START; see getFieldOffset().
         // Map                   | null
-        JAVA_LANG_CLASS_FIELD_OFFSETS = Map.ofEntries(Map.entry("name", 8),   // Java String | null
-            Map.entry("superclass", 16),   // %ReflectionClass*
-            Map.entry("interfaces", 24),   // %ReflectionClass**
-            Map.entry("methods", 32),   // C-only, Java code never reads it
-            Map.entry("fields", 40),   // C-only
-            Map.entry("constructors", 48),   // C-only
-            Map.entry("modifiers", 56),   // i32
-            Map.entry("objectSize", 60),   // i32
-            Map.entry("cname", 64),   // const char*
-            // Named tail slots. All are emitted as `i8* null` in every
-            // @refclass_* constant except `module`, which points at the shared
-            // unnamed-module singleton. See the class-level javadoc on
-            // ReflectionClass in jnative_runtime.h for the full rationale.
-            Map.entry("classLoader", 72),   // java/lang/ClassLoader | null
-            Map.entry("module", 80),   // java/lang/Module      | @jnative_unnamed_module
-            Map.entry("componentType", 88),   // java/lang/Class       | null
-            Map.entry("packageName", 96),   // java/lang/String      | null
-            Map.entry("enumConstants", 104),   // Object[]              | null
-            Map.entry("annotationData", 112),   // Map                   | null
-            Map.entry("genericInfo", 120),   // Object                | null
-            Map.entry("reflectionData", 128),   // SoftReference         | null
-            Map.entry("classValueMap", 136),   // ClassValue            | null
-            Map.entry("enumConstantDirectory", 144),
-            Map.entry("primitive", 152));
+        JAVA_LANG_CLASS_FIELD_OFFSETS = Map.ofEntries(
+            Map.entry("name", JNativeLayout.JN_CLASS_OFF_NAME),
+            Map.entry("superclass", JNativeLayout.JN_CLASS_OFF_SUPERCLASS_REF),
+            Map.entry("modifiers", JNativeLayout.JN_CLASS_OFF_MODIFIERS),
+            Map.entry("objectSize", JNativeLayout.JN_CLASS_OFF_OBJECT_SIZE),
+            Map.entry("primitive", JNativeLayout.JN_CLASS_OFF_PRIMITIVE),
+            Map.entry("classLoader", JNativeLayout.JN_CLASS_OFF_CLASS_LOADER),
+            Map.entry("module", JNativeLayout.JN_CLASS_OFF_MODULE),
+            Map.entry("componentType", JNativeLayout.JN_CLASS_OFF_COMPONENT_TYPE),
+            Map.entry("packageName", JNativeLayout.JN_CLASS_OFF_PACKAGE_NAME),
+            Map.entry("enumConstants", JNativeLayout.JN_CLASS_OFF_ENUM_CONSTANTS),
+            Map.entry("annotationData", JNativeLayout.JN_CLASS_OFF_ANNOTATION_DATA),
+            Map.entry("genericInfo", JNativeLayout.JN_CLASS_OFF_GENERIC_INFO),
+            Map.entry("reflectionData", JNativeLayout.JN_CLASS_OFF_REFLECTION_DATA),
+            Map.entry("classValueMap", JNativeLayout.JN_CLASS_OFF_CLASS_VALUE_MAP),
+            Map.entry("enumConstantDirectory", JNativeLayout.JN_CLASS_OFF_ENUM_CONSTANT_DIRECTORY));
     }
 
     /**
@@ -803,35 +795,10 @@ public class LlvmGlobalEmitter {
             "%ReflectionMethod = type { i8*, i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
             "%ReflectionField = type { i8*, i8*, i32, i32 }\n" +
             "%ReflectionConstructor = type { i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
-            // Must stay in lockstep with `struct ReflectionClass` in
-            // jnative_runtime.h and with the @refclass_* constant emission below.
-            //
-            // Layout:
-            //   [0]  %JNativeVTable*      vtable
-            //   [1]  i8*                  name (Java String cache, kept null)
-            //   [2]  %ReflectionClass*    superclass
-            //   [3]  %ReflectionClass**   interfaces
-            //   [4]  %ReflectionMethod**  methods
-            //   [5]  %ReflectionField**   fields
-            //   [6]  %ReflectionConstructor** constructors
-            //   [7]  i32                  modifiers
-            //   [8]  i32                  objectSize
-            //   [9]  i8*                  cname (const char*, internal name)
-            //   [10] i8*                  classLoader           (always null)
-            //   [11] i8*                  module                (always null)
-            //   [12] i8*                  componentType         (always null)
-            //   [13] i8*                  packageName           (always null)
-            //   [14] i8*                  enumConstants         (always null)
-            //   [15] i8*                  annotationData        (always null)
-            //   [16] i8*                  genericInfo           (always null)
-            //   [17] i8*                  reflectionData        (always null)
-            //   [18] i8*                  classValueMap         (always null)
-            //   [19] i8*                  enumConstantDirectory (always null)
-            //   [20..27] i8*              reserved[8]           (always null)
-            "%ReflectionClass = type { %JNativeVTable*, i8*, %ReflectionClass*, %ReflectionClass**, "
-            + "%ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, i32, i32, i8*, "
-            + "i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, "
-            + "i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8* }\n" +
+            "%ReflectionClass = type { i32, i32, i32, i32, %ReflectionClass*, %ReflectionClass**, "
+            + "%ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, i32, i32, i8*, i8*, i8*, "
+            + "i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, [" + JNativeLayout.JN_CLASS_RESERVED_SLOTS + " x i32] }\n" +
+            "%JNativeRefFixup = type { i8*, i8* }\n" +
             "%JNativeSymbolClassEntry = type { i8*, %ReflectionClass* }\n" +
             // One entry of @jnative_lazy_clinit_map; see emitLazyClinitMap()
             // and JNativeLazyClinitEntry in jnative_runtime.h. The two fields
@@ -879,7 +846,32 @@ public class LlvmGlobalEmitter {
                 + generateTypeInfo() + generateUnnamedModule(),
             this::generateReflectionData,
             this::generateFunctionIndex,
-            () -> emitLazyClinitMap(lazyClinitWrappers) + emitLazyClinitFlags());
+            () -> emitLazyClinitMap(lazyClinitWrappers) + emitLazyClinitFlags(),
+            this::generateRefFixups);
+    }
+
+    private final java.util.concurrent.ConcurrentLinkedQueue<String> refFixups = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    void addRefFixup(String globalName, String globalType, int offset, String targetI8) {
+        refFixups.add("%JNativeRefFixup { i8* getelementptr (i8, i8* bitcast (" + globalType + "* " + globalName
+            + " to i8*), i64 " + offset + "), i8* " + targetI8 + " }");
+    }
+
+    private String generateRefFixups() {
+        List<String> entries = new ArrayList<>(refFixups);
+        StringBuilder sb = new StringBuilder("\n; ----- Compressed reference fixups -----\n");
+        sb.append("@__jnative_ref_fixups = global [").append(entries.size()).append(" x %JNativeRefFixup] ");
+        if (entries.isEmpty()) {
+            sb.append("zeroinitializer\n");
+        } else {
+            sb.append("[\n");
+            for (int i = 0; i < entries.size(); i++) {
+                sb.append("  ").append(entries.get(i)).append(i + 1 < entries.size() ? ",\n" : "\n");
+            }
+            sb.append("]\n");
+        }
+        sb.append("@__jnative_ref_fixups_count = global i64 ").append(entries.size()).append("\n");
+        return sb.toString();
     }
 
     public String generateLayoutConstants() {
@@ -1078,14 +1070,22 @@ public class LlvmGlobalEmitter {
                     + "check that prepareLayouts() ran after forceLoadSystemClass");
         }
 
-        StringBuilder init = new StringBuilder();
-        init.append("i8* bitcast (%JNativeVTable* ").append(vtableName).append(" to i8*)");
+        StringBuilder init = new StringBuilder("i32 0, i32 0");
+        int offset = OBJECT_HEADER_SIZE;
         List<? extends FieldNode> jnLoop10 = collectInstanceFields(moduleNode);
         for (FieldNode f : jnLoop10) {
             Type ft = f.getType();
-            init.append(", ").append(LlvmTypeMapper.toLlvmType(ft))
-                .append(" ").append(zeroLiteralFor(ft));
+            int align = fieldAlignment(ft);
+            offset = (offset + align - 1) & -align;
+            String heap = LlvmTypeMapper.toHeapType(ft);
+            init.append(", ").append(heap).append(" ")
+                .append("i32".equals(heap) && !"i32".equals(LlvmTypeMapper.toLlvmType(ft)) ? "0" : zeroLiteralFor(ft));
+            offset += fieldSize(ft);
         }
+        int size = (offset + JNativeLayout.OBJECT_ALIGN - 1) & -JNativeLayout.OBJECT_ALIGN;
+        if (size > offset) init.append(", [").append(size - offset).append(" x i8] zeroinitializer");
+        addRefFixup("@jnative_unnamed_module", structName, JNativeLayout.OBJECT_CLASS_OFFSET,
+            "bitcast (%JNativeVTable* " + vtableName + " to i8*)");
 
         // NOTE: `global`, not `constant`. The JDK's own module bootstrap writes
         // into this object's fields (`reads`, `exports`, `opens`, and later
@@ -1096,7 +1096,7 @@ public class LlvmGlobalEmitter {
         // chain of evidence.
         return "\n; ----- Unnamed module singleton (mutable) -----\n"
             + "@jnative_unnamed_module = global " + structName
-            + " { " + init + " }, align 8\n\n";
+            + " { " + init + " }, align 16\n\n";
     }
 
     /**
@@ -1476,8 +1476,8 @@ public class LlvmGlobalEmitter {
             vtableNames.put(iface, vtableName);
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
-                .append(" = constant %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(" }\n");
+                .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
+                .append(ifaceNameRef).append(", i8* null }, align 16\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1598,12 +1598,13 @@ public class LlvmGlobalEmitter {
 
             String vtableName = "@vtable_" + LlvmTypeMapper.sanitizeIdentifier(className);
             String classNameRef = ensureStringConstantPtr(sb, className);
-            sb.append(vtableName).append(" = constant %JNativeVTable {\n")
+            sb.append(vtableName).append(" = global %JNativeVTable {\n")
                 .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                 .append(methodsName).append(" to i8**),\n")
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
-                .append("  i8* ").append(classNameRef).append("\n")
-                .append("}\n");
+                .append("  i8* ").append(classNameRef).append(",\n")
+                .append("  i8* null\n")
+                .append("}, align 16\n");
 
             vtableNames.put(className, vtableName);
         }
@@ -1676,12 +1677,7 @@ public class LlvmGlobalEmitter {
         String structName = "%struct.lambda_" + lambdaId;
         if (extraStructs.containsKey(structName)) return structName;
 
-        StringBuilder fields = new StringBuilder("{ i8*");
-        for (Type t : capturedTypes) {
-            fields.append(", ").append(LlvmTypeMapper.toLlvmType(t));
-        }
-        if (countsLambdaCaptures()) fields.append(", i32");
-        fields.append(" }");
+        String fields = objectStructBody(capturedTypes);
 
         extraStructs.putIfAbsent(structName, structName + " = type " + fields);
         return structName;
@@ -2037,12 +2033,13 @@ public class LlvmGlobalEmitter {
 
             String vtableName = vtableNames.get(lambdaClassName);
             String lambdaNameRef = ensureStringConstantPtr(sb, lambdaClassName);
-            sb.append(vtableName).append(" = constant %JNativeVTable {\n")
+            sb.append(vtableName).append(" = global %JNativeVTable {\n")
                     .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                     .append(methodsName).append(" to i8**),\n")
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
-                    .append("  i8* ").append(lambdaNameRef).append("\n")
-                    .append("}\n");
+                    .append("  i8* ").append(lambdaNameRef).append(",\n")
+                    .append("  i8* null\n")
+                    .append("}, align 16\n");
 
             vtableLengths.put(lambdaClassName, methodLen);
         }
@@ -2071,8 +2068,11 @@ public class LlvmGlobalEmitter {
         StringBuilder sb = new StringBuilder();
 
         String objStruct = LlvmTypeMapper.toLlvmStruct("java/lang/Object");
+        ClassNode objNode = resolver.getClassNode("java/lang/Object");
         if (!structNames.containsKey("java/lang/Object")) {
-            sb.append(objStruct).append(" = type { i8* }\n");
+            List<Type> objTypes = objNode != null && !objNode.isExternal()
+                ? fieldTypesOf(collectInstanceFields(objNode)) : List.of();
+            sb.append(objStruct).append(" = type ").append(objectStructBody(objTypes)).append("\n");
             structNames.put("java/lang/Object", objStruct);
         }
 
@@ -2083,20 +2083,15 @@ public class LlvmGlobalEmitter {
             if (structNames.containsKey(cls.getName())) continue;
 
             String structName = LlvmTypeMapper.toLlvmStruct(cls.getName());
-            sb.append(structName).append(" = type { i8*");
-
-            List<? extends FieldNode> jnLoop27 = collectInstanceFields(cls);
-            for (FieldNode field : jnLoop27) {
-                sb.append(", ").append(LlvmTypeMapper.toLlvmType(field.getType()));
-            }
-            sb.append(" }\n");
+            sb.append(structName).append(" = type ")
+                .append(objectStructBody(fieldTypesOf(collectInstanceFields(cls)))).append("\n");
             structNames.put(cls.getName(), structName);
         }
 
         for (String className : newClassNames) {
             if (!structNames.containsKey(className)) {
                 String structName = LlvmTypeMapper.toLlvmStruct(className);
-                sb.append(structName).append(" = type { i8* }\n");
+                sb.append(structName).append(" = type ").append(objectStructBody(List.of())).append("\n");
                 structNames.put(className, structName);
             }
         }
@@ -2108,7 +2103,7 @@ public class LlvmGlobalEmitter {
     private List<FieldNode> collectInstanceFields(ClassNode cls) {
         List<FieldNode> result = collectDeclaredInstanceFields(cls);
         RefCountPlan plan = module.getRefCountPlan();
-        if (plan != null && plan.declaresCount(cls.getName())) result.add(countField(cls.getName()));
+        if (plan != null && hasArbSlot(plan, cls.getName())) result.add(arbField(cls.getName()));
         return result;
     }
 
@@ -2131,12 +2126,16 @@ public class LlvmGlobalEmitter {
         return result;
     }
 
-    private final Map<String, FieldNode> countFields = new ConcurrentHashMap<>();
+    private final Map<String, FieldNode> arbFields = new ConcurrentHashMap<>();
 
-    private FieldNode countField(String owner) {
-        return countFields.computeIfAbsent(owner, o -> {
+    private static boolean hasArbSlot(RefCountPlan plan, String cls) {
+        return plan.declaresCount(cls) && plan.isCounted(cls) && plan.getCyclicClasses().contains(cls);
+    }
+
+    private FieldNode arbField(String owner) {
+        return arbFields.computeIfAbsent(owner, o -> {
             FieldNode f = FieldNode.builder()
-                .name(RefCountPlan.COUNT_FIELD)
+                .name(RefCountPlan.ARB_FIELD)
                 .descriptor("I")
                 .type(Type.INT)
                 .access(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC)
@@ -2154,7 +2153,7 @@ public class LlvmGlobalEmitter {
         for (String cls : plan.getCountedClasses()) {
             ClassNode node = resolver.getClassNode(cls);
             if (node == null || node.isExternal()) continue;
-            int offset = getFieldOffset(cls, RefCountPlan.COUNT_FIELD);
+            int offset = JNativeLayout.OBJECT_RC_OFFSET;
             String sym = "__jnative_rcoff_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 " + offset);
         }
@@ -2182,24 +2181,72 @@ public class LlvmGlobalEmitter {
         }
         for (String cls : plan.getCyclicClasses()) {
             ClassNode node = resolver.getClassNode(cls);
-            if (node == null || node.isExternal()) continue;
-            String sym = "__jnative_rccyclic_" + RefCountPlan.symbolName(cls);
+            if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
+            String sym = "__jnative_arb_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
-            Set<String> owned = plan.getOwnedArrayFields().get(cls);
-            if (owned == null || owned.isEmpty()) continue;
-            Set<Integer> offsets = new TreeSet<>();
-            for (String key : owned) {
-                int dot = key.lastIndexOf('.');
-                ClassNode ownerNode = resolver.getClassNode(key.substring(0, dot));
-                if (ownerNode == null || ownerNode.isExternal()) continue;
-                offsets.add(getFieldOffset(key.substring(0, dot), key.substring(dot + 1)));
+            if (hasArbSlot(plan, cls)) {
+                String slot = "__jnative_arbslot_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(slot, k -> new ArrayList<>())
+                    .add("@" + slot + " = constant i32 " + getFieldOffset(cls, RefCountPlan.ARB_FIELD));
             }
-            if (offsets.isEmpty()) continue;
-            StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
-            for (int off : offsets) arr.append(", i32 ").append(off);
-            String ownedSym = "__jnative_rcowned_" + RefCountPlan.symbolName(cls);
-            lines.computeIfAbsent(ownedSym, k -> new ArrayList<>())
-                .add("@" + ownedSym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
+        }
+        for (String desc : plan.getTrackedArrays()) {
+            String sym = "__jnative_arbarray_" + RefCountPlan.symbolName(desc);
+            lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
+        }
+        if (!plan.getWeakFields().isEmpty()) {
+            for (String cls : plan.getCountedClasses()) {
+                ClassNode node = resolver.getClassNode(cls);
+                if (node == null || node.isExternal()) continue;
+                Set<Integer> offsets = new TreeSet<>();
+                Set<String> seen = new HashSet<>();
+                for (String c = cls; c != null && seen.add(c); ) {
+                    ClassNode cn = resolver.getClassNode(c);
+                    if (cn == null) break;
+                    if (cn.getFields() != null) {
+                        for (FieldNode f : cn.getFields()) {
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            if (plan.getWeakFields().contains(c + "." + f.getName())) offsets.add(getFieldOffset(c, f.getName()));
+                        }
+                    }
+                    c = cn.getSuperName();
+                }
+                if (offsets.isEmpty()) continue;
+                StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
+                for (int off : offsets) arr.append(", i32 ").append(off);
+                String sym = "__jnative_rcweak_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(sym, k -> new ArrayList<>())
+                    .add("@" + sym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
+            }
+        }
+        if (!plan.getAcyclicFields().isEmpty()) {
+            for (String cls : plan.getCyclicClasses()) {
+                ClassNode node = resolver.getClassNode(cls);
+                if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
+                Set<String> counted = plan.getCountedFields().getOrDefault(cls, Set.of());
+                Set<Integer> offsets = new TreeSet<>();
+                Set<String> seen = new HashSet<>();
+                for (String c = cls; c != null && seen.add(c); ) {
+                    ClassNode cn = resolver.getClassNode(c);
+                    if (cn == null) break;
+                    if (cn.getFields() != null) {
+                        for (FieldNode f : cn.getFields()) {
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            String key = c + "." + f.getName();
+                            if (plan.getAcyclicFields().contains(key) && counted.contains(key)) {
+                                offsets.add(getFieldOffset(c, f.getName()));
+                            }
+                        }
+                    }
+                    c = cn.getSuperName();
+                }
+                if (offsets.isEmpty()) continue;
+                StringBuilder arr = new StringBuilder("i32 ").append(offsets.size());
+                for (int off : offsets) arr.append(", i32 ").append(off);
+                String sym = "__jnative_rcacyclic_" + RefCountPlan.symbolName(cls);
+                lines.computeIfAbsent(sym, k -> new ArrayList<>())
+                    .add("@" + sym + " = constant [" + (offsets.size() + 1) + " x i32] [" + arr + "]");
+            }
         }
         StringBuilder sb = new StringBuilder("\n; ----- Reference counting tables -----\n");
         for (List<String> defs : lines.values()) {
@@ -2217,6 +2264,10 @@ public class LlvmGlobalEmitter {
                     }
                 }
                 if (references.isEmpty()) continue;
+                if (capturesTracked(plan, lambda.capturedTypes)) {
+                    sb.append("@__jnative_arb_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
+                        .append(" = constant i32 1\n");
+                }
                 sb.append("@__jnative_rcfields_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                     .append(" = constant [").append(references.size() + 1).append(" x i32] [i32 ")
                     .append(references.size());
@@ -2225,6 +2276,23 @@ public class LlvmGlobalEmitter {
             }
         }
         return sb.toString();
+    }
+
+    private static boolean capturesTracked(RefCountPlan plan, List<Type> types) {
+        if (plan.getCyclicClasses().isEmpty()) return false;
+        for (Type t : types) {
+            if (t == null || t.isUnknown()) return true;
+            if (t.isArray()) {
+                String desc = RefCountPlan.arrayDescriptorOf(t);
+                if (desc != null && plan.getTrackedArrays().contains(desc)) return true;
+                continue;
+            }
+            if (!t.isReference()) continue;
+            String name = t.getClassName();
+            if (name == null || plan.getTrackedSupertypes().contains(name) || plan.getCyclicClasses().contains(name)
+                    || plan.getTrackedArrays().contains(name)) return true;
+        }
+        return false;
     }
 
     boolean countsLambdaCaptures() {
@@ -2243,7 +2311,7 @@ public class LlvmGlobalEmitter {
     }
 
     static int lambdaCountOffset(List<Type> capturedTypes) {
-        return (lambdaCapturesEnd(capturedTypes) + 3) & -4;
+        return JNativeLayout.OBJECT_RC_OFFSET;
     }
 
     static int[] lambdaCaptureOffsets(List<Type> capturedTypes) {
@@ -2911,50 +2979,50 @@ public class LlvmGlobalEmitter {
          */
         int payloadLen = len + 1;   // NUL terminator is part of the array
 
+        String bytesType = "{ i32, i32, i32, i32, [" + payloadLen + " x i8] }";
         sb.append("@").append(bytesGlobal)
-                .append(" = unnamed_addr constant { i8*, i32, i32, [")
-                .append(payloadLen).append(" x i8] } {\n")
-                .append("  i8* bitcast (%ReflectionClass* ").append(byteArrayKlassRef)
-                .append(" to i8*),\n")
+                .append(" = global ").append(bytesType).append(" {\n")
+                .append("  i32 0,\n")
+                .append("  i32 0,\n")
                 .append("  i32 ").append(lengthField).append(",\n")
-                .append("  i32 1,\n")
+                .append("  i32 ").append(JNativeLayout.JNATIVE_ELEM_SIZE_BYTE).append(",\n")
                 .append("  [").append(payloadLen).append(" x i8] c\"")
                 .append(escaped).append("\"\n")
-                .append("}, align 8\n");
+                .append("}, align 16\n");
+        addRefFixup("@" + bytesGlobal, bytesType, JNativeLayout.JAVA_ARR_KLASS_OFFSET,
+                "bitcast (%ReflectionClass* " + byteArrayKlassRef + " to i8*)");
 
-        /*
-         * The String object. Its `value` field is a bitcast of the
-         * anonymous struct pointer to i8*, matching the i8* declared
-         * for that field in %struct.java_lang_String. The bitcast is
-         * necessary because the struct type is anonymous and therefore
-         * not nameable in the field declaration.
-         *
-         * The `coder` field carries the same value the payload was
-         * encoded with:
-         *
-         *     coder == 0  ->  LATIN1  (one byte per character)
-         *     coder == 1  ->  UTF-16  (two bytes per character)
-         *
-         * String.coder() reads it (after checking
-         * @gv_java_lang_String_COMPACT_STRINGS, which String.<clinit>
-         * sets to true) and String.length() applies it as the
-         * right-shift amount.
-         *
-         * The `hash` field is left at zero so the first hashCode()
-         * call computes and caches the real value lazily. The trailing
-         * i1 is left false for the same reason.
-         */
+        ClassNode stringNode = resolver.getClassNode("java/lang/String");
+        List<FieldNode> stringFields = collectInstanceFields(stringNode);
+        String stringStruct = LlvmTypeMapper.toLlvmStruct("java/lang/String");
+        StringBuilder init = new StringBuilder("  i32 0,\n  i32 0");
+        int offset = OBJECT_HEADER_SIZE;
+        for (FieldNode f : stringFields) {
+            Type ft = f.getType();
+            int align = fieldAlignment(ft);
+            offset = (offset + align - 1) & -align;
+            String heap = LlvmTypeMapper.toHeapType(ft);
+            String value;
+            if ("value".equals(f.getName())) {
+                value = "0";
+                addRefFixup("@" + objGlobal, stringStruct, offset,
+                        "bitcast (" + bytesType + "* @" + bytesGlobal + " to i8*)");
+            } else if ("coder".equals(f.getName())) {
+                value = String.valueOf(coder);
+            } else {
+                value = "i1".equals(heap) ? "false" : ("float".equals(heap) || "double".equals(heap)) ? "0.0" : "0";
+            }
+            init.append(",\n  ").append(heap).append(" ").append(value);
+            offset += fieldSize(ft);
+        }
+        int size = (offset + JNativeLayout.OBJECT_ALIGN - 1) & -JNativeLayout.OBJECT_ALIGN;
+        if (size > offset) init.append(",\n  [").append(size - offset).append(" x i8] zeroinitializer");
         sb.append("@").append(objGlobal)
-                .append(" = global %struct.java_lang_String {\n")
-                .append("  i8* bitcast (%JNativeVTable* ").append(vtableName).append(" to i8*),\n")
-                .append("  i8* bitcast ({ i8*, i32, i32, [").append(payloadLen)
-                .append(" x i8] }* @").append(bytesGlobal).append(" to i8*),\n")
-                .append("  i8 ").append(coder).append(",\n")
-                .append("  i32 0,\n")
-                .append("  i1 false");
-        RefCountPlan plan = module.getRefCountPlan();
-        if (plan != null && plan.declaresCount("java/lang/String")) sb.append(",\n  i32 0");
-        sb.append("\n}, align 8\n");
+                .append(" = global ").append(stringStruct).append(" {\n")
+                .append(init)
+                .append("\n}, align 16\n");
+        addRefFixup("@" + objGlobal, stringStruct, JNativeLayout.OBJECT_CLASS_OFFSET,
+                "bitcast (%JNativeVTable* " + vtableName + " to i8*)");
         return sb.toString();
     }
 
@@ -3250,23 +3318,23 @@ public class LlvmGlobalEmitter {
     }
 
     private static int fieldAlignment(Type ft) {
-        if (ft == null) return 8;
-        if (ft.isReference() || ft.isArray()) return 8;
+        if (ft == null) return JNativeLayout.JN_REF_SIZE;
+        if (ft.isReference() || ft.isArray()) return JNativeLayout.JN_REF_SIZE;
         if (ft == Type.LONG || ft == Type.DOUBLE) return 8;
         if (ft == Type.INT || ft == Type.FLOAT) return 4;
         if (ft == Type.SHORT || ft == Type.CHAR) return 2;
         if (ft == Type.BYTE || ft == Type.BOOLEAN) return 1;
-        return 8;
+        return JNativeLayout.JN_REF_SIZE;
     }
 
     private static int fieldSize(Type ft) {
-        if (ft == null) return 8;
-        if (ft.isReference() || ft.isArray()) return 8;
+        if (ft == null) return JNativeLayout.JN_REF_SIZE;
+        if (ft.isReference() || ft.isArray()) return JNativeLayout.JN_REF_SIZE;
         if (ft == Type.LONG || ft == Type.DOUBLE) return 8;
         if (ft == Type.INT || ft == Type.FLOAT) return 4;
         if (ft == Type.SHORT || ft == Type.CHAR) return 2;
         if (ft == Type.BYTE || ft == Type.BOOLEAN) return 1;
-        return 8;
+        return JNativeLayout.JN_REF_SIZE;
     }
 
     public Type getFieldType(String className, String fieldName) {
@@ -3356,7 +3424,27 @@ public class LlvmGlobalEmitter {
             offset = (offset + align - 1) & -align;
             offset += size;
         }
-        return (offset + 7) & ~7;
+        return (offset + JNativeLayout.OBJECT_ALIGN - 1) & -JNativeLayout.OBJECT_ALIGN;
+    }
+
+    static String objectStructBody(List<Type> fieldTypes) {
+        StringBuilder sb = new StringBuilder("{ i32, i32");
+        int offset = OBJECT_HEADER_SIZE;
+        for (Type t : fieldTypes) {
+            int align = fieldAlignment(t);
+            offset = (offset + align - 1) & -align;
+            offset += fieldSize(t);
+            sb.append(", ").append(LlvmTypeMapper.toHeapType(t));
+        }
+        int size = (offset + JNativeLayout.OBJECT_ALIGN - 1) & -JNativeLayout.OBJECT_ALIGN;
+        if (size > offset) sb.append(", [").append(size - offset).append(" x i8]");
+        return sb.append(" }").toString();
+    }
+
+    private static List<Type> fieldTypesOf(List<? extends FieldNode> fields) {
+        List<Type> out = new ArrayList<>(fields.size());
+        for (FieldNode f : fields) out.add(f.getType());
+        return out;
     }
 
     private static boolean isLambdaPseudoClassName(String className) {
@@ -3376,8 +3464,7 @@ public class LlvmGlobalEmitter {
     private int computeLambdaObjectSize(String className) {
         LambdaInfo linfo = findLambdaInfoByClassName(className);
         List<Type> captured = linfo == null || linfo.capturedTypes == null ? List.of() : linfo.capturedTypes;
-        int end = countsLambdaCaptures() ? lambdaCountOffset(captured) + 4 : lambdaCapturesEnd(captured);
-        return (end + 7) & ~7;
+        return (lambdaCapturesEnd(captured) + JNativeLayout.OBJECT_ALIGN - 1) & -JNativeLayout.OBJECT_ALIGN;
     }
 
     // =========================================================================
@@ -4152,16 +4239,8 @@ public class LlvmGlobalEmitter {
             // Every other @ref* / @vtable_ / @ifacemap_ / @__type_info_* is
             // read-only metadata and stays `constant`. @strbytes_* / @jstr_* are
             // also immutable (String contents never change after construction).
-            sb.append(classVarName).append(" = global %ReflectionClass { %JNativeVTable* ")
-                .append(classVtableRef)
-                // name — always null. The bytecode of Class.getName() reads
-                // this field, tests it for null and falls back to the native
-                // initClassName(), which builds the String from ->cname
-                // (Class.initClassName is itself `private native`, so nothing
-                // ever writes this field back — and it could not: the constant
-                // lives in read-only .data.rel.ro). Emitting a cached String
-                // here would also mean one heap String per class mirror.
-                .append(", i8* null")
+            String instanceVtable = vtableNames.get(className);
+            sb.append(classVarName).append(" = global %ReflectionClass { i32 0, i32 0, i32 0, i32 0")
                 .append(", %ReflectionClass* ").append(superClassPtr)
                 .append(", %ReflectionClass** ").append(ifacesArray)
                 .append(", %ReflectionMethod** ").append(methodsArray)
@@ -4169,55 +4248,25 @@ public class LlvmGlobalEmitter {
                 .append(", %ReflectionConstructor** ").append(ctorsArray)
                 .append(", i32 ").append(accessFlags)
                 .append(", i32 ").append(objectSize)
-                // cname — the internal name as a C string. This is what the
-                // native files search reflect_all_classes[] with and what they
-                // turn into @__type_info_* symbol names.
                 .append(", i8* ").append(ensureStringConstantPtr(strConsts, className))
-                // Nine named tail slots, enumConstantDirectory, and the eight
-                // reserved slots. All null except `module` and, on an array
-                // class, `componentType`. Generated bytecode
-                // under java.lang.Class reads each of them from some code path
-                // the reachability walk pulls in unconditionally
-                // (checkPackageAccessForPermittedSubclasses reads classLoader,
-                // getEnumConstantsShared reads enumConstants, the
-                // enumConstantDirectory() method reads/writes
-                // enumConstantDirectory, getAnnotation /
-                // getDeclaredAnnotations read annotationData, the
-                // ReflectionData machinery reads reflectionData, …). This
-                // runtime has no user class loaders, no array component types on
-                // non-array classes, no enum-constant cache, no annotation
-                // metadata store, and no ClassValue registry, so null is the
-                // truthful value and matches the corresponding native
-                // accessors. `module` is the exception: it points at the shared
-                // unnamed-module singleton from generateUnnamedModule(), because
-                // null there makes every Class.getResourceAsStream NPE on
-                // `thisModule.isNamed()`. `componentType` is the other
-                // exception: an array class points at the mirror of its element
-                // class, which is what Class.getComponentType() must return.
-                // The reserved slots are the landing
-                // pad for any further Class field the emitter has not
-                // enumerated — see getFieldOffset() and the struct javadoc in
-                // jnative_runtime.h.
-                .append(", i8* null")  // [10] classLoader
-                .append(", i8* bitcast (%struct.java_lang_Module* "
-                    + "@jnative_unnamed_module to i8*)")  // [11] module
-                .append(", i8* ").append(componentTypePtr)  // [12] componentType
-                .append(", i8* null")  // [13] packageName
-                .append(", i8* null")  // [14] enumConstants
-                .append(", i8* null")  // [15] annotationData
-                .append(", i8* null")  // [16] genericInfo
-                .append(", i8* null")  // [17] reflectionData
-                .append(", i8* null")  // [18] classValueMap
-                .append(", i8* null")  // [19] enumConstantDirectory
+                .append(instanceVtable != null && !isPrimitive && !isArrayPseudoClass
+                    ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null")
                 .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null")
-                .append(", i8* null")  // [21] reserved[1]
-                .append(", i8* null")  // [22] reserved[2]
-                .append(", i8* null")  // [23] reserved[3]
-                .append(", i8* null")  // [24] reserved[4]
-                .append(", i8* null")  // [25] reserved[5]
-                .append(", i8* null")  // [26] reserved[6]
-                .append(", i8* null")  // [27] reserved[7]
-                .append(" }\n");
+                .append(", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0")
+                .append(", [").append(JNativeLayout.JN_CLASS_RESERVED_SLOTS).append(" x i32] zeroinitializer")
+                .append(" }, align 16\n");
+            addRefFixup(classVarName, "%ReflectionClass", JNativeLayout.JN_CLASS_OFF_KLASS,
+                "bitcast (%JNativeVTable* " + classVtableRef + " to i8*)");
+            if (!"null".equals(superClassPtr)) {
+                addRefFixup(classVarName, "%ReflectionClass", JNativeLayout.JN_CLASS_OFF_SUPERCLASS_REF,
+                    "bitcast (%ReflectionClass* " + superClassPtr + " to i8*)");
+            }
+            addRefFixup(classVarName, "%ReflectionClass", JNativeLayout.JN_CLASS_OFF_MODULE,
+                "bitcast (%struct.java_lang_Module* @jnative_unnamed_module to i8*)");
+            if (!"null".equals(componentTypePtr)) {
+                addRefFixup(classVarName, "%ReflectionClass", JNativeLayout.JN_CLASS_OFF_COMPONENT_TYPE,
+                    componentTypePtr.startsWith("@") ? "bitcast (%ReflectionClass* " + componentTypePtr + " to i8*)" : componentTypePtr);
+            }
 
             classPtrs.add("%ReflectionClass* " + classVarName);
         }
@@ -5117,14 +5166,15 @@ public class LlvmGlobalEmitter {
 
         StringBuilder sb = new StringBuilder();
         sb.append("define i8* @").append(adaptorName).append("(i8** %args) {\n");
-        sb.append("  %obj = call i8* @calloc(i64 1, i64 ").append(objectSize).append(")\n");
+        sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
 
         String vtableName = getVtableName(className);
         if (vtableName != null) {
-            sb.append("  %vtable = bitcast %JNativeVTable* ").append(vtableName)
-                .append(" to i8*\n");
-            sb.append("  %vtable_slot = bitcast i8* %obj to i8**\n");
-            sb.append("  store i8* %vtable, i8** %vtable_slot\n");
+            sb.append("  %vtable_int = ptrtoint %JNativeVTable* ").append(vtableName).append(" to i64\n");
+            sb.append("  %vtable_shr = lshr i64 %vtable_int, ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
+            sb.append("  %vtable_ref = trunc i64 %vtable_shr to i32\n");
+            sb.append("  %vtable_slot = bitcast i8* %obj to i32*\n");
+            sb.append("  store i32 %vtable_ref, i32* %vtable_slot\n");
         }
 
         List<String> argLoads = new ArrayList<>();

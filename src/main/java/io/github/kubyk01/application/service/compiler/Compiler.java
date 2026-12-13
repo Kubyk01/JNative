@@ -4,7 +4,6 @@ import io.github.kubyk01.application.service.analyzer.dependencyresolver.Depende
 import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
-import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.port.secondary.CompilerPort;
@@ -41,6 +40,7 @@ public class Compiler implements CompilerPort {
 
     private static final String RUNTIME_SOURCE_RESOURCE_PATH = "jnative_runtime.c";
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
+    private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 
@@ -164,6 +164,9 @@ public class Compiler implements CompilerPort {
             extractResource(
                     RUNTIME_HEADER_RESOURCE_PATH,
                     tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
+            extractResource(
+                    LAYOUT_HEADER_RESOURCE_PATH,
+                    tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
             Path jniBridgeSource = extractResource(
                     JNI_BRIDGE_RESOURCE_PATH,
                     tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
@@ -224,8 +227,7 @@ public class Compiler implements CompilerPort {
             tasks.add(new CompileTask(runtimeImage.table(), cDir.resolve("jnative_runtime_files.o"), SourceKind.C));
             tasks.add(new CompileTask(runtimeImage.assembly(), cDir.resolve("jnative_runtime_image.o"), SourceKind.ASSEMBLY));
 
-            List<? extends Path> jnLoop1 = extraSources;
-            for (Path src : jnLoop1) {
+            for (Path src : extraSources) {
                 Path rel = tempDir.relativize(src);
                 Path objWithPath = cDir.resolve(
                         rel.toString().replaceAll("\\.c$", ".o"));
@@ -239,8 +241,7 @@ public class Compiler implements CompilerPort {
             }
 
             int irIndex = 0;
-            List<? extends Path> jnLoop2 = llPaths;
-            for (Path ll : jnLoop2) {
+            for (Path ll : llPaths) {
                 String base = sanitizeForObjName(ll.getFileName().toString());
                 Path obj = tempDir.resolve("ir")
                         .resolve(String.format("%05d_%s.o", irIndex++, base));
@@ -283,6 +284,7 @@ public class Compiler implements CompilerPort {
                     .toLowerCase(Locale.ROOT).contains("-msvc");
 
             linkCmd.add("-g");
+            linkCmd.addAll(extraFlags("JNATIVE_EXTRA_LDFLAGS"));
 
             if (msvcLinker) {
                 if (!isAvailable("lld-link")) {
@@ -325,8 +327,7 @@ public class Compiler implements CompilerPort {
                 // storm.
                 if (target.isWindows()) {
                     List<Path> gccRuntimeDirs = findGccRuntimeLibDirs(target);
-                    List<? extends Path> jnLoop3 = gccRuntimeDirs;
-                    for (Path dir : jnLoop3) {
+                    for (Path dir : gccRuntimeDirs) {
                         linkCmd.add("-L" + dir);
                     }
                     Path ehFallbackDir = ensureLibgccEh(target, gccRuntimeDirs, tempDir);
@@ -344,9 +345,18 @@ public class Compiler implements CompilerPort {
                 linkCmd.add("--sysroot=" + sysroot);
             }
 
+            if (msvcLinker) {
+                linkCmd.add("-Wl,/dynamicbase:no");
+                linkCmd.add("-Wl,/highentropyva:no");
+            } else if (target.isWindows()) {
+                linkCmd.add("-Wl,--disable-dynamicbase");
+                linkCmd.add("-Wl,--disable-high-entropy-va");
+            } else if (!target.isDarwin()) {
+                linkCmd.add("-no-pie");
+            }
+
             List<String> objectLines = new ArrayList<>(tasks.size());
-            List<? extends CompileTask> jnLoop4 = tasks;
-            for (CompileTask task : jnLoop4) {
+            for (CompileTask task : tasks) {
                 String objPath = task.obj.toAbsolutePath().toString().replace('\\', '/');
                 objectLines.add("\"" + objPath + "\"");
             }
@@ -418,7 +428,7 @@ public class Compiler implements CompilerPort {
             if (!files.isEmpty()) {
                 int workers = cores <= 0 ? Runtime.getRuntime().availableProcessors() : cores;
                 Scheduler cleanup = Schedulers.newParallel("jnative-cleanup",
-                    Math.clamp(workers, 1, Math.max(1, files.size())));
+                    Math.clamp(workers, 1, files.size()));
                 try {
                     LlvmUtil.parallelMapOrdered(files, cleanup, entry -> {
                         try {
@@ -524,8 +534,7 @@ public class Compiler implements CompilerPort {
                                        List<Path> gccRuntimeDirs,
                                        Path tempDir) {
         Path firstLibgcc = null;
-        List<? extends Path> jnLoop7 = gccRuntimeDirs;
-        for (Path dir : jnLoop7) {
+        for (Path dir : gccRuntimeDirs) {
             Path eh = dir.resolve("libgcc_eh.a");
             if (Files.isRegularFile(eh)) {
                 return null;
@@ -1289,16 +1298,14 @@ public class Compiler implements CompilerPort {
 
         List<CompileTask> scheduledTasks = new ArrayList<>(tasks);
         Map<Path, Long> sourceSizes = new HashMap<>();
-        List<? extends CompileTask> jnLoop15 = scheduledTasks;
-        for (CompileTask task : jnLoop15) {
+        for (CompileTask task : scheduledTasks) {
             sourceSizes.put(task.src, Files.size(task.src));
         }
         scheduledTasks.sort(Comparator.comparingLong(
                 (CompileTask task) -> sourceSizes.get(task.src)).reversed());
 
         if (threadCount <= 1 || tasks.size() <= 1) {
-            List<? extends CompileTask> jnLoop16 = scheduledTasks;
-            for (CompileTask task : jnLoop16) {
+            for (CompileTask task : scheduledTasks) {
                 compileOne(compiler, task, includeDir, optimizationLevel,
                         ltoFlag, target, sysroot, msvcToolchain);
             }
@@ -1332,8 +1339,7 @@ public class Compiler implements CompilerPort {
 
         pool.shutdown();
         try {
-            List<? extends Future<?>> jnLoop17 = futures;
-            for (Future<?> f : jnLoop17) {
+            for (Future<?> f : futures) {
                 try { f.get(); }
                 catch (ExecutionException ee) {
                     failures.add(ee.getCause() != null ? ee.getCause() : ee);
@@ -1384,6 +1390,7 @@ public class Compiler implements CompilerPort {
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
         } else {
+            command.addAll(extraFlags("JNATIVE_EXTRA_CFLAGS"));
             command.add("-I" + includeDir.toString());
             Path portability = includeDir.resolve("jnative_portability");
             if (Files.isDirectory(portability)) {
@@ -1637,9 +1644,14 @@ public class Compiler implements CompilerPort {
                 || g.startsWith("vtable_")
                 || g.startsWith("__type_info_")
                 || g.startsWith("__jnative_rcfields_")
-                || g.startsWith("__jnative_rccyclic_")
-                || g.startsWith("__jnative_rcowned_")
                 || g.startsWith("__jnative_rcoff_")
+                || g.startsWith("__jnative_rcweak_")
+                || g.startsWith("__jnative_rcacyclic_")
+                || g.equals("__jnative_ref_fixups")
+                || g.equals("__jnative_ref_fixups_count")
+                || g.startsWith("__jnative_arb_")
+                || g.startsWith("__jnative_arbarray_")
+                || g.startsWith("__jnative_arbslot_")
                 || g.startsWith("__jnative_rcarray_")) {
                 exports.add(g);
             }
@@ -2118,15 +2130,13 @@ public class Compiler implements CompilerPort {
 
     private List<Path> resolveNativeLoadOrder(List<Path> roots, TargetPlatform target) {
         Set<Path> dirs = new LinkedHashSet<>();
-        List<? extends Path> jnLoop35 = roots;
-        for (Path lib : jnLoop35) {
+        for (Path lib : roots) {
             Path parent = lib.toAbsolutePath().getParent();
             if (parent != null) dirs.add(parent);
         }
         LinkedHashSet<Path> ordered = new LinkedHashSet<>();
         Set<Path> visiting = new HashSet<>();
-        List<? extends Path> jnLoop36 = roots;
-        for (Path lib : jnLoop36) {
+        for (Path lib : roots) {
             visitNativeLibrary(lib.toAbsolutePath(), dirs, target, ordered, visiting);
         }
         return new ArrayList<>(ordered);
@@ -2209,5 +2219,11 @@ public class Compiler implements CompilerPort {
             }
         }
         return sb.toString();
+    }
+
+    private static List<String> extraFlags(String variable) {
+        String value = System.getenv(variable);
+        if (value == null || value.isBlank()) return List.of();
+        return List.of(value.trim().split("\\s+"));
     }
 }

@@ -164,7 +164,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_writevMax___J(void) {
  * ========================================================================== */
 
 static int64_t direct_buffer_address(void* buf) {
-    JNativeVTable* vt = *(JNativeVTable**)buf;
+    JNativeVTable* vt = (JNativeVTable*)jn_obj_class(buf);
     if (vt == NULL || vt->name == NULL) return 0;
 
     ReflectionClass* cls = jnative_class_by_name(vt->name);
@@ -189,7 +189,7 @@ static int64_t direct_buffer_address(void* buf) {
 
 static int64_t buffer_base_address(void* buf_obj, int32_t extra_offset) {
     if (buf_obj == NULL) return 0;
-    void* first_word = *(void**)buf_obj;
+    void* first_word = jn_obj_class(buf_obj);
     if (__jnative_is_class_mirror(first_word)) {
         return (int64_t)(uintptr_t)((uint8_t*)buf_obj + JAVA_ARR_HDR + extra_offset);
     }
@@ -332,7 +332,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_writev__Ljava_io_FileDescriptor_Ljava_lan
     int32_t count = jnative_array_length(bufs_array);
     if (count <= 0) return 0;
 
-    void** bufs = (void**)jnative_array_data(bufs_array);
+    jn_ref_t* bufs = jn_arr_slots(bufs_array);
     int32_t* offsets = (int32_t*)jnative_array_data(offsets_array);
     int32_t* lengths = (int32_t*)jnative_array_data(lengths_array);
 
@@ -342,7 +342,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_writev__Ljava_io_FileDescriptor_Ljava_lan
         __jnative_throw_out_of_memory_error_ctx("IOUtil.writev");
     }
     for (int32_t i = 0; i < count; i++) {
-        iov[i].iov_base = (void*)(uintptr_t)buffer_base_address(bufs[i], offsets[i]);
+        iov[i].iov_base = (void*)(uintptr_t)buffer_base_address(jn_decode(bufs[i]), offsets[i]);
         iov[i].iov_len  = (size_t)lengths[i];
     }
     ssize_t n = writev(fd, iov, count);
@@ -356,7 +356,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_writev__Ljava_io_FileDescriptor_Ljava_lan
 #else
     int64_t total = 0;
     for (int32_t i = 0; i < count; i++) {
-        uint8_t* base = (uint8_t*)(uintptr_t)buffer_base_address(bufs[i], offsets[i]);
+        uint8_t* base = (uint8_t*)(uintptr_t)buffer_base_address(jn_decode(bufs[i]), offsets[i]);
         int32_t remaining = lengths[i];
         while (remaining > 0) {
             int n = _write(fd, base, (unsigned int)remaining);
@@ -421,7 +421,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_readv__Ljava_io_FileDescriptor_Ljava_lang
     int32_t count = jnative_array_length(bufs_array);
     if (count <= 0) return 0;
 
-    void** bufs = (void**)jnative_array_data(bufs_array);
+    jn_ref_t* bufs = jn_arr_slots(bufs_array);
     int32_t* offsets = (int32_t*)jnative_array_data(offsets_array);
     int32_t* lengths = (int32_t*)jnative_array_data(lengths_array);
 
@@ -431,7 +431,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_readv__Ljava_io_FileDescriptor_Ljava_lang
         __jnative_throw_out_of_memory_error_ctx("IOUtil.readv");
     }
     for (int32_t i = 0; i < count; i++) {
-        iov[i].iov_base = (void*)(uintptr_t)buffer_base_address(bufs[i], offsets[i]);
+        iov[i].iov_base = (void*)(uintptr_t)buffer_base_address(jn_decode(bufs[i]), offsets[i]);
         iov[i].iov_len  = (size_t)lengths[i];
     }
     ssize_t n = readv(fd, iov, count);
@@ -445,7 +445,7 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_readv__Ljava_io_FileDescriptor_Ljava_lang
 #else
     int64_t total = 0;
     for (int32_t i = 0; i < count; i++) {
-        uint8_t* base = (uint8_t*)(uintptr_t)buffer_base_address(bufs[i], offsets[i]);
+        uint8_t* base = (uint8_t*)(uintptr_t)buffer_base_address(jn_decode(bufs[i]), offsets[i]);
         int32_t remaining = lengths[i];
         while (remaining > 0) {
             int n = _read(fd, base, (unsigned int)remaining);

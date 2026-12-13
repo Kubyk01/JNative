@@ -8,8 +8,6 @@
 
 extern JNativeVTable vtable_java_lang_String;
 
-#define FILE_PATH_OFFSET 8
-
 #define BA_EXISTS    0x01
 #define BA_REGULAR   0x02
 #define BA_DIRECTORY 0x04
@@ -26,10 +24,10 @@ extern JNativeVTable vtable_java_lang_String;
 static wchar_t* jstr_to_wchars(void* jstr, int32_t* out_len) {
     if (out_len != NULL) *out_len = 0;
     if (jstr == NULL) return NULL;
-    void* value = *(void**)((char*)jstr + 8);
+    void* value = JN_FIELD_REF(jstr, JN_OFF(String_value));
     if (value == NULL) return NULL;
     int32_t byte_len = *(int32_t*)((char*)value + JAVA_ARR_LENGTH_OFFSET);
-    uint8_t coder = *(uint8_t*)((char*)jstr + 16);
+    uint8_t coder = *(uint8_t*)((char*)jstr + JN_OFF(String_coder));
     int32_t char_count = (coder == 0) ? byte_len : byte_len / 2;
     if (char_count < 0) char_count = 0;
     wchar_t* out = (wchar_t*)malloc(((size_t)char_count + 1) * sizeof(wchar_t));
@@ -93,12 +91,14 @@ static void* wchars_to_jstr(const wchar_t* wstr, int32_t char_count) {
     }
     (void)payload_bytes;
 
-    void* s = calloc(1, 32);
+    ReflectionClass* str_cls = jnative_class_by_name("java/lang/String");
+    if (str_cls == NULL) return NULL;
+    void* s = __jnative_obj_alloc((size_t)str_cls->object_size);
     if (s == NULL) return NULL;
-    *(void**)((char*)s + 0) = (void*)&vtable_java_lang_String;
+    jn_obj_set_class(s, &vtable_java_lang_String);
     __jnative_rc_inc(value);
-    *(void**)((char*)s + 8) = value;
-    *(uint8_t*)((char*)s + 16) = coder;
+    JN_SET_FIELD_REF(s, JN_OFF(String_value), value);
+    *(uint8_t*)((char*)s + JN_OFF(String_coder)) = coder;
     return s;
 }
 
@@ -107,7 +107,7 @@ static wchar_t* file_to_wchars(void* file, int32_t* out_len) {
         if (out_len != NULL) *out_len = 0;
         return NULL;
     }
-    void* path_str = *(void**)((char*)file + FILE_PATH_OFFSET);
+    void* path_str = JN_FIELD_REF(file, JN_OFF(File_path));
     return jstr_to_wchars(path_str, out_len);
 }
 

@@ -719,7 +719,7 @@ public class Orchestrator implements OrchestratorPort {
         }
     }
 
-    private static Path defaultOutputPath(Path input, TargetPlatform targetPlatform) {
+    public static Path defaultOutputPath(Path input, TargetPlatform targetPlatform) {
         Path fileNamePath = input.getFileName();
         String fileName = (fileNamePath != null) ? fileNamePath.toString() : "";
 

@@ -4,8 +4,6 @@
 
 #include "jnative_runtime.h"
 
-#define MEMORY_SESSION_STATE_OFFSET 8
-
 #define MEMORY_SESSION_OPEN      0
 #define MEMORY_SESSION_CLOSING  (-1)
 #define MEMORY_SESSION_CLOSED   (-2)
@@ -18,7 +16,7 @@ int32_t __jnative_fn_jdk_internal_misc_ScopedMemoryAccess_closeScope0__Ljdk_inte
         return 0;
     }
 
-    int32_t* state = (int32_t*)((char*)session + MEMORY_SESSION_STATE_OFFSET);
+    int32_t* state = (int32_t*)((char*)session + JN_OFF(MemorySessionImpl_state));
 
     for (;;) {
         int32_t current = __atomic_load_n(state, __ATOMIC_SEQ_CST);

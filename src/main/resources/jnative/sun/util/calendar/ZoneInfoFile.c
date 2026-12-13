@@ -220,17 +220,9 @@ void* __jnative_override_sun_util_calendar_ZoneInfoFile_getZoneInfo0(
             "ZoneInfoFile.getZoneInfo0");
     }
 
-    int id_off = jnative_field_offset_in(cls, "ID");
-    int raw_off = jnative_field_offset_in(cls, "rawOffset");
-    if (id_off < 0 || raw_off < 0) {
-        free(zi);
-        void* exc = __jnative_construct_exception("vtable_java_lang_InternalError",
-            "ZoneInfoFile.getZoneInfo0: ZoneInfo.ID / ZoneInfo.rawOffset missing from the reflection metadata");
-        __jnative_throw_exception(exc);
-    }
     __jnative_rc_inc(zone_id_str);
-    *(void**)((char*)zi + id_off) = zone_id_str;
-    *(int32_t*)((char*)zi + raw_off) = raw_offset_ms;
+    JN_SET_FIELD_REF(zi, JN_OFF(TimeZone_ID), zone_id_str);
+    *(int32_t*)((char*)zi + JN_OFF(ZoneInfo_rawOffset)) = raw_offset_ms;
 
     return zi;
 }

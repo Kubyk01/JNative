@@ -254,7 +254,7 @@ public class LlvmUtil {
             if (type == Type.INT || type == Type.FLOAT) return 4;
             if (type == Type.LONG || type == Type.DOUBLE) return 8;
         }
-        return 8;
+        return io.github.kubyk01.application.service.codegen.llvm.JNativeLayout.JNATIVE_ELEM_SIZE_REFERENCE;
     }
 
     public static String extractFieldName(Instruction inst) {

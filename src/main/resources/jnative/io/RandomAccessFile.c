@@ -60,25 +60,8 @@ static void raf_throw_io(const char* msg) {
     __jnative_throw_exception(exc);
 }
 
-static int32_t raf_fd_field = -1;
-
 static void* raf_fd_object(void* this_file) {
-    int32_t off = __atomic_load_n(&raf_fd_field, __ATOMIC_ACQUIRE);
-    if (off < 0) {
-        for (ReflectionClass* c = jnative_class_by_name("java/io/RandomAccessFile");
-             c != NULL && off < 0; c = c->superclass) {
-            if (c->fields == NULL) continue;
-            for (ReflectionField** fp = c->fields; *fp != NULL; fp++) {
-                if ((*fp)->name != NULL && strcmp((const char*)(*fp)->name, "fd") == 0) {
-                    off = (*fp)->offset;
-                    break;
-                }
-            }
-        }
-        if (off < 0) raf_throw_io("RandomAccessFile.fd is not present in the image");
-        __atomic_store_n(&raf_fd_field, off, __ATOMIC_RELEASE);
-    }
-    return *(void**)((char*)this_file + off);
+    return JN_FIELD_REF(this_file, JN_OFF(RandomAccessFile_fd));
 }
 
 static int32_t raf_raw_fd(void* this_file) {

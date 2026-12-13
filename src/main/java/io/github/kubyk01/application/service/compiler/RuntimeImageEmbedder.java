@@ -58,6 +58,7 @@ public final class RuntimeImageEmbedder {
                 List<? extends Path> jnLoop3 = entries.toList();
                 for (Path entry : jnLoop3) {
                     if (Files.isDirectory(entry)) continue;
+                    if (Files.isSymbolicLink(entry) && !Files.exists(entry)) continue;
                     if (!Files.isRegularFile(entry) || !Files.isReadable(entry)) {
                         throw new IOException("Cannot embed target JDK runtime file: " + entry);
                     }

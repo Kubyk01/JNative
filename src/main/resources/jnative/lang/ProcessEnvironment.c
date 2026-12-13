@@ -9,8 +9,6 @@
 
 #include "jnative_runtime.h"
 
-extern JNativeVTable vtable_java_lang_String;
-
 static void* pe_make_string(const WCHAR* w, int32_t n)
 {
     int latin1 = 1;
@@ -20,7 +18,7 @@ static void* pe_make_string(const WCHAR* w, int32_t n)
     ReflectionClass* ba = jnative_get_byte_array_class();
     int32_t bytes = latin1 ? n : n * 2;
     void* value = jnative_array_alloc_with_class(ba, bytes + 2, 1);
-    void* s = value ? calloc(1, 32) : NULL;
+    void* s = value ? jnative_alloc_object(jnative_class_by_name("java/lang/String")) : NULL;
     if (s == NULL) __jnative_throw_out_of_memory_error_ctx("ProcessEnvironment.environmentBlock");
     *(int32_t*)((char*)value + JAVA_ARR_LENGTH_OFFSET) = bytes;
     uint8_t* d = (uint8_t*)value + JAVA_ARR_HDR;
@@ -34,10 +32,9 @@ static void* pe_make_string(const WCHAR* w, int32_t n)
     }
     d[bytes] = 0;
     d[bytes + 1] = 0;
-    *(void**)s = (void*)&vtable_java_lang_String;
     __jnative_rc_inc(value);
-    *(void**)((char*)s + 8) = value;
-    *(uint8_t*)((char*)s + 16) = latin1 ? 0 : 1;
+    JN_SET_FIELD_REF(s, JN_OFF(String_value), value);
+    *(uint8_t*)((char*)s + JN_OFF(String_coder)) = latin1 ? 0 : 1;
     return s;
 }
 
@@ -86,7 +83,6 @@ void* __jnative_fn_java_lang_ProcessEnvironment_environ_____B(void)
     if (result == NULL) __jnative_throw_out_of_memory_error_ctx("ProcessEnvironment.environ");
     if (count == 0) return result;
 
-    void** slots = (void**)jnative_array_data(result);
     int32_t j = 0;
     for (int32_t i = 0; env[i] != NULL && j < count; i++) {
         const char* eq = strchr(env[i], '=');
@@ -98,8 +94,8 @@ void* __jnative_fn_java_lang_ProcessEnvironment_environ_____B(void)
         }
         __jnative_rc_inc(name);
         __jnative_rc_inc(value);
-        slots[2 * j] = name;
-        slots[2 * j + 1] = value;
+        jn_arr_put(result, 2 * j, name);
+        jn_arr_put(result, 2 * j + 1, value);
         j++;
     }
     return result;

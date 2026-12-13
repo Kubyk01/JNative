@@ -115,6 +115,8 @@ public class LlvmRuntime {
             declare void @__jnative_run_parallel(i8**, i32)
             declare i8* @malloc(i64)
             declare i8* @calloc(i64, i64)
+            declare i8* @__jnative_obj_alloc(i64)
+            declare i8* @__jnative_stack_alloc(i64)
             declare void @free(i8*)
             declare void @__jnative_free(i8*)
             declare void @__jnative_free_fast(i8*)
@@ -129,23 +131,36 @@ public class LlvmRuntime {
             declare i8* @__jnative_rc_new_array(i8*, i32, i32, i8**)
             declare void @__jnative_rc_stack_push(i8*, i8**)
             declare void @__jnative_rc_hold(i8**, i8*)
+            declare void @__jnative_rc_thread_attach()
             declare void @__jnative_rc_thread_exit()
             declare void @__jnative_rc_inc(i8*)
             declare void @__jnative_rc_pin(i8*)
             declare void @__jnative_rc_capture(i8*, i8*)
             declare void @__jnative_rc_dec(i8*)
             declare void @__jnative_rc_drop(i8*)
+            declare void @__jnative_rc_temp_dead(i8*)
             declare void @__jnative_weak_forget(i8*)
-            declare void @__jnative_weak_store(i8**, i8*)
-            declare i8* @__jnative_weak_load(i8**, i8**)
-            declare void @__jnative_rc_cas(i32, i8*, i8*)
+            declare void @__jnative_weak_store_ref(i8*, i8*)
+            declare i8* @__jnative_weak_load_ref(i8*, i8**)
             declare i8** @__jnative_rc_frame_enter(i32)
             declare void @__jnative_rc_frame_exit(i8**, i32, i8*)
+            declare i32 @__jnative_rc_native_enter()
+            declare void @__jnative_rc_native_exit(i32, i8*)
+            declare void @__jnative_referent_store(i8*, i8*)
+            declare void @__jnative_rc_cyclic(i8*)
             declare i8* @__jnative_rc_load(i8**, i8**)
             declare i8* @__jnative_rc_load_ret(i8**)
             declare void @__jnative_rc_store(i8**, i8*, i8*)
             declare i8* @__jnative_rc_cae(i8**, i8*, i8*, i8**)
             declare i8* @__jnative_rc_cae_in(i8**, i8*, i8*, i8**, i8*)
+            declare i32 @__jnative_rc_cas_in(i8**, i8*, i8*, i8*)
+            declare i8* @__jnative_rc_swap_in(i8**, i8*, i8**, i8*)
+            declare i8* @__jnative_rc_load_ref(i8*, i8**)
+            declare i8* @__jnative_rc_load_ret_ref(i8*)
+            declare void @__jnative_rc_store_ref(i8*, i8*, i8*)
+            declare i8* @__jnative_rc_cae_in_ref(i8*, i8*, i8*, i8**, i8*)
+            declare i32 @__jnative_rc_cas_in_ref(i8*, i8*, i8*, i8*)
+            declare i8* @__jnative_rc_swap_in_ref(i8*, i8*, i8**, i8*)
             declare void @__jnative_ebr_pin()
             declare void @__jnative_ebr_unpin()
             declare void @__jnative_ebr_retire(i8*)
@@ -270,7 +285,7 @@ public class LlvmRuntime {
         return """
             %JNativeIfaceMapEntry = type { i32, i8** }
             %JNativeIfaceMap      = type { i32, %JNativeIfaceMapEntry* }
-            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8* }
+            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8* }
             """;
     }
 

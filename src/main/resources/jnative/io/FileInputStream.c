@@ -37,11 +37,9 @@
  *
  *     [ 8-byte vtable ][ int32 fd ][ long handle ]
  */
-#define FIS_FD_OFFSET   8
-#define FIS_PATH_OFFSET 16
 
 static inline void* fis_fd_object(void* this_fis) {
-    return *(void**)((char*)this_fis + FIS_FD_OFFSET);
+    return JN_FIELD_REF(this_fis, JN_OFF(FileInputStream_fd));
 }
 
 static inline int32_t fis_raw_fd(void* this_fis) {

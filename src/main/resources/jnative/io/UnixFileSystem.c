@@ -28,8 +28,6 @@
 #  endif
 #endif
 
-#define FILE_HEADER_SIZE 8
-#define FILE_PATH_OFFSET FILE_HEADER_SIZE
 
 #define BA_EXISTS    0x01
 #define BA_REGULAR   0x02
@@ -58,7 +56,7 @@ static int extract_file_path_wide(void* file_obj, wchar_t* out, int out_cap) {
     if (out_cap <= 0) return -1;
     out[0] = 0;
     if (file_obj == NULL) return -1;
-    void* path_str = *(void**)((char*)file_obj + FILE_PATH_OFFSET);
+    void* path_str = JN_FIELD_REF(file_obj, JN_OFF(File_path));
     if (path_str == NULL) return -1;
     int32_t len = 0;
     const char* utf8 = __jnative_read_string_bytes(path_str, &len);
@@ -313,7 +311,7 @@ static int extract_file_path(void* file_obj, char* out, size_t out_cap) {
     if (out_cap == 0) return -1;
     out[0] = '\0';
     if (file_obj == NULL) return -1;
-    void* path_str = *(void**)((char*)file_obj + FILE_PATH_OFFSET);
+    void* path_str = JN_FIELD_REF(file_obj, JN_OFF(File_path));
     if (path_str == NULL) return -1;
     int32_t n = __jnative_read_string_into(path_str, out, (int32_t)out_cap);
     return (n < 0) ? -1 : 0;
