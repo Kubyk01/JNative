@@ -82,6 +82,38 @@ java -jar jnative.jar analyze app.jar \
 java -jar jnative.jar analyze app.jar --entry com.example.Main --no-compile
 ```
 
+## Adding to Your Project
+
+JNative is a Maven plugin published to Maven Central. Add it to the `pom.xml` of the project you want to compile:
+
+```xml
+<plugin>
+  <groupId>io.github.kubyk01</groupId>
+  <artifactId>JNative</artifactId>
+  <version>0.1</version>
+  <executions>
+    <execution>
+      <goals>
+        <goal>analyze</goal>
+      </goals>
+    </execution>
+  </executions>
+  <configuration>
+    <entryClass>com.example.Main</entryClass>
+  </configuration>
+</plugin>
+```
+
+Then run:
+
+```bash
+mvn package
+```
+
+The plugin reads the project JAR built at `target/<finalName>.jar` and writes the native executable next to it. All options from the table below are available as configuration elements (`<entryClass>`, `<outputFile>`, `<optimizationLevel>`, `<target>`, ...) or as `-Djnative.*` properties, for example `-Djnative.optimization-level=3`.
+
+To use JNative without Maven, download `JNative-0.1.jar` from the [releases](https://github.com/Kubyk01/JNative/releases) and run the CLI as shown in [Usage](#usage).
+
 ## Commands
 
 ### `inspect`
