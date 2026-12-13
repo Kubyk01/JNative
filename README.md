@@ -87,21 +87,29 @@ java -jar jnative.jar analyze app.jar --entry com.example.Main --no-compile
 JNative is a Maven plugin published to Maven Central. Add it to the `pom.xml` of the project you want to compile:
 
 ```xml
-<plugin>
-  <groupId>io.github.kubyk01</groupId>
-  <artifactId>JNative</artifactId>
-  <version>0.1</version>
-  <executions>
-    <execution>
-      <goals>
-        <goal>analyze</goal>
-      </goals>
-    </execution>
-  </executions>
-  <configuration>
-    <entryClass>com.example.Main</entryClass>
-  </configuration>
-</plugin>
+<properties>
+  <jnative.version>0.0.1</jnative.version>
+</properties>
+
+<build>
+  <plugins>
+    <plugin>
+      <groupId>io.github.kubyk01</groupId>
+      <artifactId>JNative</artifactId>
+      <version>${jnative.version}</version>
+      <executions>
+        <execution>
+          <goals>
+            <goal>analyze</goal>
+          </goals>
+        </execution>
+      </executions>
+      <configuration>
+        <entryClass>com.example.Main</entryClass>
+      </configuration>
+    </plugin>
+  </plugins>
+</build>
 ```
 
 Then run:

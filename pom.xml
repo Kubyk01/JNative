@@ -5,11 +5,32 @@
 
   <groupId>io.github.kubyk01</groupId>
   <artifactId>JNative</artifactId>
-  <version>0.1</version>
+  <version>0.0.1</version>
   <packaging>maven-plugin</packaging>
 
   <name>JNative</name>
+  <description>Ahead-of-Time Compiler from JVM Bytecode to Native Executable with Static Lifetime Management</description>
   <url>https://github.com/Kubyk01/JNative</url>
+
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <id>Kubyk01</id>
+      <name>Kubyk01</name>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:git://github.com/Kubyk01/JNative.git</connection>
+    <developerConnection>scm:git:ssh://github.com/Kubyk01/JNative.git</developerConnection>
+    <url>https://github.com/Kubyk01/JNative</url>
+  </scm>
 
   <properties>
     <java.version>21</java.version>
@@ -163,15 +184,19 @@
           <goalPrefix>jnative</goalPrefix>
         </configuration>
       </plugin>
+
+      <plugin>
+        <groupId>org.sonatype.central</groupId>
+        <artifactId>central-publishing-maven-plugin</artifactId>
+        <version>0.12.0</version>
+        <extensions>true</extensions>
+        <configuration>
+          <publishingServerId>central</publishingServerId>
+          <autoPublish>true</autoPublish>
+        </configuration>
+      </plugin>
     </plugins>
   </build>
-
-  <distributionManagement>
-    <repository>
-      <id>central</id>
-      <url>https://central.sonatype.com/repository/maven-releases/</url>
-    </repository>
-  </distributionManagement>
 
   <profiles>
     <profile>

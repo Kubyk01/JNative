@@ -71,7 +71,7 @@ jobs:
         run: mvn org.codehaus.mojo:versions-maven-plugin:2.18.0:set -DnewVersion="${GITHUB_REF_NAME#v}" -DgenerateBackupPoms=false -B
 
       - name: Deploy to Maven Central (skip tests)
-        run: mvn deploy -DskipTests -P release -B
+        run: mvn deploy -DskipTests -P release -B -Dmaven.repository.credentialScope=id
         env:
           MAVEN_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
