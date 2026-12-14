@@ -230,8 +230,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         for (Function f : jnLoop2) {
             if (f.getEntryBlock() != null) toEmit.add(f);
         }
-        toEmit.sort(Comparator.comparing(f ->
-            f.getOwnerClass() == null ? "" : f.getOwnerClass()));
+        toEmit.sort(Comparator.comparing((Function f) ->
+            f.getOwnerClass() == null ? "" : f.getOwnerClass()).thenComparing(Function::getName));
 
 
         int totalToEmit = toEmit.size();
@@ -311,13 +311,12 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
         }
 
-        // ---- 2. Deferred strings are now fully known. Collect them. ----
-        String deferred = globalEmitter.generateDeferredStringConstants();
+        // A new diagnostic string should not invalidate the startup code in
+        // _module.ll. Emit these constants through the data-only shard path.
+        spoolGlobalUnits(globalEmitter.generateDeferredStringConstants(), spoolDir,
+                partIndex, globalUnits, knownGlobals, globalFunctionDecls);
 
-        // ---- 3. Index the deferred string definitions as well. ----
-        knownGlobals.putAll(parseGlobalDecls(deferred));
-
-        // ---- 4. Functions without bodies: declarations for _module.ll. ----
+        // ---- 3. Functions without bodies: declarations for _module.ll. ----
         //         moduleAvailable = everything already defined OR declared in
         //         _module.ll; the module extern pass must skip these, because
         //         LLVM rejects both a redeclaration and a declaration of a
@@ -331,10 +330,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
         } }
         boolean jniResolveDeclared = false;
-        List<? extends Function> jnLoop4 = new ArrayList<>(module.getFunctions());
-        for (Function func : jnLoop4) {
-            if (func.getEntryBlock() == null
-                && func.isJniNative()
+        List<Function> declarations = new ArrayList<>();
+        for (Function func : module.getFunctions()) {
+            if (func.getEntryBlock() == null) declarations.add(func);
+        }
+        declarations.sort(Comparator.comparing(Function::getName));
+        for (Function func : declarations) {
+            if (func.isJniNative()
                 && func.getJniMethodName() != null
                 && moduleAvailable.add(func.getName())) {
                 if (!jniResolveDeclared) {
@@ -344,8 +346,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 moduleDecls.append(emitJniTrampoline(func));
                 continue;
             }
-            if (func.getEntryBlock() == null
-                && moduleAvailable.add(func.getName())) {
+            if (moduleAvailable.add(func.getName())) {
                 if (func.getName().startsWith("__jnative_fn_")
                     && !func.getName().startsWith("__jnative_fn_java_lang_invoke_MethodHandle_invoke")) {
                     moduleDecls.append(emitWeakNativeDefault(func));
@@ -362,10 +363,10 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
         }
 
-        // ---- 5. Write _module.ll. ----
+        // ---- 4. Write _module.ll. ----
         //
         // Order: the filtered prelude, then the externs, then the tail
-        // (deferred + owner-less bodies + moduleDecls + runInit + main).
+        // (owner-less bodies + moduleDecls + runInit + main).
         //
         // The tail is assembled into a single string first, so the prelude
         // filter and the extern pass both see exactly the same content and do
@@ -377,8 +378,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             : "";
         Files.deleteIfExists(moduleSpool);
 
-        String moduleTail = deferred
-            + "\n" + moduleBodies
+        String moduleTail = moduleBodies
             + moduleDecls
             + runInit
             + main;
@@ -816,26 +816,6 @@ public class LlvmGenerator implements LlvmGeneratorPort {
 
     private record GlobalDefinition(String name, GlobalDecl declaration, int end,
                                     int localLinkage, int linkageEnd) {}
-
-    /** Indexes the globals that can be referenced from another translation unit. */
-    private static Map<String, GlobalDecl> parseGlobalDecls(String src) {
-        Map<String, GlobalDecl> out = new HashMap<>();
-        for (int i = 0; i < src.length();) {
-            int lineEnd = src.indexOf('\n', i);
-            if (lineEnd < 0) lineEnd = src.length();
-            GlobalDefinition definition = src.charAt(i) == '@'
-                ? readGlobalDefinition(src, i, lineEnd) : null;
-            if (definition == null) {
-                i = lineEnd < src.length() ? lineEnd + 1 : lineEnd;
-                continue;
-            }
-            if (definition.localLinkage() < 0) {
-                out.put(definition.name(), definition.declaration());
-            }
-            i = definition.end();
-        }
-        return out;
-    }
 
     private static GlobalDefinition readGlobalDefinition(String src, int start, int lineEnd) {
         int eq = src.indexOf('=', start, lineEnd);
@@ -1516,7 +1496,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             + global + ", i32 0, i32 0)";
     }
 
-    private String emitJniTrampoline(Function func) {
+    static String emitJniTrampoline(Function func) {
         String sym = func.getName();
         String owner = func.getOwnerClass();
         String method = func.getJniMethodName();
@@ -1562,7 +1542,16 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             sb.append("  call void %fn(").append(args).append(")\n");
             sb.append("  ret void\n");
         } else {
+            // These Netty waits take primitive coordinates and do not touch
+            // Java roots while parked. Let RC snapshot an idle event loop.
+            boolean epollWait = "io/netty/channel/epoll/Native".equals(owner)
+                    && switch (method + desc) {
+                        case "epollWait0(IJIIIIJ)J", "epollWait(IJII)I", "epollBusyWait0(IJI)I" -> true;
+                        default -> false;
+                    };
+            if (epollWait) sb.append("  %blocked = call i8* @__jnative_block_begin()\n");
             sb.append("  %r = call ").append(nativeRet).append(" %fn(").append(args).append(")\n");
+            if (epollWait) sb.append("  call void @__jnative_block_end(i8* %blocked)\n");
             if (boolRet) {
                 sb.append("  %b = icmp ne i8 %r, 0\n");
                 sb.append("  ret i1 %b\n");
@@ -2196,12 +2185,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 }
             }
         }
-        {
-            for (Instruction inst : lambdaInsts) {
-                InvokeDynamicInfo info = (InvokeDynamicInfo) inst.getInvokedynamicData();
-                ResolvedCall call = info.resolvedCall();
-                createLambdaAdaptor(call, info);
-            }
+        lambdaInsts.sort(Comparator.comparing(inst ->
+            ((InvokeDynamicInfo) inst.getInvokedynamicData()).resolvedCall().getLambdaStructName()));
+        for (Instruction inst : lambdaInsts) {
+            InvokeDynamicInfo info = (InvokeDynamicInfo) inst.getInvokedynamicData();
+            createLambdaAdaptor(info.resolvedCall(), info);
         }
     }
 

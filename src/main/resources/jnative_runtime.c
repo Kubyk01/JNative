@@ -3117,6 +3117,9 @@ JN_LINE(int, jn_recon_sweeping, 0);
 static void** jn_exc_slot(void);
 
 static JnHoldThread*           jn_hold_threads;
+// Registration records are reused, never freed. This hint only delays a
+// retry. The locked pass still validates every live thread's snapshot.
+static JnHoldThread* jn_recon_waiting_for;
 JN_LINE(jn_mutex_t, jn_hold_list_lock, JN_MUTEX_INITIALIZER);
 #define jn_hold_list_lock (jn_hold_list_lock_line.v)
 static __thread JnHoldThread*  jn_hold_self;
@@ -3332,6 +3335,7 @@ static int jn_recon_try(JnHoldThread* self) {
                 jn_ack(t);
                 jn_enter_native(t);
             } else if (__atomic_load_n(&t->acked, __ATOMIC_SEQ_CST) != target) {
+                __atomic_store_n(&jn_recon_waiting_for, t, __ATOMIC_RELEASE);
                 if (jn_stats_on) __atomic_add_fetch(&jn_stat_recon_waits, 1, __ATOMIC_RELAXED);
                 jn_mutex_unlock(&jn_hold_list_lock);
                 return 0;
@@ -3369,8 +3373,17 @@ static int jn_recon_try(JnHoldThread* self) {
 }
 
 static void jn_recon_step(JnHoldThread* self) {
+    // Avoid contending on the gate and rescanning the list on every call
+    // while the same mutator has yet to acknowledge, block or exit.
+    JnHoldThread* pending = __atomic_load_n(&jn_recon_waiting_for, __ATOMIC_ACQUIRE);
+    if (pending != NULL && __atomic_load_n(&pending->live, __ATOMIC_ACQUIRE)
+        && __atomic_load_n(&pending->state, __ATOMIC_ACQUIRE) == JN_TS_RUNNING) {
+        uint64_t target = __atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE);
+        if (target && __atomic_load_n(&pending->acked, __ATOMIC_ACQUIRE) != target) return;
+    }
     if (__atomic_load_n(&jn_recon_gate, __ATOMIC_RELAXED)
         || __atomic_exchange_n(&jn_recon_gate, 1, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&jn_recon_waiting_for, NULL, __ATOMIC_RELEASE);
     int started = jn_recon_try(self);
     __atomic_store_n(&jn_recon_gate, 0, __ATOMIC_RELEASE);
     if (started) jn_recon_leave(jn_recon_drain());

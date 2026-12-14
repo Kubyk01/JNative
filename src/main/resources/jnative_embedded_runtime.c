@@ -5,6 +5,10 @@
 #include <errno.h>
 #include <limits.h>
 #include <wchar.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static jn_once_t runtime_once = JN_ONCE_INIT;
 static char* runtime_home;
@@ -278,6 +282,20 @@ static void initialize_runtime_directory(void) {
         if (close(fd) != 0) runtime_failure(path);
         free(path);
     }
+#if defined(__linux__)
+    // Drop only whole pages of the read-only, file-backed payload. Later
+    // resource lookups can still fault them in from the executable.
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+        uintptr_t base = (uintptr_t)jnative_runtime_data;
+        size_t skip = ((size_t)page - base % page) % page;
+        if (jnative_runtime_data_size > skip) {
+            size_t bytes = (size_t)jnative_runtime_data_size - skip;
+            bytes -= bytes % page;
+            if (bytes) (void)madvise((void*)(base + skip), bytes, MADV_DONTNEED);
+        }
+    }
+#endif
 }
 
 const char* __jnative_runtime_java_home(void) {

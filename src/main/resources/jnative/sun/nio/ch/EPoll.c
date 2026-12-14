@@ -91,7 +91,7 @@ int32_t __jnative_fn_sun_nio_ch_EPoll_wait__IJII_I(
 
     int n;
     do {
-        n = epoll_wait(epfd, events, numfds, timeout);
+        n = JN_BLOCKING(epoll_wait(epfd, events, numfds, timeout));
     } while (n < 0 && errno == EINTR);
 
     if (n < 0) {

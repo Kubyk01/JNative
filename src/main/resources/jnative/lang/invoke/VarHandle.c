@@ -775,21 +775,6 @@ int64_t __jnative_fn_java_lang_invoke_VarHandle_getAndAddRelease___JIJ_J(
 }
 
 /* ===========================================================================
- *  Legacy void** entry points (kept for older call shapes)
- * =========================================================================== */
-
-void __jnative_fn_java_lang_invoke_VarHandle_get___V_V(void **args) {
-    (void)args;
-}
-
-int __jnative_fn_java_lang_invoke_VarHandle_get___V_I(void **args) {
-    if (args == NULL || args[1] == NULL || args[2] == NULL) return 0;
-    void*  array = args[1];
-    int32_t index = *(int32_t*)args[2];
-    return __jnative_fn_java_lang_invoke_VarHandle_get___BI_I(array, index);
-}
-
-/* ===========================================================================
  *  Generic single-Object accessors.
  *
  *  Read or write the single instance reference field of the receiver,

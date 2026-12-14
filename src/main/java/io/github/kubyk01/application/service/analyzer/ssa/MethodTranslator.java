@@ -32,7 +32,9 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 import java.util.*;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 @Slf4j
 public class MethodTranslator extends MethodVisitor {
@@ -49,23 +51,19 @@ public class MethodTranslator extends MethodVisitor {
     private final Set<Label> handlerLabels = new HashSet<>();
     private final DependencyResolver resolver;
 
-    /**
-     * Process-wide source of unique lambda identifiers.
-     *
-     * <p>{@code LlvmGenerator.createLambdaAdaptor} derives the adaptor
-     * function name from the lambda id and skips generation when a
-     * function with that name already exists in the module. That
-     * de-duplication is only sound if lambda ids are unique across every
-     * {@link MethodTranslator} instance contributing to one module. A
-     * per-instance counter combined with {@code
-     * System.identityHashCode(this)} made uniqueness depend on object
-     * identity, which is not part of the contract and collides whenever
-     * identity hash codes repeat — silently merging two distinct adaptors
-     * into one function. A single static counter removes the dependency
-     * entirely, and {@link AtomicInteger} keeps the increment correct if
-     * translation ever runs concurrently.</p>
-     */
-    private static final AtomicInteger GLOBAL_LAMBDA_COUNTER = new AtomicInteger();
+    // One translator per method. Unrelated methods and worker scheduling must
+    // never renumber the lambda structs, adaptors and vtables in this method.
+    private int lambdaOrdinal;
+
+    static String lambdaId(MethodReference method, int ordinal) {
+        try {
+            String key = method.getOwner() + "\0" + method.getName() + "\0" + method.getDescriptor();
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            return "lambda_" + HexFormat.of().formatHex(hash) + "_" + ordinal;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
+    }
 
     private final Map<Label, Integer> labelStackBase = new HashMap<>();
     private final Map<Label, Integer> labelStackHeight = new HashMap<>();
@@ -183,8 +181,7 @@ public class MethodTranslator extends MethodVisitor {
             slot++;
             ordinal++;
         }
-        List<? extends Type> jnLoop1 = paramTypes;
-        for (Type pt : jnLoop1) {
+        for (Type pt : paramTypes) {
             params.add(new Parameter(pt, slot, ordinal));
             slot += (pt == Type.LONG || pt == Type.DOUBLE) ? 2 : 1;
             ordinal++;
@@ -193,8 +190,7 @@ public class MethodTranslator extends MethodVisitor {
         currentFunction = builder.createFunctionWithSlots(mangledName, returnType, params);
         currentFunction.setOwnerClass(methodRef.getOwner());
 
-        List<? extends Parameter> jnLoop2 = params;
-        for (Parameter p : jnLoop2) {
+        for (Parameter p : params) {
             frame.setLocal(p.getIndex(), p);
         }
 
@@ -808,34 +804,30 @@ public class MethodTranslator extends MethodVisitor {
         recordBlockOffset();
         // Keep as instanceof chain: javac emits an invokedynamic type switch
         // for pattern switches, which JNative cannot translate yet.
-        if (value instanceof Integer i) {
-            handlers.pushInt(i);
-        } else if (value instanceof Long l) {
-            handlers.pushLong(l);
-        } else if (value instanceof Float v) {
-            handlers.pushFloat(v);
-        } else if (value instanceof Double v) {
-            handlers.pushDouble(v);
-        } else if (value instanceof String) {
-            frame.push(new Constant(Type.reference("java/lang/String"), value));
-        } else if (value instanceof org.objectweb.asm.Type asmType) {
-            int sort = asmType.getSort();
-            if (sort == org.objectweb.asm.Type.OBJECT) {
-                String internalName = asmType.getInternalName();
-                lastLoadedClass = internalName;
-                if (isClassMirrorAvailable(internalName)) {
-                    frame.push(new Constant(Type.reference("java/lang/Class"), internalName));
+        switch (value) {
+            case Integer i -> handlers.pushInt(i);
+            case Long l -> handlers.pushLong(l);
+            case Float v -> handlers.pushFloat(v);
+            case Double v -> handlers.pushDouble(v);
+            case String s -> frame.push(new Constant(Type.reference("java/lang/String"), value));
+            case org.objectweb.asm.Type asmType -> {
+                int sort = asmType.getSort();
+                if (sort == org.objectweb.asm.Type.OBJECT) {
+                    String internalName = asmType.getInternalName();
+                    lastLoadedClass = internalName;
+                    if (isClassMirrorAvailable(internalName)) {
+                        frame.push(new Constant(Type.reference("java/lang/Class"), internalName));
+                    } else {
+                        emitClassLiteralForMissingClass(internalName);
+                    }
+                } else if (sort == org.objectweb.asm.Type.ARRAY) {
+                    frame.push(new Constant(Type.reference("java/lang/Class"),
+                        asmType.getDescriptor()));
                 } else {
-                    emitClassLiteralForMissingClass(internalName);
+                    frame.push(new Constant(Type.NULL, null));
                 }
-            } else if (sort == org.objectweb.asm.Type.ARRAY) {
-                frame.push(new Constant(Type.reference("java/lang/Class"),
-                    asmType.getDescriptor()));
-            } else {
-                frame.push(new Constant(Type.NULL, null));
             }
-        } else {
-            frame.push(new Constant(Type.UNKNOWN, value));
+            case null, default -> frame.push(new Constant(Type.UNKNOWN, value));
         }
     }
 
@@ -947,8 +939,7 @@ public class MethodTranslator extends MethodVisitor {
 
         Instruction inst = new Instruction(Opcode.INVOKEDYNAMIC);
         inst.setInvokedynamicData(info);
-        List<? extends Value> jnLoop3 = captured;
-        for (Value v : jnLoop3) {
+        for (Value v : captured) {
             inst.addOperand(v);
         }
 
@@ -976,7 +967,7 @@ public class MethodTranslator extends MethodVisitor {
             org.objectweb.asm.Type samType = (org.objectweb.asm.Type) bsmArgs[0];
             String interfaceMethodSig = samName + samType.getDescriptor();
 
-            String lambdaId = "lambda_" + GLOBAL_LAMBDA_COUNTER.incrementAndGet();
+            String lambdaId = lambdaId(methodRef, lambdaOrdinal++);
 
             List<Type> capturedTypes = captured.stream()
                 .map(Value::getType)
@@ -1030,8 +1021,7 @@ public class MethodTranslator extends MethodVisitor {
             }
         }
 
-        List<? extends IndirectBranchTerminator> jnLoop4 = indirectBranches;
-        for (IndirectBranchTerminator ibt : jnLoop4) {
+        for (IndirectBranchTerminator ibt : indirectBranches) {
             int var = -1;
             if (ibt.getTargetBlock() instanceof Temporary t
                     && t.getDefiningInstruction() != null) {
@@ -1072,8 +1062,7 @@ public class MethodTranslator extends MethodVisitor {
         // where the offset hook did not fire, so the fix never makes
         // things worse.
         // ------------------------------------------------------------------
-        List<? extends TryCatchRange> jnLoop5 = tryCatchRanges;
-        for (TryCatchRange range : jnLoop5) {
+        for (TryCatchRange range : tryCatchRanges) {
             BasicBlock rangeStart   = labelToBlock.get(range.start);
             BasicBlock rangeEnd     = labelToBlock.get(range.end);
             BasicBlock rangeHandler = labelToBlock.get(range.handler);
@@ -1121,8 +1110,7 @@ public class MethodTranslator extends MethodVisitor {
     }
 
     private void addExceptionalEdges() {
-        List<? extends TryCatchRange> jnLoop7 = tryCatchRanges;
-        for (TryCatchRange range : jnLoop7) {
+        for (TryCatchRange range : tryCatchRanges) {
             BasicBlock handlerBlock = labelToBlock.get(range.handler);
             if (handlerBlock == null) continue;
 

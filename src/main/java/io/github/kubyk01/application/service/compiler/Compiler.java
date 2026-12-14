@@ -204,7 +204,7 @@ public class Compiler implements CompilerPort {
             // ------------------------------------------------------------------
             // 2. Extract per-class native sources.
             // ------------------------------------------------------------------
-            Set<String> classesToCompile = new HashSet<>(usedClasses);
+            Set<String> classesToCompile = new TreeSet<>(usedClasses);
             classesToCompile.addAll(collectReferencedNativeClasses(module, resolver));
             List<Path> extraSources = extractSystemNativeSources(classesToCompile, tempDir);
 
@@ -356,6 +356,7 @@ public class Compiler implements CompilerPort {
             } else if (!target.isDarwin()) {
                 linkCmd.add("-no-pie");
             }
+            appendRuntimeImageLayout(linkCmd, target, tempDir);
 
             List<String> objectLines = new ArrayList<>(tasks.size());
             for (CompileTask task : tasks) {
@@ -1253,6 +1254,26 @@ public class Compiler implements CompilerPort {
         }
     }
 
+    static void appendRuntimeImageLayout(List<String> command, TargetPlatform target, Path tempDir)
+            throws IOException {
+        String triple = target.triple().toLowerCase(Locale.ROOT);
+        if (!(triple.startsWith("x86_64-") || triple.startsWith("amd64-"))
+                || !triple.contains("-linux")) return;
+
+        // The small code model and crtbegin.o use signed 32-bit addresses for
+        // globals. Keep the payload out of .rodata so its size doesn't push
+        // .data and .bss out of range. Only the image base needs to be near.
+        Path script = tempDir.resolve("jnative_runtime_image.ld");
+        Files.writeString(script, """
+                SECTIONS {
+                    .jnative_image : { *(.rodata.jnative_runtime) }
+                }
+                INSERT AFTER .bss;
+                """, StandardCharsets.UTF_8);
+        appendLinkerArgument(command, "-T");
+        appendLinkerArgument(command, script.toAbsolutePath().toString());
+    }
+
     private static void appendLinkerArgument(List<String> command, String argument) {
         command.add("-Xlinker");
         command.add(argument);
@@ -1382,6 +1403,7 @@ public class Compiler implements CompilerPort {
     // relocations still reference the optimized functions in the final link.
     static String unitLtoFlag(String requested, String fileName, boolean symbolTable) {
         if ("-flto=thin".equals(requested) && (symbolTable
+                || fileName.equals("_resources.ll") || fileName.equals("jnative_runtime_files.c")
                 || (fileName.startsWith("_globals") && fileName.endsWith(LlvmUtil.DATA_IR_SUFFIX)))) {
             return "-fno-lto";
         }
@@ -1400,7 +1422,7 @@ public class Compiler implements CompilerPort {
             List<String> command = new ArrayList<>(List.of(compiler, "-c", "-x", "assembler"));
             if (!isMinGwWrapper(compiler)) command.add("--target=" + target.triple());
             command.addAll(List.of(task.src.toString(), "-o", task.obj.toString()));
-            runCompileCommand(command, task, target);
+            runCompileCommand(new ProcessBuilder(command), task, target);
             return;
         }
 
@@ -1414,14 +1436,19 @@ public class Compiler implements CompilerPort {
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
 
+        List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
+        // User flags and cross toolchains may resolve paths relative to the caller.
+        boolean localSource = task.kind == SourceKind.C && "-flto=thin".equals(ltoFlag)
+                && extraCFlags.isEmpty() && sysroot == null && msvcToolchain == null
+                && !isMinGwWrapper(compiler);
+        Path headers = localSource ? Path.of(".") : includeDir;
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
         } else {
-            command.addAll(extraFlags("JNATIVE_EXTRA_CFLAGS"));
-            command.add("-I" + includeDir.toString());
-            Path portability = includeDir.resolve("jnative_portability");
-            if (Files.isDirectory(portability)) {
-                command.add("-I" + portability);
+            command.addAll(extraCFlags);
+            command.add("-I" + headers);
+            if (Files.isDirectory(includeDir.resolve("jnative_portability"))) {
+                command.add("-I" + headers.resolve("jnative_portability"));
             }
         }
 
@@ -1462,16 +1489,27 @@ public class Compiler implements CompilerPort {
             if (sysroot != null) command.add("--sysroot=" + sysroot);
         }
 
-        command.add(task.src.toString());
-        command.add("-o");
-        command.add(task.obj.toString());
-
-        runCompileCommand(command, task, target);
+        runCompileCommand(compileProcess(command, task.src, task.obj, localSource ? includeDir : null),
+                task, target);
     }
 
-    private void runCompileCommand(List<String> command, CompileTask task, TargetPlatform target)
+    static ProcessBuilder compileProcess(List<String> command, Path source, Path object, Path workspace) {
+        // Clang records the input argument verbatim in LLVM source_filename,
+        // even with -ffile-prefix-map. Keep both that and DWARF independent
+        // of the random workspace, without sharing files between builds.
+        if (workspace != null) {
+            command.add("-fdebug-compilation-dir=.");
+            source = workspace.relativize(source);
+            object = object.toAbsolutePath();
+        }
+        command.addAll(List.of(source.toString(), "-o", object.toString()));
+        ProcessBuilder process = new ProcessBuilder(command);
+        if (workspace != null) process.directory(workspace.toFile());
+        return process;
+    }
+
+    private void runCompileCommand(ProcessBuilder pb, CompileTask task, TargetPlatform target)
             throws IOException, InterruptedException {
-        ProcessBuilder pb = new ProcessBuilder(command);
         pb.inheritIO();
         int exit = pb.start().waitFor();
         if (exit != 0) {

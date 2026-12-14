@@ -41,6 +41,7 @@ import org.objectweb.asm.Opcodes;
 import java.util.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 
 import static io.github.kubyk01.util.LlvmUtil.getElementSizeOfType;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
@@ -285,7 +286,7 @@ public class LlvmGlobalEmitter {
     /** Cached output of {@link #generateTypeDefinitions()}. */
     private String cachedTypeDefinitions;
 
-    private final Map<String, String> extraStructs = new ConcurrentHashMap<>();
+    private final Map<String, String> extraStructs = new ConcurrentSkipListMap<>();
 
     // =========================================================================
     //  Native overrides and embedded resources
@@ -489,7 +490,7 @@ public class LlvmGlobalEmitter {
         List<Type> capturedTypes;
     }
 
-    private final Map<String, LambdaInfo> lambdaRegistry = new ConcurrentHashMap<>();
+    private final Map<String, LambdaInfo> lambdaRegistry = new ConcurrentSkipListMap<>();
 
     // =========================================================================
     //  Extra struct / vtable registry
