@@ -1387,6 +1387,16 @@ final class RefCountPlanner {
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
                 if (borrowed.contains(inst)) continue;
+                // A reference checkcast preserves identity. Its source already
+                // has a dedicated frame root for the rest of this straight-line
+                // block. Only elide the duplicate when every use stays here.
+                if (inst.getOpcode() == Opcode.CHECKCAST && !inst.getOperands().isEmpty()
+                        && inst.getOperands().getFirst() instanceof Temporary source
+                        && source.getDefiningInstruction() != null
+                        && source.getDefiningInstruction().getRcHold() >= 0
+                        && f.getBlocks().size() == 1 && block.getTerminator() != null
+                        && block.getTerminator().getTargets().isEmpty()
+                        && block.getInstructions().contains(source.getDefiningInstruction())) continue;
                 if (inst.getOpcode() == Opcode.STORE) {
                     Value stored = inst.getOperands().isEmpty() ? null : inst.getOperands().getFirst();
                     if (inst.getLocalIndex() >= 0 && isReference(stored) && maybeCounted(stored)) {
@@ -1397,7 +1407,10 @@ final class RefCountPlanner {
                         }
                         inst.setRcHold(k);
                     }
-                } else if (isReference(res) && (inst.isRcManagedArray() || inst.isRcWeak() || maybeCounted(res))) {
+                } else if (isReference(res) && !(inst.getOpcode() == Opcode.NEW && inst.isStackAllocated())
+                        && (inst.isRcManagedArray() || inst.isRcWeak() || maybeCounted(res))) {
+                    // Stack objects stay in the frame arena until unwind. Their
+                    // field cleanup remains on the separate stack-drop list.
                     inst.setRcHold(next++);
                 }
                 if (inst.getOpcode() == Opcode.NEW && isCountedType(res == null ? null : res.getType())) {

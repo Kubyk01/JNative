@@ -24,7 +24,7 @@ No JVM. No GC pauses. No runtime interpreter overhead.
 6. **Destructor insertion** — Inserts destructor calls at each allocation's last use. For heap-escaped sites, pairs cleanup with nulling the containing field so later overwrite instrumentation does not double-free.
 7. **Optimizations** — Performs scalar replacement of stack-escaping objects, dead-destructor elimination, and destructor inlining while preserving cycle safety through `__jnative_free`'s static-range check and shutdown guard.
 8. **LLVM IR generation** — Groups class bodies with a default limit of 1 MiB and global definitions with a target of 8 MiB per unit before declarations are added. Each global definition stays intact so runtime tables retain their layout. Files include only the type definitions, externs, and function declarations they reference.
-9. **Native compile and link** — Compiles C and LLVM IR translation units in parallel, scheduling larger sources first. With ThinLTO enabled, C and LLVM IR units produce bitcode and link with `clang -flto=thin -fuse-ld=lld`.
+9. **Native compile and link** — Compiles C and LLVM IR translation units in parallel, scheduling larger sources first. With ThinLTO enabled, JNative combines bitcode and native objects using `clang -flto=thin -fuse-ld=lld`.
 
 ## Supported Languages
 
@@ -142,6 +142,10 @@ jnative analyze <file.jar|dir|.class> [options]
 
 Builds a native executable or, with `--no-compile`, generates LLVM IR only.
 
+The embedded runtime omits `lib/src.zip`, `lib/ct.sym` and `lib/jvm.lib` by default. Pass `-Djnative.embedDevelopmentFiles=true` before `-jar` if the application reads these files. To embed a smaller module set, set `-Djnative.runtimeImageHome=<path>` to a compatible jlink image for the same target and JDK version. Include modules required by reflection and service loading. Analysis still uses the full target JDK.
+
+On Windows, set the environment variable `JN_RC_STATS` to a positive interval in seconds to print live allocation counts, usable bytes, queued zero-count objects, reconciliation activity and cycle-tracking node counts to stderr. These counters cover JNative's managed heap. Leave the variable unset during latency measurements.
+
 Generated IR goes in `target/generated-jnative`, relative to the current working directory. Temporary bodies stay in `target/generated-jnative/.jnative-spool` until generation finishes successfully. Native compiler workspaces, including extracted C sources and object files, are created under `target/generated-jnative/.temp` and removed after each build. Set the JVM property `-Djnative.llvmUnitBytes=<bytes>` before `-jar` to change the class-body grouping limit, or use `0` for one unit per class.
 
 | Option | Description |
@@ -162,11 +166,11 @@ Generated IR goes in `target/generated-jnative`, relative to the current working
 | `--all` | Equivalent to `--classes --alias --escape --lifetime --destructor --reachability`. |
 | `--debug-name` | Restrict analysis output to items whose names contain this substring. |
 | `--cores` | Maximum CPU cores. `0` (default) uses `Runtime.availableProcessors()`. Controls parallel analysis, compilation, and linking. |
-| `-O` | Optimization level `0`–`3` (default: `2`), applied during compilation and explicitly to ThinLTO optimization. `-O0` disables LTO during both compilation and linking. |
+| `-O` | Optimization level `0`–`3` (default: `2`), applied during compilation and LTO linking. Omit `-flto` to disable LTO. |
 | `--target` | LLVM target triple; auto-detected from the build host if omitted. |
 | `--data-layout` | Override the data layout derived from `--target`. |
 
-The `--cores` value sets the linker thread count and, with LTO enabled, the number of LTO backend jobs. With `--cores=0`, JNative uses `Runtime.availableProcessors()`. The build prints the selected worker count before linking.
+By default, the linker and LTO backends use the full `--cores` limit. To cap only LTO links, set `-Djnative.ltoJobs=N` before `-jar` with a positive integer. With ThinLTO, JNative compiles data-only global units (`_globals*.data.ll`) and the Windows self-symbol lookup table directly to native objects. This keeps large tables out of the ThinLTO index. Global units containing functions still use ThinLTO.
 
 ThinLTO links use a persistent LLD cache. By default, its root is `target/generated-jnative/.jnative-thinlto-cache`, which JNative preserves while clearing generated output. The root contains separate entries for each target triple and compiler identity. Set the JVM property `-Djnative.thinLtoCacheDir=<path>` before `-jar` to choose another cache root. LLD prunes the cache on links using `cache_size=25%` by default; set `-Djnative.thinLtoCachePolicy=<policy>` to use another [LLD cache policy](https://clang.llvm.org/docs/ThinLTO.html#cache-pruning). These settings apply to ThinLTO links only.
 

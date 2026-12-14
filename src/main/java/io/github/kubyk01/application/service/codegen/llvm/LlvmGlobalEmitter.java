@@ -3487,6 +3487,7 @@ public class LlvmGlobalEmitter {
     }
 
     private ReflectionParameterData emitReflectionParameterData(
+            Map<List<MethodParameterInfo>, ReflectionParameterData> parameterPool,
             StringBuilder sb,
             StringBuilder strConsts,
             String arrayName,
@@ -3505,8 +3506,10 @@ public class LlvmGlobalEmitter {
             return new ReflectionParameterData("null", 0);
         }
 
+        ReflectionParameterData existing = parameterPool.get(parameters);
+        if (existing != null) return existing;
         String arrayType = "[" + descriptorParameterCount + " x %ReflectionParameter]";
-        sb.append(arrayName).append(" = private constant ").append(arrayType).append(" [");
+        sb.append(arrayName).append(" = constant ").append(arrayType).append(" [");
         for (int i = 0; i < parameters.size(); i++) {
             if (i > 0) sb.append(", ");
             MethodParameterInfo parameter = parameters.get(i);
@@ -3520,10 +3523,13 @@ public class LlvmGlobalEmitter {
 
         String pointer = "getelementptr inbounds (" + arrayType + ", " + arrayType
             + "* " + arrayName + ", i32 0, i32 0)";
-        return new ReflectionParameterData(pointer, descriptorParameterCount);
+        ReflectionParameterData data = new ReflectionParameterData(pointer, descriptorParameterCount);
+        parameterPool.put(List.copyOf(parameters), data);
+        return data;
     }
 
     private String generateReflectionData() {
+        Map<List<MethodParameterInfo>, ReflectionParameterData> parameterPool = new java.util.HashMap<>();
         StringBuilder sb = new StringBuilder();
         StringBuilder strConsts = new StringBuilder();
         sb.append("\n; ----- Reflection data -----\n");
@@ -3989,7 +3995,7 @@ public class LlvmGlobalEmitter {
 
                 String methodVar = "@refmethod_" + cleanClassName + "_" + mangledSuffix;
                 ReflectionParameterData parameterData = emitReflectionParameterData(
-                    sb, strConsts, methodVar + "_parameters", mn, desc);
+                    parameterPool, sb, strConsts, methodVar + "_parameters", mn, desc);
 
                 sb.append(methodVar).append(" = constant %ReflectionMethod { i8* ")
                     .append(ensureStringConstantPtr(strConsts, methodName))
@@ -4152,7 +4158,7 @@ public class LlvmGlobalEmitter {
 
                 String ctorVar = "@refctor_" + cleanClassName + "_" + mangledDesc;
                 ReflectionParameterData parameterData = emitReflectionParameterData(
-                    sb, strConsts, ctorVar + "_parameters", mn, desc);
+                    parameterPool, sb, strConsts, ctorVar + "_parameters", mn, desc);
                 sb.append(ctorVar).append(" = constant %ReflectionConstructor { i8* ")
                     .append(ensureStringConstantPtr(strConsts, desc))
                     .append(", ").append(adaptorPtr)

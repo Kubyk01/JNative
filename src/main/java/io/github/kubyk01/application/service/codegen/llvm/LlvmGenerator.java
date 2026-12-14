@@ -465,7 +465,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         String externs = buildExterns(body, globals, unit.spool() == null ? Map.of() : functions, module);
         String[] wrapped = wrapNativeCalls(body, externs);
         String prelude = buildFilteredPrelude(wrapped[0], wrapped[1], preludeDefs, preludeKeys);
-        writeLl(outputDir.resolve(unit.name()), prelude, wrapped[1], wrapped[0]);
+        String name = unit.name();
+        if (unit.spool() != null && !LlvmUtil.containsFunctionDefinition(prelude)
+                && !LlvmUtil.containsFunctionDefinition(wrapped[1])
+                && !LlvmUtil.containsFunctionDefinition(wrapped[0])) {
+            name = name.substring(0, name.length() - ".ll".length()) + LlvmUtil.DATA_IR_SUFFIX;
+        }
+        writeLl(outputDir.resolve(name), prelude, wrapped[1], wrapped[0]);
         if (unit.spool() != null) Files.deleteIfExists(unit.spool());
     }
 

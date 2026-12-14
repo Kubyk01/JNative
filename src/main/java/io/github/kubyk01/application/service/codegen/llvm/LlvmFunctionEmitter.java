@@ -1668,7 +1668,22 @@ public class LlvmFunctionEmitter {
                     dispatchSlot = globalEmitter.getVirtualSlot(owner, methodName, methodDesc);
                 }
 
-                if (!receiverIsRef || dispatchSlot < 0 || (isInterfaceCall && interfaceId < 0)
+                // Only bypass dispatch for a concrete definition on the symbolic
+                // owner. Inherited methods and runtime replacements keep their slots.
+                boolean exact = false;
+                if (receiverIsRef && !receiverIsArray && !isInterfaceCall && dispatchSlot >= 0) {
+                    var declared = resolver.getMethodNode(owner, methodName, methodDesc);
+                    var cls = resolver.getClassNode(owner);
+                    if (declared != null && cls != null && !declared.isStatic() && !declared.isAbstract()
+                            && (Modifier.isFinal(cls.getAccess()) || Modifier.isFinal(declared.getAccess()))) {
+                        String symbol = LlvmRuntime.mangleMethod(owner, methodName, methodDesc);
+                        Function body = module.getFunction(symbol);
+                        exact = body != null && body.getEntryBlock() != null && symbol.equals(body.getName())
+                                && module.getFunction("__jnative_" + symbol) == null;
+                    }
+                }
+
+                if (exact || !receiverIsRef || dispatchSlot < 0 || (isInterfaceCall && interfaceId < 0)
                         || receiverIsArray) {
 
                     String directOwner = owner;
@@ -1701,6 +1716,8 @@ public class LlvmFunctionEmitter {
                     }
 
                     if (callTarget != null) {
+                        if (exact) emitNullCheck(sb, receiver, ranges,
+                                "receiver of " + owner + "." + methodName + methodDesc);
                         final List<Value> argsForCall = allArgs;
                         final Function calleeForCallFinal = calleeForCall;
                         final Type receiverTypeFinal = receiverType;

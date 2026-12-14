@@ -56,6 +56,7 @@ public class Compiler implements CompilerPort {
             PORTABILITY_DIR + "jnative_portability_windows.c";
     private static final String NATIVE_BASE_PATH = "jnative/";
     private static final String BUILD_ROOT_NAME = "jnative_build_";
+    private static final String LTO_JOBS_PROPERTY = "jnative.ltoJobs";
     private static final String THIN_LTO_CACHE_DIR_PROPERTY = "jnative.thinLtoCacheDir";
     private static final String THIN_LTO_CACHE_POLICY_PROPERTY = "jnative.thinLtoCachePolicy";
     private static final String DEFAULT_THIN_LTO_CACHE_POLICY = "cache_size=25%";
@@ -121,6 +122,7 @@ public class Compiler implements CompilerPort {
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
         final String ltoFlag = resolveLtoFlag(ltoMode);
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
+        final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
         final TargetPlatform target = (targetPlatform != null)
                 ? targetPlatform
@@ -237,7 +239,7 @@ public class Compiler implements CompilerPort {
 
             if (target.isWindows()) {
                 Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target, effectiveCores);
-                tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.C));
+                tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.SYMBOL_TABLE));
             }
 
             int irIndex = 0;
@@ -373,10 +375,11 @@ public class Compiler implements CompilerPort {
                 appendThinLtoCacheOptions(linkCmd, msvcLinker, target,
                         thinLtoCacheDir, thinLtoCachePolicy);
             }
+            int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
             linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
-                effectiveCores, ltoFlag));
+                linkJobs, ltoFlag));
             System.out.println("Linking for target " + target.triple() + " using "
-                    + effectiveCores + " worker(s) ("
+                    + linkJobs + " worker(s) ("
                     + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
                     + ")...");
             log.debug("Link command: {}", linkCmd);
@@ -1255,12 +1258,26 @@ public class Compiler implements CompilerPort {
         command.add(argument);
     }
 
-    private static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
+    static Integer configuredLtoJobs(String value) {
+        if (value == null) return null;
+        try {
+            int jobs = Integer.parseInt(value.trim());
+            if (jobs > 0) return jobs;
+        } catch (NumberFormatException ignored) {
+            // Report the property name for malformed and out-of-range values alike.
+        }
+        throw new IllegalArgumentException(LTO_JOBS_PROPERTY + " must be a positive integer");
+    }
+
+    static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
                                                         int jobs, String ltoFlag) {
         List<String> flags = new ArrayList<>();
         flags.add(ltoFlag);
         flags.add("-O" + optimizationLevel);
         flags.add(msvc ? "-Wl,/threads:" + jobs : "-Wl,--threads=" + jobs);
+        // /OPT:REF enables identical COMDAT folding in lld-link. The runtime
+        // maps return addresses to Java owners for Reflection.getCallerClass().
+        if (msvc) flags.add("-Wl,/opt:noicf");
         if (!"-fno-lto".equals(ltoFlag)) {
             if (msvc) {
                 flags.add("-Wl,/opt:lldltojobs=" + jobs);
@@ -1279,7 +1296,7 @@ public class Compiler implements CompilerPort {
     //  Per-unit compile
     // =====================================================================
 
-    private enum SourceKind { C, IR, ASSEMBLY }
+    private enum SourceKind { C, SYMBOL_TABLE, IR, ASSEMBLY }
 
     private static final class CompileTask {
         private final Path src;
@@ -1361,6 +1378,16 @@ public class Compiler implements CompilerPort {
         }
     }
 
+    // Keep large address tables out of the combined ThinLTO index. Their
+    // relocations still reference the optimized functions in the final link.
+    static String unitLtoFlag(String requested, String fileName, boolean symbolTable) {
+        if ("-flto=thin".equals(requested) && (symbolTable
+                || (fileName.startsWith("_globals") && fileName.endsWith(LlvmUtil.DATA_IR_SUFFIX)))) {
+            return "-fno-lto";
+        }
+        return requested;
+    }
+
     private void compileOne(String compiler, CompileTask task, Path includeDir,
                             int optimizationLevel, String ltoFlag, TargetPlatform target,
                             String sysroot, MsvcToolchain msvcToolchain)
@@ -1383,7 +1410,7 @@ public class Compiler implements CompilerPort {
         command.add("-x");
         command.add(task.kind == SourceKind.IR ? "ir" : "c");
         command.add("-O" + optimizationLevel);
-        command.add(ltoFlag);
+        command.add(unitLtoFlag(ltoFlag, task.src.getFileName().toString(), task.kind == SourceKind.SYMBOL_TABLE));
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
 
@@ -1721,7 +1748,7 @@ public class Compiler implements CompilerPort {
             """
                 #include <stdlib.h>
                 #include <string.h>
-                typedef struct { const char* n; const void* a; } JnSelfSym;
+                #include <stdint.h>
                 """);
         int i = 0;
         for (String sym : exports) {
@@ -1729,23 +1756,57 @@ public class Compiler implements CompilerPort {
               .append(" __asm__(\"").append(prefix).append(sym).append("\");\n");
             i++;
         }
-        sb.append("static const JnSelfSym jn_self_syms[] = {\n");
-        i = 0;
-        for (String sym : exports) {
-            sb.append("    {\"").append(sym).append("\", (const void*)&s").append(i++).append("},\n");
-        }
-        sb.append("    {0, 0}\n};\n")
-          .append("static int jn_self_cmp(const void* k, const void* e) {\n")
-          .append("    return strcmp((const char*)k, ((const JnSelfSym*)e)->n);\n}\n")
-          .append("void* __jnative_self_symbol(const char* name) {\n")
-          .append("    const JnSelfSym* s = (const JnSelfSym*)bsearch(name, jn_self_syms, ")
-          .append(exports.size()).append(", sizeof(JnSelfSym), jn_self_cmp);\n")
-          .append("    return s ? (void*)s->a : NULL;\n}\n");
+        appendSelfLookup(sb, new ArrayList<>(exports));
 
         Path src = tempDir.resolve("jnative_self_symbols.c");
         Files.writeString(src, sb.toString());
         System.out.println("Windows self-symbol table: " + exports.size() + " symbol(s)");
         return src;
+    }
+
+    // One shared prefix per sorted block. Offsets into the byte pool avoid
+    // an absolute pointer (and a PE relocation) for each symbol name.
+    static void appendSelfLookup(StringBuilder sb, List<String> names) {
+        final int block = 16;
+        StringBuilder offsets = new StringBuilder();
+        StringBuilder prefixes = new StringBuilder();
+        sb.append("static const char pool[] =\n");
+        int pos = 0;
+        for (int first = 0; first < names.size(); first += block) {
+            int end = Math.min(first + block, names.size());
+            String a = names.get(first), b = names.get(end - 1);
+            int n = 0;
+            while (n < a.length() && n < b.length() && a.charAt(n) == b.charAt(n)) n++;
+            prefixes.append(pos).append(",\n");
+            sb.append('"').append(a, 0, n).append("\\000\"\n");
+            pos = Math.addExact(pos, n + 1);
+            for (int k = first; k < end; k++) {
+                String name = names.get(k);
+                offsets.append(pos).append(",\n");
+                sb.append('"').append(name, n, name.length()).append("\\000\"\n");
+                pos = Math.addExact(pos, name.length() - n + 1);
+            }
+        }
+        sb.append("\"\";\nstatic const uint32_t prefixes[] = {\n").append(prefixes)
+          .append("0};\nstatic const uint32_t offsets[] = {\n").append(offsets)
+          .append("0};\nstatic const void* const addresses[] = {\n");
+        for (int k = 0; k < names.size(); k++) sb.append("(const void*)&s").append(k).append(",\n");
+        sb.append("0};\n").append("""
+            void* __jnative_self_symbol(const char* name) {
+                size_t lo = 0, hi = %d;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    const char* prefix = pool + prefixes[mid / %d];
+                    size_t n = strlen(prefix);
+                    int cmp = strncmp(name, prefix, n);
+                    if (!cmp) cmp = strcmp(name + n, pool + offsets[mid]);
+                    if (!cmp) return (void*)addresses[mid];
+                    if (cmp < 0) hi = mid;
+                    else lo = mid + 1;
+                }
+                return NULL;
+            }
+            """.formatted(names.size(), block));
     }
 
     /**

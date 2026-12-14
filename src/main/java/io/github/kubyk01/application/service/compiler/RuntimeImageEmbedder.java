@@ -23,6 +23,8 @@ public final class RuntimeImageEmbedder {
 
     static final List<String> DIRECTORIES = List.of("conf", "lib", "legal");
 
+    static final List<String> DEVELOPMENT_FILES = List.of("lib/src.zip", "lib/ct.sym", "lib/jvm.lib");
+
     private RuntimeImageEmbedder() {}
 
     public record Sources(Path assembly, Path table) {}
@@ -45,8 +47,12 @@ public final class RuntimeImageEmbedder {
 
     public static Sources embed(Path javaHome, List<Path> classpath, List<Path> libraries,
                                 Path output, TargetPlatform target, int cores) throws IOException {
-        Path root = javaHome.toAbsolutePath().normalize();
+        // Analysis still uses the full target JDK when embedding a jlink image.
+        String imageHome = System.getProperty("jnative.runtimeImageHome");
+        Path root = (imageHome == null || imageHome.isBlank() ? javaHome : Path.of(imageHome))
+                .toAbsolutePath().normalize();
         validate(root);
+        boolean includeDevelopmentFiles = Boolean.getBoolean("jnative.embedDevelopmentFiles");
         Files.createDirectories(output);
         Map<String, Path> files = new TreeMap<>();
         addFile(files, "release", root.resolve("release"));
@@ -62,7 +68,9 @@ public final class RuntimeImageEmbedder {
                     if (!Files.isRegularFile(entry) || !Files.isReadable(entry)) {
                         throw new IOException("Cannot embed target JDK runtime file: " + entry);
                     }
-                    addFile(files, relativeName(root, entry), entry);
+                    String name = relativeName(root, entry);
+                    if (!includeDevelopmentFiles && DEVELOPMENT_FILES.contains(name)) continue;
+                    addFile(files, name, entry);
                 }
             }
         }
