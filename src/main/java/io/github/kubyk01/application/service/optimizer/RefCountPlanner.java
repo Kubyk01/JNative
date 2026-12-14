@@ -1906,7 +1906,6 @@ final class RefCountPlanner {
     }
 
     private String explainCycle(int start, int n) {
-        PointsToGraph graph = alias.getGraph();
         int unknown = AllocationSite.UNKNOWN.getId();
         Map<Integer, Integer> prev = new HashMap<>();
         Map<Integer, String> how = new HashMap<>();

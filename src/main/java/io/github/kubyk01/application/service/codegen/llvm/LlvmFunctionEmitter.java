@@ -747,8 +747,11 @@ public class LlvmFunctionEmitter {
         if (f.getRcHolds() != 0 || f.getBlocks().size() != 1 || block == null
                 || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
                 || !(block.getTerminator() instanceof ReturnTerminator ret) || ret.getValue() != null
-                || block.getInstructions().size() != 1) return false;
-        Instruction store = block.getInstructions().getFirst();
+                || block.getInstructions().isEmpty()) return false;
+        return block.getInstructions().stream().allMatch(LlvmFunctionEmitter::isArgumentStore);
+    }
+
+    private static boolean isArgumentStore(Instruction store) {
         if (!store.isRcStore() || store.isRcWeak() || store.isStackAllocated()) return false;
         if (store.getOpcode() != Opcode.PUT_FIELD && store.getOpcode() != Opcode.PUT_STATIC
                 && store.getOpcode() != Opcode.ASTORE) return false;
@@ -1692,15 +1695,25 @@ public class LlvmFunctionEmitter {
                     dispatchSlot = globalEmitter.getVirtualSlot(owner, methodName, methodDesc);
                 }
 
-                // Only bypass dispatch for a concrete definition on the symbolic
-                // owner. Inherited methods and runtime replacements keep their slots.
+                // A final inherited implementation is also unambiguous. Call its
+                // declaring symbol only when it has a concrete, non-aliased body.
                 boolean exact = false;
+                String exactOwner = owner;
                 if (receiverIsRef && !receiverIsArray && !isInterfaceCall && dispatchSlot >= 0) {
                     var declared = resolver.getMethodNode(owner, methodName, methodDesc);
                     var cls = resolver.getClassNode(owner);
+                    if (declared == null && cls != null) {
+                        String[] declaring = new String[1];
+                        var inherited = resolver.findMethodInHierarchy(owner, methodName, methodDesc, declaring);
+                        if (inherited != null && declaring[0] != null && Modifier.isFinal(inherited.getAccess())
+                                && Modifier.isPublic(inherited.getAccess())) {
+                            declared = inherited;
+                            exactOwner = declaring[0];
+                        }
+                    }
                     if (declared != null && cls != null && !declared.isStatic() && !declared.isAbstract()
                             && (Modifier.isFinal(cls.getAccess()) || Modifier.isFinal(declared.getAccess()))) {
-                        String symbol = LlvmRuntime.mangleMethod(owner, methodName, methodDesc);
+                        String symbol = LlvmRuntime.mangleMethod(exactOwner, methodName, methodDesc);
                         Function body = module.getFunction(symbol);
                         exact = body != null && body.getEntryBlock() != null && symbol.equals(body.getName())
                                 && module.getFunction("__jnative_" + symbol) == null;
@@ -1710,7 +1723,7 @@ public class LlvmFunctionEmitter {
                 if (exact || !receiverIsRef || dispatchSlot < 0 || (isInterfaceCall && interfaceId < 0)
                         || receiverIsArray) {
 
-                    String directOwner = owner;
+                    String directOwner = exact ? exactOwner : owner;
                     if (directOwner != null && !directOwner.isEmpty()
                             && directOwner.charAt(0) == '[') {
                         directOwner = "java/lang/Object";
@@ -2693,6 +2706,12 @@ public class LlvmFunctionEmitter {
                 Value obj = inst.getOperands().getFirst();
                 String typeName = extractTypeName(inst);
                 String objRef = getPointerOperand(sb, obj);
+
+                if ("java/lang/Object".equals(typeName)) {
+                    sb.append("  ").append(resultName).append(" = icmp ne i8* ")
+                            .append(objRef).append(", null\n");
+                    break;
+                }
 
                 if (typeName != null && typeName.startsWith("[")) {
                     sb.append("  ").append(resultName).append(" = call i1 @__jnative_array_instanceof(i8* ")

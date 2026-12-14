@@ -3810,6 +3810,10 @@ static void* jn_rc_exchange_held(void** addr, void* expected, void* desired, voi
 }
 
 void* __jnative_rc_cae(void** addr, void* expected, void* desired, void** hold) {
+    if (expected == desired) {
+        int swapped;
+        return jn_rc_exchange_held(addr, expected, desired, hold, &swapped);
+    }
     __jnative_rc_inc(desired);
     int swapped;
     void* witness = jn_rc_exchange_held(addr, expected, desired, hold, &swapped);
@@ -3818,6 +3822,10 @@ void* __jnative_rc_cae(void** addr, void* expected, void* desired, void** hold) 
 }
 
 void* __jnative_rc_cae_in(void** addr, void* expected, void* desired, void** hold, void* self) {
+    if (expected == desired) {
+        int swapped;
+        return jn_rc_exchange_held(addr, expected, desired, hold, &swapped);
+    }
     jn_ref_acquire_at(self, addr, desired);
     int swapped;
     void* witness = jn_rc_exchange_held(addr, expected, desired, hold, &swapped);
@@ -3883,6 +3891,10 @@ static void* jn_rc_exchange_held_ref(void* slot, void* expected, void* desired, 
 }
 
 void* __jnative_rc_cae_ref(void* slot, void* expected, void* desired, void** hold) {
+    if (expected == desired) {
+        int swapped;
+        return jn_rc_exchange_held_ref(slot, expected, desired, hold, &swapped);
+    }
     __jnative_rc_inc(desired);
     int swapped;
     void* witness = jn_rc_exchange_held_ref(slot, expected, desired, hold, &swapped);
@@ -3891,6 +3903,10 @@ void* __jnative_rc_cae_ref(void* slot, void* expected, void* desired, void** hol
 }
 
 void* __jnative_rc_cae_in_ref(void* slot, void* expected, void* desired, void** hold, void* self) {
+    if (expected == desired) {
+        int swapped;
+        return jn_rc_exchange_held_ref(slot, expected, desired, hold, &swapped);
+    }
     jn_ref_acquire_at(self, slot, desired);
     int swapped;
     void* witness = jn_rc_exchange_held_ref(slot, expected, desired, hold, &swapped);
@@ -4070,7 +4086,8 @@ static __thread int     jn_arb_draining;
 static int jn_arb_tracked(void* p);
 static void jn_arb_drain(void);
 static void jn_arb_slow_all(void);
-static void jn_arb_slow_batches(void);
+static void jn_arb_slow_batches(int limited);
+static void jn_arb_process(int limited);
 
 static int jn_arb_info_tracked(JnRcInfo* info) {
     return info != NULL && (info->flags & JN_RC_ARB) != 0;
@@ -4114,7 +4131,7 @@ static void jn_arb_read_exit(void) {
     if (jn_arb_writing) return;
     if (--jn_arb_read_depth > 0) return;
     __atomic_sub_fetch(&jn_arb_readers[jn_arb_slot].n, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_slow_all();
+    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
     jn_arb_drain();
 }
 
@@ -5036,7 +5053,7 @@ static void jn_arb_forget_flush(void) {
     jn_arb_free_retired_locked();
     jn_arb_write_exit();
     for (size_t i = 0; i < k; i++) jn_free_raw(objs[i]);
-    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_slow_all();
+    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
 }
 
 static void jn_arb_forget(void* obj) {
@@ -5055,7 +5072,7 @@ static void jn_arb_forget(void* obj) {
     }
     jn_arb_free_retired_locked();
     jn_arb_write_exit();
-    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_slow_all();
+    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
 }
 
 typedef struct {
@@ -5328,18 +5345,25 @@ static void jn_arb_repair(JnArbNode* root) {
 }
 
 static void jn_arb_slow_all(void) {
+    jn_arb_process(0);
+}
+
+static void jn_arb_process(int limited) {
+    if (limited && __atomic_load_n(&jn_arb_slow_busy, __ATOMIC_RELAXED)) return;
     jn_arb_slow_flush();
     if (jn_arb_read_depth != 0 || jn_arb_writing) return;
     jn_arb_forget_flush();
     while (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_ACQUIRE) != 0
            && !__atomic_load_n(&jn_arb_slow_busy, __ATOMIC_RELAXED)
            && !__atomic_exchange_n(&jn_arb_slow_busy, 1, __ATOMIC_ACQUIRE)) {
-        jn_arb_slow_batches();
+        jn_arb_slow_batches(limited);
         __atomic_store_n(&jn_arb_slow_busy, 0, __ATOMIC_SEQ_CST);
+        if (limited) return;
     }
 }
 
-static void jn_arb_slow_batches(void) {
+static void jn_arb_slow_batches(int limited) {
+    JnArbNode* slice[JN_ARB_SLOW_LOCAL];
     for (;;) {
         jn_mutex_lock(&jn_arb_slow_lock);
         JnArbNode** batch = jn_arb_slow;
@@ -5348,9 +5372,20 @@ static void jn_arb_slow_batches(void) {
             jn_mutex_unlock(&jn_arb_slow_lock);
             return;
         }
-        jn_arb_slow = NULL;
-        jn_arb_slow_cap = 0;
-        __atomic_store_n(&jn_arb_slow_n, 0, __ATOMIC_RELAXED);
+        // Request threads help with one slice. Reconciliation and teardown
+        // still drain the entire queue. Copy before unlocking as producers
+        // can realloc the shared buffer and reuse its tail immediately.
+        if (limited) {
+            size_t take = n < JN_ARB_SLOW_LOCAL ? n : JN_ARB_SLOW_LOCAL;
+            memcpy(slice, batch + n - take, take * sizeof(*slice));
+            __atomic_store_n(&jn_arb_slow_n, n - take, __ATOMIC_RELEASE);
+            batch = slice;
+            n = take;
+        } else {
+            jn_arb_slow = NULL;
+            jn_arb_slow_cap = 0;
+            __atomic_store_n(&jn_arb_slow_n, 0, __ATOMIC_RELEASE);
+        }
         jn_mutex_unlock(&jn_arb_slow_lock);
         while (n != 0) {
             // JN_ARB_SLOW pins the remaining entries. Let blocked readers
@@ -5372,8 +5407,9 @@ static void jn_arb_slow_batches(void) {
             jn_arb_write_exit();
             if (n != 0) jn_yield();
         }
-        free(batch);
+        if (!limited) free(batch);
         jn_arb_drain();
+        if (limited) return;
     }
 }
 

@@ -1277,6 +1277,8 @@ public class Compiler implements CompilerPort {
                     reffields_*;
                     refctor_*;
                     refctors_*;
+                    refifaces_*;
+                    refclass_*;
                     ifacemap_*;
                     itable_*;
                     __jnative_annot_b_*;
