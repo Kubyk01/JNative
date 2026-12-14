@@ -181,9 +181,11 @@ public class LlvmFunctionEmitter {
         }
 
         currentEntryBlock = func.getEntryBlock();
+        heldInline.clear();
         returnedFieldLoad = returnedFieldLoad(func);
         rcHoldCount = returnedFieldLoad == null ? func.getRcHolds() : 0;
-        if (rcHoldCount == 0 && func.getBlocks().stream().flatMap(block -> block.getInstructions().stream())
+        if (rcHoldCount == 0 && !isLeafReferenceStore(func)
+                && func.getBlocks().stream().flatMap(block -> block.getInstructions().stream())
                 .anyMatch(inst -> inst.isStackAllocated() || inst.isRcStore() || inst.isRcWeak())) {
             rcHoldCount = 1;
         }
@@ -633,7 +635,7 @@ public class LlvmFunctionEmitter {
                     }
                 }
                 case INVOKEDYNAMIC -> {
-                    boolean held = emitHold(sb, inst, inst.getResult());
+                    boolean held = heldInline.contains(inst) || emitHold(sb, inst, inst.getResult());
                     if (held && inst.isRcBirthDrop() && !inst.isStackAllocated()) {
                         String object = asPointer(sb, inst.getResult());
                         sb.append("  call void @__jnative_rc_drop(i8* ").append(object).append(")\n");
@@ -737,6 +739,25 @@ public class LlvmFunctionEmitter {
         return true;
     }
 
+    // The caller already protects the parameters. A plain setter has no
+    // temporary root, arena allocation, catch boundary or returned reference.
+    // The store itself still runs the normal reference-counting barrier.
+    static boolean isLeafReferenceStore(Function f) {
+        BasicBlock block = f.getEntryBlock();
+        if (f.getRcHolds() != 0 || f.getBlocks().size() != 1 || block == null
+                || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
+                || !(block.getTerminator() instanceof ReturnTerminator ret) || ret.getValue() != null
+                || block.getInstructions().size() != 1) return false;
+        Instruction store = block.getInstructions().getFirst();
+        if (!store.isRcStore() || store.isRcWeak() || store.isStackAllocated()) return false;
+        if (store.getOpcode() != Opcode.PUT_FIELD && store.getOpcode() != Opcode.PUT_STATIC
+                && store.getOpcode() != Opcode.ASTORE) return false;
+        for (Value operand : store.getOperands()) {
+            if (!(operand instanceof Parameter || operand instanceof Constant)) return false;
+        }
+        return true;
+    }
+
     private static Instruction returnedFieldLoad(Function f) {
         if (f.getRcHolds() != 1 || f.getBlocks().size() != 1
                 || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return null;
@@ -744,7 +765,10 @@ public class LlvmFunctionEmitter {
         if (block == null || block.getInstructions().size() != 1
                 || !(block.getTerminator() instanceof ReturnTerminator ret)) return null;
         Instruction load = block.getInstructions().getFirst();
-        return load.getOpcode() == Opcode.GET_FIELD && !load.isRcWeak() && load.getRcHold() == 0
+        // All three load paths can publish the result straight into the
+        // thread's return root. Weak promotions still need a real hold slot.
+        return (load.getOpcode() == Opcode.GET_FIELD || load.getOpcode() == Opcode.GET_STATIC
+                || load.getOpcode() == Opcode.ALOAD) && !load.isRcWeak() && load.getRcHold() == 0
                 && load.getResult() != null && load.getResult() == ret.getValue()
                 && "i8*".equals(LlvmTypeMapper.toLlvmType(load.getResult().getType())) ? load : null;
     }
@@ -3571,6 +3595,15 @@ public class LlvmFunctionEmitter {
 
         emitHeapRefStore(sb, alloc, vtablePtr, false);
         if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(alloc).append(")\n");
+
+        // Register the newborn before the first capture creates an ownership
+        // graph node. Once that node exists jn_zct_note treats it as tracked.
+        String birthSlot = holdPointer(sb, inst);
+        if (birthSlot != null) {
+            sb.append("  call void @__jnative_rc_hold(i8** ").append(birthSlot)
+                    .append(", i8* ").append(alloc).append(")\n");
+            heldInline.add(inst);
+        }
 
         int[] offsets = LlvmGlobalEmitter.lambdaCaptureOffsets(capturedTypes);
         boolean countCaptures = globalEmitter.countsLambdaCaptures();

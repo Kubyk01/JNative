@@ -1408,7 +1408,8 @@ final class RefCountPlanner {
                         inst.setRcHold(k);
                     }
                 } else if (isReference(res) && !(inst.getOpcode() == Opcode.NEW && inst.isStackAllocated())
-                        && (inst.isRcManagedArray() || inst.isRcWeak() || maybeCounted(res))) {
+                        && (inst.isRcManagedArray() || inst.isRcWeak()
+                            || (countsClosures && LlvmUtil.isLambdaCreation(inst)) || maybeCounted(res))) {
                     // Stack objects stay in the frame arena until unwind. Their
                     // field cleanup remains on the separate stack-drop list.
                     inst.setRcHold(next++);
@@ -1813,6 +1814,30 @@ final class RefCountPlanner {
         return goals;
     }
 
+    private boolean closureNeedsCycleTracking(Instruction inst, PointsToSet sites) {
+        // A closure's only outgoing edges are the immutable captures.
+        // Even a published closure cannot close a cycle through primitives.
+        boolean hasReferences = false;
+        for (Value capture : lambdaCaptures(inst)) {
+            if (capture == null || capture.getType() == null || isReference(capture)) {
+                hasReferences = true;
+                break;
+            }
+        }
+        if (!hasReferences) return false;
+        if (sites == null || sites.isEmpty() || sites.containsUnknown()) return true;
+        // Retain ordinary capture increments and decrements. Only omit graph
+        // edges when every possible closure stays local and is never captured.
+        for (long c = sites.cursor(); sites.has(c); c = sites.next(c)) {
+            int id = sites.id(c);
+            AllocationSite site = AllocationSite.byId(id);
+            if (!(site.getType() instanceof Type.ReferenceType ref && ref.isClosure())
+                    || escape.getSiteStatus(site) != EscapeStatus.STACK
+                    || captured.get(id) || weakTargets.get(id)) return true;
+        }
+        return false;
+    }
+
     private void markCyclicAllocations(int n) {
         if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
         BitSet cyclic = conservativeCyclicSites(n);
@@ -1839,6 +1864,9 @@ final class RefCountPlanner {
                                 break;
                             }
                         }
+                    }
+                    if (mark && LlvmUtil.isLambdaCreation(inst)) {
+                        mark = closureNeedsCycleTracking(inst, pts);
                     }
                     if (mark) {
                         inst.setRcCyclic(true);

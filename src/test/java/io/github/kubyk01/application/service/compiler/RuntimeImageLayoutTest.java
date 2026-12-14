@@ -30,6 +30,44 @@ class RuntimeImageLayoutTest {
 
     @Test
     @EnabledOnOs(OS.LINUX)
+    void hidesLiteralDataButRetainsRuntimeLookupsAndDirectReferences() throws Exception {
+        assumeTrue(available("clang") && available("ld.lld"));
+        assumeTrue(!Boolean.getBoolean("jnative.exportAllSymbols"));
+        Path dir = Files.createDirectory(temp.resolve("visibility, test"));
+        Files.writeString(dir.resolve("data.c"), """
+                const char jstr_payload[] = "orders";
+                const int refmethod_order = 73;
+                const int __jnative_rcoff_Order = 4;
+                int gv_Order_count = 3;
+                int fn_Order_count(void) { return gv_Order_count; }
+                """);
+        Files.writeString(dir.resolve("lookup.c"), """
+                #include <dlfcn.h>
+                #include <string.h>
+                extern const char jstr_payload[];
+                extern const int refmethod_order;
+                int main(void) {
+                    if (strcmp(jstr_payload, "orders") || refmethod_order != 73) return 1;
+                    if (dlsym(RTLD_DEFAULT, "jstr_payload") || dlsym(RTLD_DEFAULT, "refmethod_order")) return 2;
+                    if (!dlsym(RTLD_DEFAULT, "__jnative_rcoff_Order")) return 3;
+                    if (!dlsym(RTLD_DEFAULT, "gv_Order_count")) return 4;
+                    int (*count)(void) = dlsym(RTLD_DEFAULT, "fn_Order_count");
+                    return !count || count() != 3;
+                }
+                """);
+        for (String mode : List.of("-fno-lto", "-flto=thin")) {
+            var args = new ArrayList<>(List.of("clang", "-O3", mode, "-fuse-ld=lld",
+                    "-rdynamic", "lookup.c", "data.c", "-ldl", "-o", "lookup"));
+            Compiler.appendElfVisibility(args, TargetPlatform.ofTriple("x86_64-pc-linux-gnu"), dir);
+            Process link = new ProcessBuilder(args).directory(dir.toFile()).redirectErrorStream(true).start();
+            String output = new String(link.getInputStream().readAllBytes());
+            assertEquals(0, link.waitFor(), output);
+            assertEquals(0, new ProcessBuilder(dir.resolve("lookup").toString()).start().waitFor(), mode);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
     void largePayloadDoesNotDisplaceSmallModelGlobals() throws Exception {
         assumeTrue(List.of("amd64", "x86_64").contains(System.getProperty("os.arch")));
         assumeTrue(available("clang") && available("ld.lld"));

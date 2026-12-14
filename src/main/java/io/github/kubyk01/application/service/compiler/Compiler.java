@@ -370,6 +370,7 @@ public class Compiler implements CompilerPort {
             linkCmd.add(exePath.toString());
 
             appendLinkerLibraries(linkCmd, target);
+            appendElfVisibility(linkCmd, target, tempDir);
 
             if (thinLtoEnabled) {
                 Files.createDirectories(thinLtoCacheDir);
@@ -1252,6 +1253,38 @@ public class Compiler implements CompilerPort {
             appendLinkerArgument(command, "--thinlto-cache-dir=" + cachePath);
             appendLinkerArgument(command, "--thinlto-cache-policy=" + cachePolicy);
         }
+    }
+
+    static void appendElfVisibility(List<String> command, TargetPlatform target, Path tempDir)
+            throws IOException {
+        if (!target.triple().toLowerCase(Locale.ROOT).contains("-linux")
+                || Boolean.getBoolean("jnative.exportAllSymbols")) return;
+
+        // Keep -rdynamic for dladdr, JNI, user libraries and the runtime's
+        // name-based lookups. Localize only generated data reached by direct
+        // relocations. In particular, gv_, vtable_, __type_info_, RC metadata
+        // and all executable symbols must remain available by name.
+        Path map = tempDir.resolve("jnative-visibility.map");
+        Files.writeString(map, """
+                {
+                  local:
+                    .str.*;
+                    jstr_*;
+                    strbytes_*;
+                    refmethod_*;
+                    refmethods_*;
+                    reffield_*;
+                    reffields_*;
+                    refctor_*;
+                    refctors_*;
+                    ifacemap_*;
+                    itable_*;
+                    __jnative_annot_b_*;
+                    __jnative_res_path_*;
+                    __jnative_res_data_*;
+                };
+                """, StandardCharsets.UTF_8);
+        appendLinkerArgument(command, "--version-script=" + map.toAbsolutePath());
     }
 
     static void appendRuntimeImageLayout(List<String> command, TargetPlatform target, Path tempDir)
