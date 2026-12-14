@@ -2896,6 +2896,7 @@ static void jn_arb_read_exit(void);
 static void jn_arb_slow_all(void);
 static void jn_arb_slow_flush(void);
 static void jn_rc_release_now(void* p);
+static void jn_rc_release_known(void* p, JnRcInfo* info);
 
 static int jn_rc_claim_zero(void* p, uint32_t* word) {
     uint32_t w = __atomic_load_n(word, __ATOMIC_SEQ_CST);
@@ -2965,7 +2966,7 @@ static void jn_rc_dec_ref(void* p, JnRcRef* r) {
                 return;
             }
             if (__atomic_compare_exchange_n(word, &w, (next & JN_RC_CYCLIC) | JN_RC_RETIRED, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                jn_rc_release_now(p);
+                jn_rc_release_known(p, r->info);
                 return;
             }
             continue;
@@ -3256,7 +3257,7 @@ static int jn_recon_entry(void* p) {
                     jn_arb_root_zero_locked(p, r.word);
                     jn_arb_read_exit();
                 } else {
-                    jn_rc_release_now(p);
+                    jn_rc_release_known(p, r.info);
                 }
                 return 0;
             }
@@ -3270,6 +3271,7 @@ static int jn_recon_entry(void* p) {
 JN_LINE(size_t, jn_recon_next, 0);
 #define jn_recon_next (jn_recon_next_line.v)
 static int    jn_recon_workers;
+static int    jn_recon_async;
 JN_LINE(int, jn_recon_gate, 0);
 #define jn_recon_gate (jn_recon_gate_line.v)
 
@@ -3326,6 +3328,77 @@ static void jn_recon_help(void) {
     jn_mutex_unlock(&jn_hold_list_lock);
     if (join) jn_recon_leave(jn_recon_drain());
 }
+
+// The coordinator retains one worker reservation until the last slice has
+// completed. A helper may claim the last chunk before the worker wakes.
+// Never queue raw references independently of their sealed root snapshot.
+#if defined(__linux__)
+static pthread_t jn_reaper;
+static pthread_cond_t jn_reaper_ready = PTHREAD_COND_INITIALIZER;
+static int jn_reaper_started, jn_reaper_pending, jn_reaper_stop;
+static void jn_arb_free_retired(void);
+
+static void* jn_reaper_main(void* unused) {
+    (void)unused;
+    for (;;) {
+        jn_mutex_lock(&jn_hold_list_lock);
+        while (!jn_reaper_pending && !jn_reaper_stop)
+            pthread_cond_wait(&jn_reaper_ready, &jn_hold_list_lock);
+        if (!jn_reaper_pending) {
+            jn_mutex_unlock(&jn_hold_list_lock);
+            break;
+        }
+        jn_reaper_pending = 0;
+        jn_mutex_unlock(&jn_hold_list_lock);
+        if (jn_hold_self) jn_leave_native(jn_hold_self);
+        size_t kept = 0;
+        while (jn_recon_open()) kept += jn_recon_drain();
+        // A sleeping worker cannot rely on a future Java call to flush TLS.
+        jn_arb_forget_flush();
+        jn_arb_free_retired();
+        jn_arb_slow_flush();
+        jn_zct_handoff(1);
+        if (jn_hold_self) jn_enter_native(jn_hold_self);
+        jn_recon_leave(kept);
+    }
+    __jnative_rc_thread_exit();
+    return NULL;
+}
+
+static void jn_reaper_shutdown(void) {
+    if (pthread_equal(pthread_self(), jn_reaper)) return;
+    jn_mutex_lock(&jn_hold_list_lock);
+    jn_reaper_stop = 1;
+    pthread_cond_signal(&jn_reaper_ready);
+    jn_mutex_unlock(&jn_hold_list_lock);
+    pthread_join(jn_reaper, NULL);
+}
+
+// Called with the snapshot lock held. There is only one outstanding epoch.
+static int jn_reaper_submit_locked(void) {
+    if (jn_reaper_stop) return 0;
+    if (!jn_reaper_started) {
+        const char* mode = getenv("JNATIVE_ASYNC_RECON");
+        if ((mode && strcmp(mode, "0") == 0) ||
+            pthread_create(&jn_reaper, NULL, jn_reaper_main, NULL) != 0) {
+            jn_reaper_stop = 1;
+            return 0;
+        }
+        jn_reaper_started = 1;
+        if (atexit(jn_reaper_shutdown) != 0) {
+            jn_reaper_stop = 1;
+            pthread_detach(jn_reaper);
+            pthread_cond_signal(&jn_reaper_ready);
+            return 0;
+        }
+    }
+    jn_reaper_pending = 1;
+    pthread_cond_signal(&jn_reaper_ready);
+    return 1;
+}
+#else
+static int jn_reaper_submit_locked(void) { return 0; }
+#endif
 
 static int jn_recon_try(JnHoldThread* self) {
     jn_mutex_lock(&jn_hold_list_lock);
@@ -3393,10 +3466,12 @@ static int jn_recon_try(JnHoldThread* self) {
     jn_recon_mask = mask;
     __atomic_store_n(&jn_recon_next, 0, __ATOMIC_RELAXED);
     jn_recon_workers = 1;
+    int async = jn_reaper_submit_locked();
+    __atomic_store_n(&jn_recon_async, async, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_recon_target, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&jn_recon_sweeping, 1, __ATOMIC_RELEASE);
     jn_mutex_unlock(&jn_hold_list_lock);
-    return 1;
+    return !async;
 }
 
 static void jn_recon_step(JnHoldThread* self) {
@@ -3420,7 +3495,12 @@ static inline void jn_safepoint(JnHoldThread* t) {
     jn_safepoint_ack(t);
     if (jn_recon_active) return;
     if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) {
-        if (jn_recon_open()) jn_recon_help();
+        // Producers help only under pressure. No second snapshot can be
+        // published until all participants have left this one.
+        if ((!__atomic_load_n(&jn_recon_async, __ATOMIC_RELAXED)
+             || jn_zct_n >= JN_ZCT_BATCH
+             || __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= 2 * JN_ZCT_BATCH)
+            && jn_recon_open()) jn_recon_help();
         return;
     }
     if (__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED) != 0
@@ -3452,13 +3532,12 @@ static __thread int    jn_rc_destroying;
 static void jn_stats_destroyed(void* p);
 static void jnative_rc_release_known_fields(void* obj, JnRcInfo* info);
 
-static void jn_rc_destroy(void* p) {
+static void jn_rc_destroy(void* p, JnRcInfo* info) {
     if (jn_stats_on) {
         jn_stats_destroyed(p);
         if (jn_recon_active) __atomic_add_fetch(&jn_stat_recon_freed, 1, __ATOMIC_RELAXED);
     }
     jn_weak_clear(p);
-    JnRcInfo* info = jn_rc_of(p);
     int array = info != NULL && (info->flags & JN_RC_IS_ARRAY) != 0;
     jnative_release_storage(p);
     if (array) jnative_rc_release_elements(p);
@@ -3470,22 +3549,34 @@ static void jn_rc_destroy(void* p) {
     if (!deferred) jn_free_raw(p);
 }
 
-static void jn_rc_release_now(void* p) {
+static void jn_rc_release_known(void* p, JnRcInfo* info) {
+    // The first object can be destroyed directly. Only nested releases
+    // need the explicit work stack to bound native call depth.
+    if (!jn_rc_destroying) {
+        jn_rc_destroying = 1;
+        jn_rc_destroy(p, info);
+        while (jn_rc_dying_n > 0) {
+            void* child = jn_rc_dying[--jn_rc_dying_n];
+            jn_rc_destroy(child, jn_rc_of(child));
+        }
+        jn_rc_destroying = 0;
+        return;
+    }
     if (jn_rc_dying_n == jn_rc_dying_cap) {
         size_t cap = jn_rc_dying_cap == 0 ? 256 : jn_rc_dying_cap * 2;
         void** grown = (void**)realloc(jn_rc_dying, cap * sizeof(void*));
         if (grown == NULL) {
-            jn_rc_destroy(p);
+            jn_rc_destroy(p, info ? info : jn_rc_of(p));
             return;
         }
         jn_rc_dying = grown;
         jn_rc_dying_cap = cap;
     }
     jn_rc_dying[jn_rc_dying_n++] = p;
-    if (jn_rc_destroying) return;
-    jn_rc_destroying = 1;
-    while (jn_rc_dying_n > 0) jn_rc_destroy(jn_rc_dying[--jn_rc_dying_n]);
-    jn_rc_destroying = 0;
+}
+
+static void jn_rc_release_now(void* p) {
+    jn_rc_release_known(p, jn_rc_destroying ? NULL : jn_rc_of(p));
 }
 
 static void jn_rc_unwind(void) {
@@ -3769,11 +3860,12 @@ void __jnative_rc_thread_exit(void) {
     jn_bm_free(&jnative_borrow_owners);
     jn_bm_free(&jnative_borrow_pairs);
     jn_ebr_thread_exit();
+    jn_arb_thread_exit();
+    // Graph teardown can itself enqueue zero-count references.
     jn_zct_handoff(1);
     free(jn_zct);
     jn_zct = NULL;
     jn_zct_cap = 0;
-    jn_arb_thread_exit();
     jn_obj_thread_exit();
     jn_arena_thread_exit();
     free(jn_rc_dying);

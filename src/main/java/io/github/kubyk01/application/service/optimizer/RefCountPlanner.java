@@ -1379,26 +1379,47 @@ final class RefCountPlanner {
         return new int[]{marked, weak[0]};
     }
 
-    private int[] markFunctionStores(Function f) {
+    int[] markFunctionStores(Function f) {
         int next = 0;
         Map<Integer, Integer> localHolds = new java.util.HashMap<>();
         Set<Instruction> borrowed = borrowedLoads(f);
+        boolean straight = f.getBlocks().size() == 1 && f.getEntryBlock() != null
+                && f.getEntryBlock().getTerminator() != null
+                && f.getEntryBlock().getTerminator().getTargets().isEmpty()
+                && (f.getTryCatchRanges() == null || f.getTryCatchRanges().isEmpty());
+        // Dedicated SSA roots survive to the end of a straight-line method.
+        // Local slots can be overwritten, so never use one as an SSA root.
+        Set<Value> rooted = straight
+                ? Collections.newSetFromMap(new IdentityHashMap<>()) : null;
+        Set<Integer> rootedLocals = straight ? new HashSet<>() : null;
         for (BasicBlock block : f.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
                 if (borrowed.contains(inst)) continue;
-                // A reference checkcast preserves identity. Its source already
-                // has a dedicated frame root for the rest of this straight-line
-                // block. Only elide the duplicate when every use stays here.
-                if (inst.getOpcode() == Opcode.CHECKCAST && !inst.getOperands().isEmpty()
-                        && inst.getOperands().getFirst() instanceof Temporary source
-                        && source.getDefiningInstruction() != null
-                        && source.getDefiningInstruction().getRcHold() >= 0
-                        && f.getBlocks().size() == 1 && block.getTerminator() != null
-                        && block.getTerminator().getTargets().isEmpty()
-                        && block.getInstructions().contains(source.getDefiningInstruction())) continue;
+                if (straight && isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
+                    if (inst.getOpcode() == Opcode.LOAD && rootedLocals.contains(inst.getLocalIndex())) {
+                        rooted.add(res);
+                        continue;
+                    }
+                    if (inst.getOpcode() == Opcode.CHECKCAST && !inst.getOperands().isEmpty()) {
+                        Value source = inst.getOperands().getFirst();
+                        if (source instanceof Parameter || rooted.contains(source)) {
+                            rooted.add(res);
+                            continue;
+                        }
+                    }
+                }
                 if (inst.getOpcode() == Opcode.STORE) {
                     Value stored = inst.getOperands().isEmpty() ? null : inst.getOperands().getFirst();
+                    if (straight && inst.getLocalIndex() >= 0) {
+                        rootedLocals.remove(inst.getLocalIndex());
+                        if (isReference(stored) && (stored instanceof Parameter || rooted.contains(stored))) {
+                            rootedLocals.add(inst.getLocalIndex());
+                            if (isReference(res)) rooted.add(res);
+                            // An existing slot must still overwrite its old reference.
+                            if (!localHolds.containsKey(inst.getLocalIndex())) continue;
+                        }
+                    }
                     if (inst.getLocalIndex() >= 0 && isReference(stored) && maybeCounted(stored)) {
                         Integer k = localHolds.get(inst.getLocalIndex());
                         if (k == null) {
@@ -1413,6 +1434,7 @@ final class RefCountPlanner {
                     // Stack objects stay in the frame arena until unwind. Their
                     // field cleanup remains on the separate stack-drop list.
                     inst.setRcHold(next++);
+                    if (straight) rooted.add(res);
                 }
                 if (inst.getOpcode() == Opcode.NEW && isCountedType(res == null ? null : res.getType())) {
                     if (mayBeWeakTarget(res)) {
