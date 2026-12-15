@@ -3585,7 +3585,7 @@ static inline void jn_safepoint(JnHoldThread* t) {
     if (jn_recon_active) return;
     // Coalesce idle scheduler polls only. Never defer an epoch handshake
     // or a full local batch, even in a tight loop on a single mutator.
-    if (idle_budget && jn_zct_n < JN_ZCT_BATCH
+    if (idle_budget && jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) < JN_ZCT_BATCH
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED)) {
         --idle_budget;
         return;
