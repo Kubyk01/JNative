@@ -82,6 +82,7 @@ final class RefCountPlanner {
     private final Map<String, Integer> returnedParameters = new HashMap<>();
     private final Set<String> trackedHolderFields = new HashSet<>();
     private Set<String> ownedObjectFields = Set.of();
+    private final BitSet containedSites = new BitSet();
     private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
@@ -245,12 +246,23 @@ final class RefCountPlanner {
             owned = kept;
         }
         if (owned.isEmpty()) counted = leaking;
-        else freed.or(fields.sites(owned));
+        else {
+            freed.or(fields.sites(owned));
+            containedSites.or(fields.sites(owned));
+        }
         ownedObjectFields = owned;
         System.out.println("RefCount: " + owned.size() + " of " + candidates + " uniquely owned object field(s) "
             + owned.stream().limit(20).toList() + ", " + (leaking.size() - counted.size()) + " class(es) left uncounted in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
         return counted;
+    }
+
+    BitSet containedSites() {
+        return containedSites;
+    }
+
+    boolean countedSite(int id) {
+        return counted.get(id);
     }
 
     Set<String> ownedObjectFields() {
@@ -1314,7 +1326,7 @@ final class RefCountPlanner {
 
     private record CountedSites(BitSet bits, List<Instruction> arrays, List<Instruction> fallback, boolean managesArrays) {}
 
-    int releaseStaticallyOwnedArrays(Set<String> ownedFields) {
+    int releaseStaticallyOwnedArrays(Set<String> ownedFields, Set<Instruction> keepStores) {
         if (fallbackArrays.isEmpty()) return 0;
         BitSet candidates = new BitSet();
         for (Instruction allocation : fallbackArrays) {
@@ -1344,15 +1356,19 @@ final class RefCountPlanner {
             if (!e.getValue().isEmpty()) owned.clear(e.getKey().getId());
         }
         int released = 0;
+        BitSet releasedSites = new BitSet();
         for (Instruction allocation : fallbackArrays) {
             PointsToSet pts = alias.getPointsTo(allocation.getResult());
             boolean all = !pts.isEmpty();
             for (long c = pts.cursor(); all && pts.has(c); c = pts.next(c)) all = owned.get(pts.id(c));
             if (all) {
                 allocation.setRcManagedArray(false);
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) releasedSites.set(pts.id(c));
                 released++;
             }
         }
+        containedSites.or(releasedSites);
+        if (released > 0) remarkStores(releasedSites, keepStores);
         System.out.println("RefCount: " + (fallbackArrays.size() - released) + " array allocation(s) counted as fallback, "
             + released + " left to container-array ownership");
         return released;
@@ -1467,6 +1483,27 @@ final class RefCountPlanner {
         if (e.isReference() && e.getClassName() != null) return "[L" + e.getClassName() + ";";
         if (e.isPrimitive() && !e.isVoid()) return "[" + primitiveDescriptor(e);
         return null;
+    }
+
+    private void remarkStores(BitSet releasedSites, Set<Instruction> keepStores) {
+        counted.andNot(releasedSites);
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() == null) continue;
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (!keepStores.contains(inst)) inst.setRcStore(false);
+                    inst.setRcHold(-1);
+                }
+            }
+            f.setRcHolds(0);
+        }
+        pinned.clear();
+        weakStores = 0;
+        borrowedLoads = 0;
+        returnedParameters.clear();
+        int stores = markStores();
+        System.out.println("RefCount: " + releasedSites.cardinality() + " owned array site(s) uncounted, "
+            + stores + " counted store(s) after re-marking");
     }
 
     private int markStores() {

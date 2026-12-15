@@ -105,7 +105,7 @@ final class OwnedObjectFields {
 
     Set<String> candidates(Set<String> excluded, BitSet freed, BitSet returned, BitSet captured, BitSet weak) {
         Set<String> out = new TreeSet<>();
-        String debug = System.getenv("JN_OWN_DEBUG");
+        String debug = System.getenv("JN_OWNED_FIELDS_DEBUG");
         for (Map.Entry<String, List<PointsToSet>> e : cells.entrySet()) {
             String key = e.getKey();
             if (ARRAY.equals(key) || key.startsWith(UNRESOLVED)) continue;

@@ -24,6 +24,8 @@ public final class RefCountPlan {
     private final Set<String> trackedArrays = new HashSet<>();
     private final Set<String> trackedSupertypes = new HashSet<>();
     private final Map<String, Set<String>> ownedArrayFields = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<String> unsharedClasses = new HashSet<>();
+    private final Set<String> unsharedFields = new HashSet<>();
 
     public boolean isCounted(String className) {
         return countedClasses.contains(className);

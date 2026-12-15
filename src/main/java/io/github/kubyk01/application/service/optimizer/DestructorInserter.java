@@ -218,13 +218,15 @@ public class DestructorInserter {
         containerBorrows.compute();
         Set<String> ownedArrayFields = new HashSet<>();
         for (List<String> keys : containerBorrows.ownedArrayFields().values()) ownedArrayFields.addAll(keys);
-        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields);
+        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields, deathStores);
         createStorageReleases();
         instrumentContainerArrays();
         atomicSlots = new AtomicSlotArrays(module, resolver, aliasResult, escapeResult, reflectInfo, scheduler);
         atomicSlots.compute();
         instrumentAtomicSlots();
         int instrumented = instrumentFieldOverwrites(lifetimeResult.getLiveOut());
+        new UnsharedObjects(module, resolver, aliasResult, refCounts::countedSite, refCounts.containedSites(),
+            refCounts.plan(), scheduler).compute();
         if (instrumented > 0) {
             log.info("DestructorInserter: instrumented {} field-overwrite release(s)",
                 instrumented);
