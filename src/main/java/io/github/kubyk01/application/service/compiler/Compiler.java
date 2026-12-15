@@ -398,6 +398,7 @@ public class Compiler implements CompilerPort {
             if (!Files.isRegularFile(exePath)) {
                 throw new IOException("Linker exited with 0 but did not create " + exePath);
             }
+            if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
 
         }
     }
@@ -1281,8 +1282,9 @@ public class Compiler implements CompilerPort {
 
         // Keep -rdynamic for dladdr, JNI, user libraries and the runtime's
         // name-based lookups. Localize only generated data reached by direct
-        // relocations. In particular, gv_, vtable_, __type_info_, RC metadata
-        // and all executable symbols must remain available by name.
+        // relocations. In particular, gv_, vtable_, __type_info_ and all
+        // executable symbols must remain available by name. RC metadata is
+        // found through __jnative_rc_index instead.
         Path map = tempDir.resolve("jnative-visibility.map");
         Files.writeString(map, """
                 {
@@ -1303,6 +1305,14 @@ public class Compiler implements CompilerPort {
                     __jnative_annot_b_*;
                     __jnative_res_path_*;
                     __jnative_res_data_*;
+                    __jnative_rcoff_*;
+                    __jnative_rcfields_*;
+                    __jnative_rcweak_*;
+                    __jnative_rcacyclic_*;
+                    __jnative_rcarray_*;
+                    __jnative_arb_*;
+                    __jnative_arbarray_*;
+                    __jnative_arbslot_*;
                 };
                 """, StandardCharsets.UTF_8);
         appendLinkerArgument(command, "--version-script=" + map.toAbsolutePath());
@@ -1777,6 +1787,8 @@ public class Compiler implements CompilerPort {
                 || g.startsWith("__jnative_rcacyclic_")
                 || g.equals("__jnative_ref_fixups")
                 || g.equals("__jnative_ref_fixups_count")
+                || g.equals("__jnative_rc_index")
+                || g.equals("__jnative_rc_index_mask")
                 || g.startsWith("__jnative_arb_")
                 || g.startsWith("__jnative_arbarray_")
                 || g.startsWith("__jnative_arbslot_")

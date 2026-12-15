@@ -2723,16 +2723,54 @@ static size_t jn_rc_symbol(char* out, size_t cap, const char* prefix, const char
     return pos;
 }
 
+typedef struct {
+    const char* name;
+    const void* addr;
+} JnRcIndexEntry;
+
+static const JnRcIndexEntry* jn_rc_index;
+static uint64_t jn_rc_index_mask;
+static int jn_rc_index_state;
+
+static void* jn_rc_sym(const char* name) {
+    int state = __atomic_load_n(&jn_rc_index_state, __ATOMIC_ACQUIRE);
+    if (state == 0) {
+        const JnRcIndexEntry* index = (const JnRcIndexEntry*)jn_dlsym_default("__jnative_rc_index");
+        const uint64_t* mask = (const uint64_t*)jn_dlsym_default("__jnative_rc_index_mask");
+        state = 2;
+        if (index != NULL && mask != NULL) {
+            __atomic_store_n(&jn_rc_index, index, __ATOMIC_RELAXED);
+            __atomic_store_n(&jn_rc_index_mask, *mask, __ATOMIC_RELAXED);
+            state = 1;
+        }
+        __atomic_store_n(&jn_rc_index_state, state, __ATOMIC_RELEASE);
+    }
+    if (state == 2) return jn_dlsym_default(name);
+    const JnRcIndexEntry* index = __atomic_load_n(&jn_rc_index, __ATOMIC_RELAXED);
+    uint64_t mask = __atomic_load_n(&jn_rc_index_mask, __ATOMIC_RELAXED);
+    uint32_t h = 0x811C9DC5u;
+    for (const unsigned char* c = (const unsigned char*)name; *c != '\0'; c++) {
+        h ^= *c;
+        h *= 0x01000193u;
+    }
+    for (uint64_t i = h & mask, n = 0; n <= mask; i = (i + 1) & mask, n++) {
+        const char* entry = index[i].name;
+        if (entry == NULL) return NULL;
+        if (strcmp(entry, name) == 0) return (void*)index[i].addr;
+    }
+    return NULL;
+}
+
 static JnRcInfo* jn_rc_resolve(void* key) {
     char symbol[1100];
     if (__jnative_is_class_mirror(key)) {
         ReflectionClass* m = (ReflectionClass*)key;
         if (m->cname == NULL) return &jn_rc_plain_array;
         int32_t flags = 0;
-        if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcarray_", m->cname) && jn_dlsym_default(symbol) != NULL) {
+        if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcarray_", m->cname) && jn_rc_sym(symbol) != NULL) {
             flags |= JN_RC_REF_ARRAY;
         }
-        if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_arbarray_", m->cname) && jn_dlsym_default(symbol) != NULL) {
+        if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_arbarray_", m->cname) && jn_rc_sym(symbol) != NULL) {
             flags |= JN_RC_ARB | JN_RC_REF_ARRAY;
         }
         if (flags == 0) return &jn_rc_plain_array;
@@ -2750,23 +2788,23 @@ static JnRcInfo* jn_rc_resolve(void* key) {
     info->offset = -1;
     info->arbslot = -1;
     if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_arbslot_", vt->name)) {
-        const int32_t* slot = (const int32_t*)jn_dlsym_default(symbol);
+        const int32_t* slot = (const int32_t*)jn_rc_sym(symbol);
         if (slot != NULL) info->arbslot = *slot;
     }
     if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcoff_", vt->name)) {
-        const int32_t* off = (const int32_t*)jn_dlsym_default(symbol);
+        const int32_t* off = (const int32_t*)jn_rc_sym(symbol);
         if (off != NULL) info->offset = OBJECT_RC_OFFSET;
     }
     if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcfields_", vt->name)) {
-        info->fields = (const int32_t*)jn_dlsym_default(symbol);
+        info->fields = (const int32_t*)jn_rc_sym(symbol);
     }
     if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcweak_", vt->name)) {
-        info->weak = (const int32_t*)jn_dlsym_default(symbol);
+        info->weak = (const int32_t*)jn_rc_sym(symbol);
     }
     if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_rcacyclic_", vt->name)) {
-        info->acyclic = (const int32_t*)jn_dlsym_default(symbol);
+        info->acyclic = (const int32_t*)jn_rc_sym(symbol);
     }
-    if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_arb_", vt->name) && jn_dlsym_default(symbol) != NULL) {
+    if (jn_rc_symbol(symbol, sizeof(symbol), "__jnative_arb_", vt->name) && jn_rc_sym(symbol) != NULL) {
         info->flags |= JN_RC_ARB;
     }
     ReflectionClass* own = jnative_class_by_name(vt->name);

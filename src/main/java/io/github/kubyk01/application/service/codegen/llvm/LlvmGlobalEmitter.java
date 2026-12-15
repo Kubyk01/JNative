@@ -2331,11 +2331,17 @@ public class LlvmGlobalEmitter {
             }
         }
         StringBuilder sb = new StringBuilder("\n; ----- Reference counting tables -----\n");
+        Map<String, String> indexed = new LinkedHashMap<>();
         for (List<String> defs : lines.values()) {
-            if (defs.size() == 1) sb.append(defs.getFirst()).append("\n");
+            if (defs.size() != 1) continue;
+            String def = defs.getFirst();
+            sb.append(def).append("\n");
+            indexed.put(def.substring(1, def.indexOf(" = ")), constantType(def));
         }
         if (countsLambdaCaptures()) {
             for (LambdaInfo lambda : lambdaRegistry.values()) {
+                String lambdaSym = RefCountPlan.symbolName(lambda.lambdaClassName);
+                indexed.put("__jnative_rcoff_" + lambdaSym, "i32");
                 sb.append("@__jnative_rcoff_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                     .append(" = constant i32 ").append(lambdaCountOffset(lambda.capturedTypes)).append("\n");
                 int[] offsets = lambdaCaptureOffsets(lambda.capturedTypes);
@@ -2347,9 +2353,11 @@ public class LlvmGlobalEmitter {
                 }
                 if (references.isEmpty()) continue;
                 if (capturesTracked(plan, lambda.capturedTypes)) {
+                    indexed.put("__jnative_arb_" + lambdaSym, "i32");
                     sb.append("@__jnative_arb_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                         .append(" = constant i32 1\n");
                 }
+                indexed.put("__jnative_rcfields_" + lambdaSym, "[" + (references.size() + 1) + " x i32]");
                 sb.append("@__jnative_rcfields_").append(RefCountPlan.symbolName(lambda.lambdaClassName))
                     .append(" = constant [").append(references.size() + 1).append(" x i32] [i32 ")
                     .append(references.size());
@@ -2357,6 +2365,54 @@ public class LlvmGlobalEmitter {
                 sb.append("]\n");
             }
         }
+        sb.append(refCountIndex(indexed));
+        return sb.toString();
+    }
+
+    private static String constantType(String def) {
+        int start = def.indexOf(" = constant ") + " = constant ".length();
+        return def.charAt(start) == '[' ? def.substring(start, def.indexOf(']', start) + 1) : "i32";
+    }
+
+    static int refCountIndexHash(String name) {
+        int h = 0x811C9DC5;
+        for (byte b : name.getBytes(StandardCharsets.UTF_8)) {
+            h ^= b & 0xff;
+            h *= 0x01000193;
+        }
+        return h;
+    }
+
+    private static String refCountIndex(Map<String, String> symbols) {
+        int size = 2;
+        while (size < symbols.size() * 2) size <<= 1;
+        int mask = size - 1;
+        String[] names = new String[size];
+        for (String name : symbols.keySet()) {
+            int slot = refCountIndexHash(name) & mask;
+            while (names[slot] != null) slot = (slot + 1) & mask;
+            names[slot] = name;
+        }
+        StringBuilder sb = new StringBuilder("\n; ----- Reference counting symbol index -----\n");
+        int id = 0;
+        String[] entries = new String[size];
+        for (int slot = 0; slot < size; slot++) {
+            String name = names[slot];
+            if (name == null) continue;
+            int len = name.getBytes(StandardCharsets.UTF_8).length + 1;
+            String str = "@.jnrcix." + id++;
+            sb.append(str).append(" = private unnamed_addr constant [").append(len).append(" x i8] c\"")
+                .append(name).append("\\00\"\n");
+            String type = symbols.get(name);
+            entries[slot] = "{ i8*, i8* } { i8* getelementptr inbounds ([" + len + " x i8], [" + len + " x i8]* "
+                + str + ", i64 0, i64 0), i8* bitcast (" + type + "* @" + name + " to i8*) }";
+        }
+        sb.append("@__jnative_rc_index = constant [").append(size).append(" x { i8*, i8* }] [\n");
+        for (int slot = 0; slot < size; slot++) {
+            sb.append("  ").append(entries[slot] == null ? "{ i8*, i8* } zeroinitializer" : entries[slot])
+                .append(slot + 1 < size ? ",\n" : "\n");
+        }
+        sb.append("]\n@__jnative_rc_index_mask = constant i64 ").append(mask).append("\n");
         return sb.toString();
     }
 
