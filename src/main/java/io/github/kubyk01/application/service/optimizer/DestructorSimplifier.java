@@ -892,8 +892,12 @@ public class DestructorSimplifier {
             getField.setParent(doFree);
             doFree.addInstruction(getField);
 
-            String release = plan != null && plan.getUnsharedFields().contains(fieldName)
-                ? "__jnative_free_unshared" : "__jnative_free_owned";
+            String release = "__jnative_free_owned";
+            if (plan != null && plan.getUnsharedFields().contains(fieldName)) {
+                release = plan.getUnsharedArrayFields().contains(fieldName) ? "__jnative_free_unshared_array"
+                    : plan.getUnsharedObjectFields().contains(fieldName) ? "__jnative_free_unshared_object"
+                    : "__jnative_free_unshared";
+            }
             Instruction freeField = new Instruction(Opcode.STATIC_CALL);
             freeField.addOperand(new Constant(Type.reference(release), release));
             freeField.addOperand(fieldVal);
@@ -904,7 +908,7 @@ public class DestructorSimplifier {
         Instruction freeObj;
         if (unshared) {
             freeObj = new Instruction(Opcode.STATIC_CALL);
-            freeObj.addOperand(new Constant(Type.reference("__jnative_free_unshared"), "__jnative_free_unshared"));
+            freeObj.addOperand(new Constant(Type.reference("__jnative_free_unshared_object"), "__jnative_free_unshared_object"));
         } else {
             freeObj = new Instruction(Opcode.FREE);
         }

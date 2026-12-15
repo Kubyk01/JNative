@@ -123,6 +123,8 @@ public class LlvmRuntime {
             declare i32  @__jnative_release_owner(i8*)
             declare void @__jnative_free_owned(i8*)
             declare void @__jnative_free_unshared(i8*)
+            declare void @__jnative_free_unshared_object(i8*)
+            declare void @__jnative_free_unshared_array(i8*)
             declare void @__jnative_free_container(i8*)
             declare void @__jnative_free_container_storage(i8*)
             declare void @__jnative_borrow_enter(i8*)

@@ -93,22 +93,34 @@ final class UnsharedObjects {
             if (ok && !plan.isCounted(cls)) unsharedClasses.add(cls);
         });
         Map<String, Boolean> fields = new HashMap<>();
+        Set<String> holdsArrays = new HashSet<>();
+        Set<String> holdsObjects = new HashSet<>();
         for (int src = 0; src < n; src++) {
             FieldCell[] cells = graph.fieldCells(src);
             if (cells == null) continue;
             for (FieldCell cell : cells) {
                 String raw = cell.field();
                 if (raw == null || PointsToGraph.ARRAY_ELEMENT_FIELD.equals(raw)) continue;
+                String key = declaredKey(raw);
+                if (key == null) continue;
                 PointsToSet pts = cell.get();
                 boolean ok = pts != null && !pts.containsUnknown();
-                for (long c = pts == null ? 0 : pts.cursor(); ok && pts.has(c); c = pts.next(c)) ok = !shared.get(pts.id(c));
-                String key = declaredKey(raw);
-                if (key != null) fields.merge(key, ok, Boolean::logicalAnd);
+                for (long c = pts == null ? 0 : pts.cursor(); ok && pts.has(c); c = pts.next(c)) {
+                    int id = pts.id(c);
+                    ok = !shared.get(id);
+                    Type t = AllocationSite.byId(id).getType();
+                    if (t != null && t.isArray()) holdsArrays.add(key);
+                    else holdsObjects.add(key);
+                }
+                fields.merge(key, ok, Boolean::logicalAnd);
             }
         }
         Set<String> unsharedFields = plan.getUnsharedFields();
         fields.forEach((key, ok) -> {
-            if (ok) unsharedFields.add(key);
+            if (!ok) return;
+            unsharedFields.add(key);
+            if (!holdsObjects.contains(key) && holdsArrays.contains(key)) plan.getUnsharedArrayFields().add(key);
+            if (!holdsArrays.contains(key) && holdsObjects.contains(key)) plan.getUnsharedObjectFields().add(key);
         });
         System.out.println("UnsharedObjects: " + cloned.cardinality() + " cloned site(s), " + unsharedClasses.size()
             + " unshared class(es), " + unsharedFields.size() + " unshared field(s)");

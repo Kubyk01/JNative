@@ -25,6 +25,20 @@ public final class RuntimeImageEmbedder {
 
     static final List<String> DEVELOPMENT_FILES = List.of("lib/src.zip", "lib/ct.sym", "lib/jvm.lib");
 
+    static final List<String> JVM_ONLY_DIRECTORIES = List.of("lib/server/", "lib/client/", "lib/minimal/",
+        "lib/svm/", "lib/svm-preview/", "lib/static/", "lib/graalvm/", "lib/graal/", "lib/truffle/",
+        "lib/jvmci/", "lib/jipher/");
+
+    static final List<String> JVM_ONLY_FILES = List.of("lib/libjvmcicompiler.", "lib/libnative-image-agent.",
+        "lib/libnative-image-diagnostics-agent.", "lib/libjsvml.", "lib/libsaproc.", "lib/libjdwp.",
+        "lib/classlist", "lib/jrt-fs.jar", "lib/jexec");
+
+    static boolean jvmOnly(String name) {
+        for (String prefix : JVM_ONLY_DIRECTORIES) if (name.startsWith(prefix)) return true;
+        for (String prefix : JVM_ONLY_FILES) if (name.startsWith(prefix)) return true;
+        return false;
+    }
+
     private RuntimeImageEmbedder() {}
 
     public record Sources(Path assembly, Path table) {}
@@ -56,8 +70,7 @@ public final class RuntimeImageEmbedder {
         Files.createDirectories(output);
         Map<String, Path> files = new TreeMap<>();
         addFile(files, "release", root.resolve("release"));
-        List<? extends String> jnLoop2 = DIRECTORIES;
-        for (String directory : jnLoop2) {
+        for (String directory : DIRECTORIES) {
             Path source = root.resolve(directory);
             if (!Files.exists(source)) continue;
             try (var entries = Files.walk(source, FileVisitOption.FOLLOW_LINKS)) {
@@ -70,6 +83,7 @@ public final class RuntimeImageEmbedder {
                     }
                     String name = relativeName(root, entry);
                     if (!includeDevelopmentFiles && DEVELOPMENT_FILES.contains(name)) continue;
+                    if (jvmOnly(name)) continue;
                     addFile(files, name, entry);
                 }
             }

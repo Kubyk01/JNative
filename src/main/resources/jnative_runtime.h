@@ -804,6 +804,8 @@ extern const char* __jnative_runtime_java_home(void);
 extern char* __jnative_runtime_path(const char* name);
 extern char* __jnative_runtime_class_path(void);
 extern const unsigned char* __jnative_runtime_file_data(const char* path, uint64_t* size);
+extern void __jnative_runtime_materialize(const char* path);
+extern void __jnative_runtime_materialize_at(int dir_fd, const char* path);
 
 /* ========================================================================
  *  Runtime functions (defined in jnative_runtime.c)
@@ -1059,6 +1061,8 @@ extern void    __jnative_share(void* p);
 extern int32_t __jnative_release_owner(void* p);
 extern void    __jnative_free_owned(void* p);
 extern void    __jnative_free_unshared(void* p);
+extern void    __jnative_free_unshared_object(void* p);
+extern void    __jnative_free_unshared_array(void* p);
 extern void    __jnative_free_container(void* p);
 extern void    __jnative_free_container_storage(void* p);
 extern void    __jnative_rc_inc(void* p);

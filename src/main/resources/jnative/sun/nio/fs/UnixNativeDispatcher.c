@@ -1205,6 +1205,7 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_open0__JII_I(
         int64_t pathAddress, int32_t flags, int32_t mode)
 {
     int r;
+    __jnative_runtime_materialize((const char*)(intptr_t)pathAddress);
     do {
         r = open((const char*)(intptr_t)pathAddress, flags, (mode_t)mode);
     } while (r < 0 && errno == EINTR);
@@ -1216,6 +1217,7 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_openat0__IJII_I(
         int32_t dfd, int64_t pathAddress, int32_t flags, int32_t mode)
 {
     int r;
+    __jnative_runtime_materialize_at(dfd, (const char*)(intptr_t)pathAddress);
     do {
         r = openat(dfd, (const char*)(intptr_t)pathAddress, flags, (mode_t)mode);
     } while (r < 0 && errno == EINTR);

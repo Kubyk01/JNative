@@ -82,6 +82,7 @@ void __jnative_fn_java_io_FileInputStream_open0__Ljava_lang_String__V(
     if (path_len < 0) fis_throw_fnf(NULL);
 
     int fd;
+    __jnative_runtime_materialize(path_buf);
 #if defined(_WIN32)
     fd = jn_open_utf8(path_buf, _O_RDONLY | _O_BINARY | _O_NOINHERIT, 0);
 #else

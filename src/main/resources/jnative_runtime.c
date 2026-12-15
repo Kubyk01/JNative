@@ -584,6 +584,7 @@ static __thread size_t     jn_obj_local_n[JN_OBJ_CLASSES];
 static __thread uintptr_t jn_fresh_next[JN_OBJ_CLASSES], jn_fresh_end[JN_OBJ_CLASSES];
 // Start cold classes at one page. Grow on depletion and shrink on overflow.
 static __thread uint32_t jn_refill_bytes[JN_OBJ_CLASSES];
+static __thread uint32_t jn_obj_free_limit[JN_OBJ_CLASSES];
 #if JN_ASAN
 static __thread void**     jn_asan_ring;
 static __thread size_t     jn_asan_pos;
@@ -646,7 +647,15 @@ __attribute__((noinline)) static void jn_site_note(void* p) {
 
 static void jn_pages_start(void);
 
-static int jn_obj_ready(void) {
+static int jn_obj_ready_slow(void);
+
+static inline int jn_obj_ready(void) {
+    int st = __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st == 1, 1)) return 1;
+    return st == 0 ? jn_obj_ready_slow() : 0;
+}
+
+static __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
     int st = __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE);
     if (st != 0) return st == 1;
     jn_mutex_lock(&jn_obj_init_lock);
@@ -1078,6 +1087,7 @@ static int jn_obj_refill(unsigned c) {
     size_t sz = jn_obj_class_size(c);
     size_t budget = jn_refill_bytes[c] ? jn_refill_bytes[c] : JN_HEAP_PAGE;
     jn_refill_bytes[c] = (uint32_t)(budget < JN_OBJ_REFILL_BYTES ? budget * 2 : budget);
+    jn_obj_free_limit[c] = 0;
     size_t want = budget / sz;
     if (want == 0) want = 1;
     jn_mutex_lock(&k->lock);
@@ -1281,7 +1291,31 @@ JN_LINE(uint64_t, jn_stat_obj_allocs, 0);
 JN_LINE(uint64_t, jn_stat_obj_frees, 0);
 #define jn_stat_obj_frees (jn_stat_obj_frees_line.v)
 
+static __attribute__((noinline)) void* jn_obj_alloc_slow(size_t size);
+
 void* __jnative_obj_alloc(size_t size) {
+    if (__builtin_expect(size - 1 < JN_OBJ_MAX && !jn_stats_on && !jn_sites_on
+            && __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE) == 1, 1)) {
+        unsigned c = jn_obj_class_of(size);
+        size_t capacity = jn_obj_class_size(c);
+        JnObjFree* f = jn_obj_local[c];
+        if (f != NULL) {
+            JN_UNPOISON(f, capacity);
+            jn_obj_local[c] = f->next;
+            jn_obj_local_n[c]--;
+            return memset(f, 0, capacity);
+        }
+        uintptr_t next = jn_fresh_next[c];
+        if (next != jn_fresh_end[c]) {
+            jn_fresh_next[c] = next + capacity;
+            JN_UNPOISON((void*)next, capacity);
+            return memset((void*)next, 0, capacity);
+        }
+    }
+    return jn_obj_alloc_slow(size);
+}
+
+static void* jn_obj_alloc_slow(size_t size) {
     if (size == 0) size = 1;
     if (!jn_obj_ready()) return calloc(1, size);
     void* p;
@@ -1434,6 +1468,23 @@ static void jn_obj_free(void* p) {
     jn_obj_release(p);
 }
 
+// Bound retained bytes per size class, including large, rarely reused cells.
+static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
+    size_t budget = jn_refill_bytes[c] ? jn_refill_bytes[c] : JN_HEAP_PAGE;
+    size_t batch = budget / jn_obj_class_size(c);
+    if (batch > JN_OBJ_FREE_BATCH) batch = JN_OBJ_FREE_BATCH;
+    if (batch < 2) batch = 2;
+    if (jn_obj_local_n[c] >= 2 * batch) {
+        jn_obj_publish(c, batch);
+        if (budget > JN_HEAP_PAGE) {
+            jn_refill_bytes[c] = (uint32_t)(budget / 2);
+            jn_obj_free_limit[c] = 0;
+            return;
+        }
+    }
+    jn_obj_free_limit[c] = (uint32_t)(2 * batch);
+}
+
 static void jn_obj_recycle(void* p) {
     uintptr_t a = (uintptr_t)p;
     uint8_t cls = __atomic_load_n(&jn_chunk_cls[(a - jn_obj_lo) / JN_HEAP_CHUNK], __ATOMIC_ACQUIRE);
@@ -1452,15 +1503,7 @@ static void jn_obj_recycle(void* p) {
     JnObjFree* f = (JnObjFree*)p;
     f->next = jn_obj_local[c];
     jn_obj_local[c] = f;
-    // Bound retained bytes per size class, including large, rarely reused cells.
-    size_t budget = jn_refill_bytes[c] ? jn_refill_bytes[c] : JN_HEAP_PAGE;
-    size_t batch = budget / jn_obj_class_size(c);
-    if (batch > JN_OBJ_FREE_BATCH) batch = JN_OBJ_FREE_BATCH;
-    if (batch < 2) batch = 2;
-    if (++jn_obj_local_n[c] >= 2 * batch) {
-        jn_obj_publish(c, batch);
-        if (budget > JN_HEAP_PAGE) jn_refill_bytes[c] = (uint32_t)(budget / 2);
-    }
+    if (++jn_obj_local_n[c] >= jn_obj_free_limit[c]) jn_obj_recycle_limit(c);
 }
 
 static void jn_obj_release(void* p) {
@@ -1656,15 +1699,27 @@ static void jn_free_raw(void* p) {
     jn_obj_free(p);
 }
 
-void __jnative_free_unshared(void* p) {
-    if (p == NULL) return;
+static inline int jn_free_unshared_skip(void* p) {
     uintptr_t addr = (uintptr_t)p;
-    if (jnative_static_low != 0 && jnative_static_high != 0
-        && addr >= jnative_static_low && addr < jnative_static_high) return;
-    if (gv_jnative_in_shutdown && !jnative_freed_insert(addr)) return;
+    if (addr >= jnative_static_low && addr < jnative_static_high && jnative_static_low != 0) return 1;
+    return gv_jnative_in_shutdown && !jnative_freed_insert(addr);
+}
+
+void __jnative_free_unshared(void* p) {
+    if (p == NULL || jn_free_unshared_skip(p)) return;
     void* first = jn_obj_class(p);
     if (first != NULL && __jnative_is_class_mirror(first)) p = jn_array_base(p);
     jn_obj_free(p);
+}
+
+void __jnative_free_unshared_object(void* p) {
+    if (p == NULL || jn_free_unshared_skip(p)) return;
+    jn_obj_free(p);
+}
+
+void __jnative_free_unshared_array(void* p) {
+    if (p == NULL || jn_free_unshared_skip(p)) return;
+    jn_obj_free(jn_array_base(p));
 }
 
 void __jnative_free(void* p) {
