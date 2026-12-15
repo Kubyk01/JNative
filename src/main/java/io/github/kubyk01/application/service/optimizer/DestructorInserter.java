@@ -15,6 +15,7 @@ import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.*;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -394,6 +395,38 @@ public class DestructorInserter {
         return null;
     }
 
+    // A constructor's first write to its own field always replaces null.
+    private boolean firstConstructorStore(Function f, BasicBlock block, int index, String key) {
+        if (block != f.getEntryBlock() || f.getParameters().isEmpty()) return false;
+        Instruction store = block.getInstructions().get(index);
+        if (store.getOperands().getFirst() != f.getParameters().getFirst()) return false;
+        String cls = key.substring(0, key.lastIndexOf('.'));
+        ClassNode node = resolver.getClassNode(cls);
+        if (node == null || node.getMethods() == null) return false;
+        boolean constructor = false;
+        for (var m : node.getMethods()) {
+            if ("<init>".equals(m.getName())
+                    && f.getName().equals(LlvmRuntime.mangleMethod(cls, "<init>", m.getDescriptor()))) constructor = true;
+        }
+        if (!constructor) return false;
+        for (int k = 0; k < index; k++) {
+            Instruction x = block.getInstructions().get(k);
+            switch (x.getOpcode()) {
+                case PUT_FIELD -> {
+                    if (key.equals(containerBorrows.keyOf(x))) return false;
+                }
+                case SPECIAL_CALL -> {
+                    if (!"java/lang/Object.<init>()V".equals(LlvmUtil.extractCalleeName(x))) return false;
+                }
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
+                    return false;
+                }
+                default -> { }
+            }
+        }
+        return true;
+    }
+
     private void createStorageReleases() {
         Map<String, List<String>> owned = new HashMap<>();
         containerBorrows.ownedArrayFields().forEach((cls, keys) -> owned.put(cls, new ArrayList<>(keys)));
@@ -491,7 +524,7 @@ public class DestructorInserter {
                     }
                     if (inst.getOpcode() != Opcode.PUT_FIELD || inst.getOperands().size() < 3 || deathStores.contains(inst)) continue;
                     String key = containerBorrows.instrumentedKey(inst);
-                    if (key == null) continue;
+                    if (key == null || firstConstructorStore(f, block, i, key)) continue;
                     Value base = inst.getOperands().get(0);
                     Value rhs = inst.getOperands().get(2);
                     Instruction getField = new Instruction(Opcode.GET_FIELD);

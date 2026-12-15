@@ -1291,6 +1291,30 @@ JN_LINE(uint64_t, jn_stat_obj_allocs, 0);
 JN_LINE(uint64_t, jn_stat_obj_frees, 0);
 #define jn_stat_obj_frees (jn_stat_obj_frees_line.v)
 
+static inline void* jn_zero_cell(void* p, size_t n) {
+    if (__builtin_constant_p(n) || n > 16u * JN_OBJ_SMALL) return memset(p, 0, n);
+    uint64_t* w = (uint64_t*)p;
+    switch (n >> 4) {
+    case 16: w[30] = 0; w[31] = 0; __attribute__((fallthrough));
+    case 15: w[28] = 0; w[29] = 0; __attribute__((fallthrough));
+    case 14: w[26] = 0; w[27] = 0; __attribute__((fallthrough));
+    case 13: w[24] = 0; w[25] = 0; __attribute__((fallthrough));
+    case 12: w[22] = 0; w[23] = 0; __attribute__((fallthrough));
+    case 11: w[20] = 0; w[21] = 0; __attribute__((fallthrough));
+    case 10: w[18] = 0; w[19] = 0; __attribute__((fallthrough));
+    case 9: w[16] = 0; w[17] = 0; __attribute__((fallthrough));
+    case 8: w[14] = 0; w[15] = 0; __attribute__((fallthrough));
+    case 7: w[12] = 0; w[13] = 0; __attribute__((fallthrough));
+    case 6: w[10] = 0; w[11] = 0; __attribute__((fallthrough));
+    case 5: w[8] = 0; w[9] = 0; __attribute__((fallthrough));
+    case 4: w[6] = 0; w[7] = 0; __attribute__((fallthrough));
+    case 3: w[4] = 0; w[5] = 0; __attribute__((fallthrough));
+    case 2: w[2] = 0; w[3] = 0; __attribute__((fallthrough));
+    case 1: w[0] = 0; w[1] = 0;
+    }
+    return p;
+}
+
 static __attribute__((noinline)) void* jn_obj_alloc_slow(size_t size);
 
 void* __jnative_obj_alloc(size_t size) {
@@ -1303,13 +1327,13 @@ void* __jnative_obj_alloc(size_t size) {
             JN_UNPOISON(f, capacity);
             jn_obj_local[c] = f->next;
             jn_obj_local_n[c]--;
-            return memset(f, 0, capacity);
+            return jn_zero_cell(f, capacity);
         }
         uintptr_t next = jn_fresh_next[c];
         if (next != jn_fresh_end[c]) {
             jn_fresh_next[c] = next + capacity;
             JN_UNPOISON((void*)next, capacity);
-            return memset((void*)next, 0, capacity);
+            return jn_zero_cell((void*)next, capacity);
         }
     }
     return jn_obj_alloc_slow(size);
@@ -1460,7 +1484,7 @@ static void jn_check_free(void* p) {
     if (old != NULL) jn_obj_release(old);
 }
 
-static void jn_obj_free(void* p) {
+static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
     if (jn_check_on) {
         jn_check_free(p);
         return;
@@ -1485,6 +1509,14 @@ static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
     jn_obj_free_limit[c] = (uint32_t)(2 * batch);
 }
 
+static inline void jn_obj_push_local(void* p, unsigned c) {
+    jn_obj_tag_free(p, jn_obj_class_size(c));
+    JnObjFree* f = (JnObjFree*)p;
+    f->next = jn_obj_local[c];
+    jn_obj_local[c] = f;
+    if (++jn_obj_local_n[c] >= jn_obj_free_limit[c]) jn_obj_recycle_limit(c);
+}
+
 static void jn_obj_recycle(void* p) {
     uintptr_t a = (uintptr_t)p;
     uint8_t cls = __atomic_load_n(&jn_chunk_cls[(a - jn_obj_lo) / JN_HEAP_CHUNK], __ATOMIC_ACQUIRE);
@@ -1499,11 +1531,7 @@ static void jn_obj_recycle(void* p) {
     unsigned c = (unsigned)cls - 1;
     JN_POISON(p, jn_obj_class_size(c));
     JN_UNPOISON(p, 2 * sizeof(JnObjFree));
-    jn_obj_tag_free(p, jn_obj_class_size(c));
-    JnObjFree* f = (JnObjFree*)p;
-    f->next = jn_obj_local[c];
-    jn_obj_local[c] = f;
-    if (++jn_obj_local_n[c] >= jn_obj_free_limit[c]) jn_obj_recycle_limit(c);
+    jn_obj_push_local(p, c);
 }
 
 static void jn_obj_release(void* p) {
@@ -1529,6 +1557,19 @@ static void jn_obj_release(void* p) {
     }
 #endif
     jn_obj_recycle(p);
+}
+
+static inline void jn_obj_free(void* p) {
+#if !JN_ASAN
+    if (__builtin_expect(!jn_check_on && !jn_stats_on && jn_obj_in_heap(p), 1)) {
+        uint8_t cls = __atomic_load_n(&jn_chunk_cls[((uintptr_t)p - jn_obj_lo) / JN_HEAP_CHUNK], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cls != 0 && cls < JN_CHUNK_ARENA, 1)) {
+            jn_obj_push_local(p, (unsigned)cls - 1);
+            return;
+        }
+    }
+#endif
+    jn_obj_free_slow(p);
 }
 
 void __jnative_obj_free(void* p) {
@@ -4039,7 +4080,7 @@ int32_t __jnative_rc_native_enter(void) {
 void __jnative_rc_native_exit(int32_t depth, void* ret) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL) return;
-    jn_leave_native(t);
+    if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(t);
     if (ret != NULL && jn_hold_frame_n > depth) {
         JnHoldFrame* f = &jn_hold_frames[depth];
         for (int32_t i = 0; i < f->pinned_n; i++) {

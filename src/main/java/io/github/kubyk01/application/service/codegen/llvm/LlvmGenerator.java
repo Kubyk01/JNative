@@ -1067,6 +1067,15 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private static final String NATIVE_PREFIX = "__jnative_fn_";
     private static final String NATIVE_WRAP_PREFIX = "__jnrc_fn_";
 
+    // Leaf natives: no references, no allocation, no Java callbacks, never block.
+    static final Set<String> LEAF_NATIVES = Set.of(
+        "__jnative_fn_java_lang_System_nanoTime___J",
+        "__jnative_fn_java_lang_System_currentTimeMillis___J",
+        "__jnative_fn_java_lang_Float_floatToRawIntBits__F_I",
+        "__jnative_fn_java_lang_Float_intBitsToFloat__I_F",
+        "__jnative_fn_java_lang_Double_doubleToRawLongBits__D_J",
+        "__jnative_fn_java_lang_Double_longBitsToDouble__J_D");
+
     private static String[] wrapNativeCalls(String body, String externs) {
         Map<String, String[]> sigs = new HashMap<>();
         for (String line : externs.split("\n")) {
@@ -1081,6 +1090,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (close < 0) continue;
             String params = l.substring(open + 1, close);
             if (params.contains("...")) continue;
+            if (LEAF_NATIVES.contains(l.substring(at + 2, open))) continue;
             sigs.put(l.substring(at + 2, open), new String[]{l.substring(head.length(), at).trim(), params});
         }
         if (sigs.isEmpty()) return new String[]{body, externs};
