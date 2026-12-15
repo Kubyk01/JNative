@@ -1122,7 +1122,8 @@ final class RefCountPlanner {
         if (cls == null) return true;
         if (cls.startsWith("[")) return maybeCountedType(Type.array(cls));
         if (managesArrays && canHoldErasedArray(t)) return true;
-        return relatedTypes.contains(cls) || resolver.getClassNode(cls) == null;
+        // Resolving a missing class installs a non-null external stub.
+        return relatedTypes.contains(cls) || resolver.getClassNode(cls) == null || resolver.isMissingClass(cls);
     }
 
     private static boolean canHoldErasedArray(Type type) {

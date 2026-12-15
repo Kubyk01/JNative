@@ -8,17 +8,39 @@ import io.github.kubyk01.domain.ir.Parameter;
 import io.github.kubyk01.domain.ir.Type;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.security.AccessController;
+import java.security.PrivilegedAction;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConcurrentRuntimeTest {
+    // Recent JDKs use SharedSecrets instead of Striped64.THREAD_PROBE.
+    @SuppressWarnings("removal")
+    private static class ProbeHolder {
+        private int probe;
+        private static final VarHandle PROBE;
+
+        static {
+            try {
+                var lookup = AccessController.doPrivileged(
+                        (PrivilegedAction<MethodHandles.Lookup>) () -> MethodHandles.lookup());
+                PROBE = lookup.findVarHandle(ProbeHolder.class, "probe", int.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+
     @Test
     void resolvesProbeEvenWhenLookupComesFromPrivilegedAction() {
         var resolver = new VarHandleTargetResolver(new DependencyResolver());
+        String holder = ProbeHolder.class.getName().replace('.', '/');
         assertEquals(new VarHandleTargetResolver.Target(VarHandleTargetResolver.Kind.INSTANCE_FIELD,
-                        "java/lang/Thread", "threadLocalRandomProbe", Type.INT),
-                resolver.resolve("java/util/concurrent/atomic/Striped64", "THREAD_PROBE"));
+                        holder, "probe", Type.INT),
+                resolver.resolve(holder, "PROBE"));
     }
 
     @Test
