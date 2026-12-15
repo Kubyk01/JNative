@@ -27,12 +27,13 @@
 #define ACC_INTERFACE_FLAG      0x0200
 
 typedef struct {
-    const char* name;
-    const char* descriptor;
+    uint32_t    name;
+    uint32_t    descriptor;
     int32_t     modifiers;
 } JNativeFunctionInfo;
 
-extern JNativeFunctionInfo jnative_function_info[] JNATIVE_WEAK;
+extern const JNativeFunctionInfo jnative_function_info[] JNATIVE_WEAK;
+extern const char* const jnative_function_info_strings[] JNATIVE_WEAK;
 
 extern const int32_t JNATIVE_SFI_MEMBERNAME_OFFSET   JNATIVE_WEAK;
 extern const int32_t JNATIVE_MEMBERNAME_CLAZZ_OFFSET JNATIVE_WEAK;
@@ -98,22 +99,6 @@ static int ssf_is_walker_class(ReflectionClass* cls) {
     return 0;
 }
 
-static int64_t ssf_info_index(const char* symbol) {
-    if ((uintptr_t)&jnative_function_index_size == 0) return -1;
-    if ((uintptr_t)jnative_function_index == 0) return -1;
-    int64_t lo = 0;
-    int64_t hi = jnative_function_index_size;
-    while (lo < hi) {
-        int64_t mid = lo + (hi - lo) / 2;
-        const char* s = jnative_function_index[mid].symbol;
-        int cmp = s == NULL ? -1 : strcmp(s, symbol);
-        if (cmp == 0) return mid;
-        if (cmp < 0) lo = mid + 1;
-        else         hi = mid;
-    }
-    return -1;
-}
-
 static int ssf_is_caller_sensitive(const char* sym) {
     if ((uintptr_t)&jnative_caller_sensitive_symbols_size == 0) return 0;
     if ((uintptr_t)&jnative_caller_sensitive_symbols == 0) return 0;
@@ -133,7 +118,7 @@ static SsfWalk* ssf_capture(int32_t skipFrames) {
     SsfWalk* walk = (SsfWalk*)calloc(1, sizeof(SsfWalk));
     if (walk == NULL) __jnative_throw_out_of_memory_error_ctx("StackWalker.walk");
     walk->magic = SSF_WALK_MAGIC;
-    if ((uintptr_t)jnative_function_info == 0) return walk;
+    if ((uintptr_t)jnative_function_info == 0 || (uintptr_t)jnative_function_info_strings == 0) return walk;
 
     void* pcs[SSF_MAX_FRAMES];
     int n = jn_backtrace(pcs, SSF_MAX_FRAMES);
@@ -141,16 +126,15 @@ static SsfWalk* ssf_capture(int32_t skipFrames) {
     int32_t skipped = 0;
 
     for (int i = 0; i < n && walk->count < SSF_MAX_FRAMES; i++) {
-        const char* symbol = NULL;
-        ReflectionClass* cls = NULL;
-        if (!__jnative_function_at_address((uintptr_t)pcs[i], &symbol, &cls)) continue;
+        int64_t idx = __jnative_function_row((uintptr_t)pcs[i]);
+        if (idx < 0) continue;
+        const char* symbol = jnative_function_index[idx].symbol;
+        ReflectionClass* cls = jnative_function_index[idx].cls;
         if (symbol == NULL || cls == NULL) continue;
         if (ssf_has_prefix(symbol, "fn___lazy_clinit_run_")) continue;
         if (ssf_has_prefix(symbol, "__reflect_adaptor_")) continue;
-        int64_t idx = ssf_info_index(symbol);
-        if (idx < 0) continue;
         const JNativeFunctionInfo* info = &jnative_function_info[idx];
-        if (info->name == NULL || info->descriptor == NULL) continue;
+        if (!info->name || !info->descriptor) continue;
         if (leading) {
             if (ssf_is_walker_class(cls)) continue;
             leading = 0;
@@ -162,8 +146,8 @@ static SsfWalk* ssf_capture(int32_t skipFrames) {
         SsfFrame* f = &walk->frames[walk->count++];
         f->symbol = symbol;
         f->cls = cls;
-        f->name = info->name;
-        f->descriptor = info->descriptor;
+        f->name = jnative_function_info_strings[info->name];
+        f->descriptor = jnative_function_info_strings[info->descriptor];
         f->modifiers = info->modifiers;
     }
     return walk;

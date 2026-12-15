@@ -177,6 +177,10 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             throw new IllegalArgumentException("jnative.llvmUnitBytes must be nonnegative");
         }
         Files.createDirectories(outputDir);
+        Path rvas = outputDir.resolve("_ref_fixups.s");
+        Files.deleteIfExists(rvas);
+        globalEmitter.setRvaOutput(targetPlatform.isWindows() && targetPlatform.triple().startsWith("x86_64-")
+                && !Boolean.getBoolean("jnative.absoluteFixups") ? rvas : null);
         ensureExternalDeclarations();
         generateLambdaAdaptors();
         globalEmitter.prepareLayouts();

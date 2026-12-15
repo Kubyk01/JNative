@@ -172,7 +172,7 @@ public class CLI implements Runnable {
             description = "LTO mode passed to clang as -flto=<mode> for both "
                 + "compilation and linking. Accepts both attached form "
                 + "(-flto=thin) and separated form (-flto thin). "
-                + "When omitted, clang is always invoked with -fno-lto.")
+                + "Defaults to thin. Use -flto=full for full LTO or -flto=none to disable LTO.")
         String ltoMode) {
 
         if (entryClass == null && file.isFile()

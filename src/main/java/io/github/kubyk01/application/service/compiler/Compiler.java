@@ -121,6 +121,7 @@ public class Compiler implements CompilerPort {
         final int effectiveCores = (cores <= 0) ? 1 : cores;
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
         final String ltoFlag = resolveLtoFlag(ltoMode);
+        validateProfileOptions();
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
         final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
@@ -247,7 +248,8 @@ public class Compiler implements CompilerPort {
                 String base = sanitizeForObjName(ll.getFileName().toString());
                 Path obj = tempDir.resolve("ir")
                         .resolve(String.format("%05d_%s.o", irIndex++, base));
-                tasks.add(new CompileTask(ll, obj, SourceKind.IR));
+                tasks.add(new CompileTask(ll, obj, ll.getFileName().toString().equals("_ref_fixups.s")
+                        ? SourceKind.ASSEMBLY : SourceKind.IR));
             }
 
             // ------------------------------------------------------------------
@@ -380,6 +382,7 @@ public class Compiler implements CompilerPort {
             int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
             linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
                 linkJobs, ltoFlag));
+            if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
             System.out.println("Linking for target " + target.triple() + " using "
                     + linkJobs + " worker(s) ("
                     + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
@@ -1170,8 +1173,24 @@ public class Compiler implements CompilerPort {
         return Math.max(MIN_OPT_LEVEL, Math.min(level, MAX_OPT_LEVEL));
     }
 
+    private static Path profilePath(String key) {
+        String path = System.getProperty(key);
+        return path == null || path.isBlank() ? null : Path.of(path).toAbsolutePath().normalize();
+    }
+
+    private static void validateProfileOptions() throws IOException {
+        Path generate = profilePath("jnative.pgoGenerate");
+        Path use = profilePath("jnative.pgoUse");
+        if (generate != null && use != null)
+            throw new IllegalArgumentException("Select only one of jnative.pgoGenerate and jnative.pgoUse");
+        if (generate != null) Files.createDirectories(generate);
+        if (use != null && (!Files.isRegularFile(use) || !Files.isReadable(use) || Files.size(use) == 0))
+            throw new IOException("Missing or unreadable merged LLVM profile " + use);
+    }
+
     private static String resolveLtoFlag(String ltoMode) {
-        if (ltoMode == null || ltoMode.isBlank()) return "-fno-lto";
+        if (ltoMode == null || ltoMode.isBlank()) return "-flto=thin";
+        if ("none".equalsIgnoreCase(ltoMode)) return "-fno-lto";
         return ltoMode.startsWith("-") ? ltoMode : "-flto=" + ltoMode;
     }
 
@@ -1468,6 +1487,13 @@ public class Compiler implements CompilerPort {
         command.add(task.kind == SourceKind.IR ? "ir" : "c");
         command.add("-O" + optimizationLevel);
         command.add(unitLtoFlag(ltoFlag, task.src.getFileName().toString(), task.kind == SourceKind.SYMBOL_TABLE));
+        if (task.kind == SourceKind.C || (task.kind == SourceKind.IR
+                && !task.src.getFileName().toString().endsWith(LlvmUtil.DATA_IR_SUFFIX))) {
+            Path generate = profilePath("jnative.pgoGenerate");
+            Path use = profilePath("jnative.pgoUse");
+            if (generate != null) command.add("-fprofile-generate=" + generate);
+            if (use != null) command.add("-fprofile-use=" + use);
+        }
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
 
@@ -1673,6 +1699,8 @@ public class Compiler implements CompilerPort {
                                                 TargetPlatform target,
                                                 int workers) throws IOException {
         Set<String> exports = new TreeSet<>();
+        if (llPaths.stream().anyMatch(path -> path.getFileName().toString().equals("_ref_fixups.s")))
+            exports.add("__jnative_ref_rvas");
 
         // ------------------------------------------------------------------
         // 1. Defined functions in the module. A Function with an entry block

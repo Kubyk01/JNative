@@ -851,15 +851,48 @@ public class LlvmGlobalEmitter {
             this::generateRefFixups);
     }
 
-    private final java.util.concurrent.ConcurrentLinkedQueue<String> refFixups = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private record RefFixup(String global, String type, int offset, String target) {}
+    private final java.util.concurrent.ConcurrentLinkedQueue<RefFixup> refFixups = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private java.nio.file.Path rvaOutput;
+
+    void setRvaOutput(java.nio.file.Path output) { rvaOutput = output; }
 
     void addRefFixup(String globalName, String globalType, int offset, String targetI8) {
-        refFixups.add("%JNativeRefFixup { i8* getelementptr (i8, i8* bitcast (" + globalType + "* " + globalName
-            + " to i8*), i64 " + offset + "), i8* " + targetI8 + " }");
+        refFixups.add(new RefFixup(globalName, globalType, offset, targetI8));
+    }
+
+    // IMAGE_REL_AMD64_ADDR32NB is independent of the PE load address. Restrict
+    // this encoding to plain symbol references. Keep the LLVM representation
+    // for other constant expressions or non-COFF targets.
+    private boolean writeRvas() {
+        if (rvaOutput == null || refFixups.isEmpty()) return false;
+        var symbol = java.util.regex.Pattern.compile("@[a-zA-Z_.$][a-zA-Z_0-9.$]*");
+        var target = java.util.regex.Pattern.compile("bitcast \\([^@]+@([a-zA-Z_.$][a-zA-Z_0-9.$]*) to i8\\*\\)");
+        for (RefFixup f : refFixups) {
+            if (!symbol.matcher(f.global()).matches() || !target.matcher(f.target()).matches()
+                    || f.offset() < 0) return false;
+        }
+        try (var out = java.nio.file.Files.newBufferedWriter(rvaOutput)) {
+            out.write(".section .rdata,\"dr\"\n.balign 8\n.globl __jnative_ref_rvas\n__jnative_ref_rvas:\n");
+            out.write(".quad " + refFixups.size() + "\n");
+            for (RefFixup f : refFixups) {
+                int start = f.target().indexOf('@') + 1;
+                out.write(".long " + f.global().substring(1) + "@IMGREL + " + f.offset() + "\n");
+                out.write(".long " + f.target().substring(start, f.target().indexOf(' ', start)) + "@IMGREL\n");
+            }
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return true;
     }
 
     private String generateRefFixups() {
-        List<String> entries = new ArrayList<>(refFixups);
+        if (writeRvas()) {
+            refFixups.clear();
+            return "";
+        }
+        List<RefFixup> entries = new ArrayList<>(refFixups);
+        refFixups.clear();
         StringBuilder sb = new StringBuilder("\n; ----- Compressed reference fixups -----\n");
         sb.append("@__jnative_ref_fixups = global [").append(entries.size()).append(" x %JNativeRefFixup] ");
         if (entries.isEmpty()) {
@@ -867,7 +900,11 @@ public class LlvmGlobalEmitter {
         } else {
             sb.append("[\n");
             for (int i = 0; i < entries.size(); i++) {
-                sb.append("  ").append(entries.get(i)).append(i + 1 < entries.size() ? ",\n" : "\n");
+                RefFixup f = entries.get(i);
+                sb.append("  %JNativeRefFixup { i8* getelementptr (i8, i8* bitcast (")
+                        .append(f.type()).append("* ").append(f.global()).append(" to i8*), i64 ")
+                        .append(f.offset()).append("), i8* ").append(f.target()).append(" }")
+                        .append(i + 1 < entries.size() ? ",\n" : "\n");
             }
             sb.append("]\n");
         }
@@ -1463,6 +1500,49 @@ public class LlvmGlobalEmitter {
         return "i8* bitcast (i8* (...)* @" + thunkName + " to i8*)";
     }
 
+    // Filled on the emission thread before the parallel function emitters start.
+    // Reuse actual slot resolution, including inherited methods and overrides.
+    private final Map<Instruction, ResolvedFn> guardedTargets = new java.util.IdentityHashMap<>();
+
+    String guardedTarget(Instruction inst, String signature) {
+        ResolvedFn fn = guardedTargets.get(inst);
+        if (fn == null || !fn.type().equals(signature)) return null;
+        Function body = module.getFunction(fn.name());
+        return body != null && body.getEntryBlock() != null && fn.name().equals(body.getName())
+                ? "@" + fn.name() : null;
+    }
+
+    private void indexGuardedTargets(List<ClassNode> classes, List<ClassVtableResolution> resolutions) {
+        Map<String, ClassVtableResolution> byClass = new HashMap<>();
+        for (int i = 0; i < classes.size(); i++) byClass.put(classes.get(i).getName(), resolutions.get(i));
+        for (Function function : module.getFunctions()) {
+            for (var block : function.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.getReceiverHint() == null) continue;
+                    var actual = byClass.get(inst.getReceiverHint());
+                    String callee = LlvmUtil.extractCalleeName(inst);
+                    if (actual == null || callee == null) continue;
+                    int dot = callee.lastIndexOf('.');
+                    if (dot < 1) continue;
+                    String owner = callee.substring(0, dot), sig = callee.substring(dot + 1);
+                    if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
+                        for (var table : actual.itables()) {
+                            if (!table.iface().equals(owner)) continue;
+                            Integer slot = table.layout().slotBySignature.get(sig);
+                            if (slot != null) guardedTargets.put(inst, table.fns()[slot]);
+                            break;
+                        }
+                    } else if (inst.getOpcode() == Opcode.VIRTUAL_CALL) {
+                        VtableLayout declared = classLayouts.get(owner);
+                        Integer slot = declared == null ? null : declared.slotBySignature.get(sig);
+                        if (slot != null && slot.equals(actual.layout().slotBySignature.get(sig)))
+                            guardedTargets.put(inst, actual.vtable()[slot]);
+                    }
+                }
+            }
+        }
+    }
+
     private String generateVtables() {
         prepareLayouts();
         StringBuilder sb = new StringBuilder();
@@ -1610,6 +1690,7 @@ public class LlvmGlobalEmitter {
             vtableNames.put(className, vtableName);
         }
 
+        indexGuardedTargets(concreteClasses, resolutions);
         // Lambda vtables can refer to the same unresolved Object slots as class vtables.
         emitLambdaVtables(sb, emittedThunks);
         return sb.toString();
@@ -3534,6 +3615,7 @@ public class LlvmGlobalEmitter {
         StringBuilder sb = new StringBuilder();
         StringBuilder strConsts = new StringBuilder();
         sb.append("\n; ----- Reflection data -----\n");
+        sb.append("@__jnative_empty_members = private constant [1 x i8*] zeroinitializer\n");
 
         String classVtableRef = vtableNames.get("java/lang/Class");
         if (classVtableRef == null) {
@@ -4008,8 +4090,7 @@ public class LlvmGlobalEmitter {
                     .append(", i32 ").append(currentMethodSlot).append(" }\n");
                 methodPtrs.add("i8* bitcast (%ReflectionMethod* " + methodVar + " to i8*)");
             }
-            String methodsArray = "@refmethods_" + cleanClassName;
-            appendNullTerminatedPtrArray(sb, methodsArray, methodPtrs);
+            String methodsArray = appendNullTerminatedPtrArray(sb, "@refmethods_" + cleanClassName, methodPtrs);
 
             // ---- Fields ----
             List<FieldReference> sortedFields = new ArrayList<>(info.getFields());
@@ -4082,8 +4163,7 @@ public class LlvmGlobalEmitter {
                     .append(", i32 ").append(modifiers).append(" }\n");
                 fieldPtrs.add("i8* bitcast (%ReflectionField* " + fieldVar + " to i8*)");
             }
-            String fieldsArray = "@reffields_" + cleanClassName;
-            appendNullTerminatedPtrArray(sb, fieldsArray, fieldPtrs);
+            String fieldsArray = appendNullTerminatedPtrArray(sb, "@reffields_" + cleanClassName, fieldPtrs);
 
             if (!isPrimitive && !isArrayPseudoClass
                 && classNode != null && !classNode.isExternal()) {
@@ -4169,8 +4249,7 @@ public class LlvmGlobalEmitter {
                     .append(", i32 ").append(currentConstructorSlot).append(" }\n");
                 ctorPtrs.add("i8* bitcast (%ReflectionConstructor* " + ctorVar + " to i8*)");
             }
-            String ctorsArray = "@refctors_" + cleanClassName;
-            appendNullTerminatedPtrArray(sb, ctorsArray, ctorPtrs);
+            String ctorsArray = appendNullTerminatedPtrArray(sb, "@refctors_" + cleanClassName, ctorPtrs);
             if (adaptorDefs != sb && !adaptorDefs.isEmpty()) {
                 adaptorSink.accept(className, adaptorDefs.toString());
             }
@@ -4339,23 +4418,25 @@ public class LlvmGlobalEmitter {
             sb.append("@jnative_function_index = global [1 x %JNativeFunctionEntry] [")
               .append("%JNativeFunctionEntry { i8* null, i8* null, %ReflectionClass* null }]\n");
             sb.append("@jnative_function_index_size = constant i64 0\n");
-            sb.append("@jnative_function_info = constant [1 x { i8*, i8*, i32 }] [")
-              .append("{ i8*, i8*, i32 } { i8* null, i8* null, i32 0 }]\n");
+            sb.append("@jnative_function_info = constant [1 x { i32, i32, i32 }] zeroinitializer\n")
+              .append("@jnative_function_info_strings = constant [1 x i8*] zeroinitializer\n");
             return sb.toString();
         }
 
         StringBuilder strConsts = new StringBuilder();
         List<String> lines = new ArrayList<>(allFuncs.size());
         List<String> infoLines = new ArrayList<>(allFuncs.size());
+        Map<String, Integer> infoStrings = new LinkedHashMap<>();
         Map<String, Map<String, MethodNode>> methodsByMangled = new HashMap<>();
         for (Function f : allFuncs) {
             MethodNode mn = methodForFunction(f, methodsByMangled);
             if (mn != null) {
-                infoLines.add("  { i8*, i8*, i32 } { i8* " + ensureStringConstantPtr(strConsts, mn.getName())
-                              + ", i8* " + ensureStringConstantPtr(strConsts, mn.getDescriptor())
+                int nameId = infoStrings.computeIfAbsent(mn.getName(), ignored -> infoStrings.size() + 1);
+                int descId = infoStrings.computeIfAbsent(mn.getDescriptor(), ignored -> infoStrings.size() + 1);
+                infoLines.add("  { i32, i32, i32 } { i32 " + nameId + ", i32 " + descId
                               + ", i32 " + mn.getAccess() + " }");
             } else {
-                infoLines.add("  { i8*, i8*, i32 } { i8* null, i8* null, i32 0 }");
+                infoLines.add("  { i32, i32, i32 } zeroinitializer");
             }
             String name = f.getName();
             String fnPtrTy = llvmFunctionPointerType(f);
@@ -4383,8 +4464,13 @@ public class LlvmGlobalEmitter {
 
         sb.append("@jnative_function_info = constant [")
           .append(allFuncs.size())
-          .append(" x { i8*, i8*, i32 }] [\n");
+          .append(" x { i32, i32, i32 }] [\n");
         sb.append(String.join(",\n", infoLines));
+        sb.append("\n]\n@jnative_function_info_strings = constant [")
+          .append(infoStrings.size() + 1).append(" x i8*] [i8* null");
+        for (String value : infoStrings.keySet()) {
+            sb.append(",\ni8* ").append(ensureStringConstantPtr(strConsts, value));
+        }
         sb.append("\n]\n\n");
 
         sb.append(strConsts);
@@ -4684,6 +4770,7 @@ public class LlvmGlobalEmitter {
 
     private String generateAnnotationTable(StringBuilder strConsts, Map<String, String> classVarNames) {
         StringBuilder data = new StringBuilder();
+        Map<java.nio.ByteBuffer, String> blobs = new HashMap<>();
         List<String> rows = new ArrayList<>();
         int blob = 0;
         for (String className : new TreeSet<>(classVarNames.keySet())) {
@@ -4693,13 +4780,13 @@ public class LlvmGlobalEmitter {
             if (annotations == null || annotations.isEmpty()) continue;
             int id = rows.size();
             String cp = annotationBlob(data, "@__jnative_annot_cp_" + id, annotations.getConstantPool());
-            String classAnns = annotationBlob(data, "@__jnative_annot_c_" + id, annotations.getClassAnnotations());
+            String classAnns = annotationBlob(data, "@__jnative_annot_c_" + id, annotations.getClassAnnotations(), blobs);
             List<String> memberRows = new ArrayList<>();
             List<? extends ClassFileAnnotations.Member> jnLoop95 = annotations.getMembers();
             for (ClassFileAnnotations.Member m : jnLoop95) {
-                String anns = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.annotations());
-                String params = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.parameterAnnotations());
-                String dflt = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.annotationDefault());
+                String anns = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.annotations(), blobs);
+                String params = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.parameterAnnotations(), blobs);
+                String dflt = annotationBlob(data, "@__jnative_annot_b_" + blob++, m.annotationDefault(), blobs);
                 memberRows.add("  { i8*, i8*, i8*, i32, i8*, i32, i8*, i32, i8* } { i8* "
                     + ensureStringConstantPtr(strConsts, m.name()) + ", i8* "
                     + ensureStringConstantPtr(strConsts, m.descriptor()) + ", "
@@ -4774,6 +4861,14 @@ public class LlvmGlobalEmitter {
         sb.append("  { %ReflectionClass*, %ReflectionClass*, %ReflectionClass**, i32 } zeroinitializer\n]\n");
         sb.append("@jnative_nested_classes_size = constant i64 ").append(rows.size()).append("\n");
         return sb.toString();
+    }
+
+    // Pool small immutable attributes only. Constant pools remain per class
+    // so generating the image doesn't retain all class bytes in the compiler.
+    private static String annotationBlob(StringBuilder data, String name, byte[] bytes,
+                                         Map<java.nio.ByteBuffer, String> blobs) {
+        if (bytes == null || bytes.length == 0 || bytes.length > 512) return annotationBlob(data, name, bytes);
+        return blobs.computeIfAbsent(java.nio.ByteBuffer.wrap(bytes), ignored -> annotationBlob(data, name, bytes));
     }
 
     private static String annotationBlob(StringBuilder data, String name, byte[] bytes) {
@@ -4945,11 +5040,13 @@ public class LlvmGlobalEmitter {
         return sb.toString();
     }
 
-    private void appendNullTerminatedPtrArray(StringBuilder sb, String arrayName, List<String> ptrs) {
+    private String appendNullTerminatedPtrArray(StringBuilder sb, String arrayName, List<String> ptrs) {
+        if (ptrs.isEmpty()) return "@__jnative_empty_members";
         sb.append(arrayName).append(" = constant [")
             .append(ptrs.size() + 1).append(" x i8*] [");
         for (String ptr : ptrs) sb.append(ptr).append(", ");
         sb.append("i8* null]\n");
+        return arrayName;
     }
 
     /**

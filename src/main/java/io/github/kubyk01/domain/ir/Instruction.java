@@ -21,6 +21,9 @@ public class Instruction {
     private Object invokedynamicData;
     @Setter
     private boolean polymorphicSignature;
+    // Speculative only. Generated code must check the actual dispatch target.
+    @Setter
+    private String receiverHint;
     @Setter
     private boolean stackAllocated;
     @Setter

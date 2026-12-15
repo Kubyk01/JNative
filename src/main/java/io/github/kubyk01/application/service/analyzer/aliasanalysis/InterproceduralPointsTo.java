@@ -23,6 +23,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
+import java.util.BitSet;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -95,8 +97,10 @@ public class InterproceduralPointsTo {
     private final AtomicLong pending = new AtomicLong();
     private final AtomicLong evaluations = new AtomicLong();
     private final AtomicLong enqueues = new AtomicLong();
-    private final AtomicLong epoch = new AtomicLong();
+    private AtomicLongArray fieldEpochs;
+    private static final ThreadLocal<BitSet> READERS = ThreadLocal.withInitial(BitSet::new);
     private final AtomicLong nextProgress = new AtomicLong(PROGRESS_LOG_INTERVAL);
+    private final AtomicLong lastReport = new AtomicLong();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private volatile boolean aborted;
     private final IntConsumer enqueuer = this::enqueueById;
@@ -203,6 +207,8 @@ public class InterproceduralPointsTo {
             .sequential()
             .then());
 
+        fieldEpochs = new AtomicLongArray(graph.fieldCount());
+        lastReport.set(System.nanoTime());
         for (FnState f : states) enqueue(f);
 
         int rounds = 0;
@@ -587,6 +593,7 @@ public class InterproceduralPointsTo {
             FnState f = queue.poll();
             if (f == null) {
                 if (pending.get() == 0) return;
+                if ((idle & 1023) == 1023) reportProgress(evaluations.get());
                 if (idle < 64) Thread.onSpinWait();
                 else if (idle < 128) Thread.yield();
                 else LockSupport.parkNanos(200_000L);
@@ -601,17 +608,19 @@ public class InterproceduralPointsTo {
     private void process(FnState f) {
         f.state.set(RUNNING);
         try {
-            while (true) {
-                evaluate(f);
-                long n = evaluations.incrementAndGet();
-                reportProgress(n);
-                if (n >= MAX_EVALUATIONS) aborted = true;
-                if (aborted) {
-                    f.state.set(IDLE);
-                    break;
-                }
-                if (f.state.compareAndSet(RUNNING, IDLE)) break;
-                f.state.set(RUNNING);
+            evaluate(f);
+            long n = evaluations.incrementAndGet();
+            reportProgress(n);
+            if (n >= MAX_EVALUATIONS) aborted = true;
+            if (aborted) {
+                f.state.set(IDLE);
+            } else if (!f.state.compareAndSet(RUNNING, IDLE)) {
+                // A concurrent update dirtied this function. Let other queued
+                // functions propagate their inputs before taking another pass.
+                f.state.set(QUEUED);
+                pending.incrementAndGet();
+                enqueues.incrementAndGet();
+                queue.add(f);
             }
         } catch (Throwable t) {
             failure.compareAndSet(null, t);
@@ -624,7 +633,11 @@ public class InterproceduralPointsTo {
 
     private void reportProgress(long n) {
         long target = nextProgress.get();
-        if (n >= target && nextProgress.compareAndSet(target, target + PROGRESS_LOG_INTERVAL)) {
+        long previous = lastReport.get();
+        long now = System.nanoTime();
+        if (n < target && now - previous < 10_000_000_000L) return;
+        if (lastReport.compareAndSet(previous, now)) {
+            nextProgress.set(n + PROGRESS_LOG_INTERVAL);
             System.out.println("PointsTo: " + n + " evaluations, " + enqueues.get()
                 + " enqueues, " + pending.get() + " pending");
         }
@@ -755,8 +768,9 @@ public class InterproceduralPointsTo {
         if (base.isEmpty()) return false;
         int fieldId = f.aux[i];
         int lo = f.loadOrdinal[i];
-        long e0 = epoch.get();
+        long e0 = fieldEpochs.get(fieldId);
         long since = f.loadEpoch[lo];
+        if (base == prev && since == e0) return false;
         f.loadEpoch[lo] = e0;
         last[o] = base;
 
@@ -825,17 +839,25 @@ public class InterproceduralPointsTo {
         boolean fallback = (f.flags[i] & F_UNKNOWN_FALLBACK) != 0;
         PointsToSet old = lastBase == null ? PointsToSet.EMPTY : lastBase;
         PointsToSet added = lastRhs == null || (old.isEmpty() && !fallback) ? rhs : rhs.minus(lastRhs);
+        // A single store may update thousands of cells with overlapping readers.
+        // Notify each function once after publishing all updates for this store.
+        BitSet readers = base.size() >= 32 ? READERS.get() : null;
+        if (readers != null) readers.clear();
+        IntConsumer notifyReader = readers == null ? enqueuer : readers::set;
         long previous = old.cursor();
         for (long position = base.cursor(); base.has(position); position = base.next(position)) {
             int id = base.id(position);
             while (old.has(previous) && old.id(previous) < id) previous = old.next(previous);
             boolean known = old.has(previous) && old.id(previous) == id;
             if (!fieldApplies(id, field)) continue;
-            if (!known) writeField(id, fieldId, field, rhs, null, null);
-            else if (!added.isEmpty()) writeField(id, fieldId, field, added, lastRhs, rhs);
+            if (!known) writeField(id, fieldId, field, rhs, null, null, notifyReader);
+            else if (!added.isEmpty()) writeField(id, fieldId, field, added, lastRhs, rhs, notifyReader);
         }
         if (fallback && !added.isEmpty()) {
-            writeField(unknownId, fieldId, field, added, lastRhs, rhs);
+            writeField(unknownId, fieldId, field, added, lastRhs, rhs, notifyReader);
+        }
+        if (readers != null) {
+            for (int r = readers.nextSetBit(0); r >= 0; r = readers.nextSetBit(r + 1)) enqueueById(r);
         }
         last[o] = base;
         last[o + 1] = rhs;
@@ -904,11 +926,18 @@ public class InterproceduralPointsTo {
     }
 
     private void writeField(int siteId, int fieldId, String field, PointsToSet added,
-                            PointsToSet previous, PointsToSet current) {
+                            PointsToSet previous, PointsToSet current, IntConsumer notifyReader) {
         FieldCell cell = graph.fieldCell(siteId, fieldId, field);
         if (cell.merge(added, previous, current)) {
-            cell.advanceVersion(epoch.incrementAndGet());
-            cell.forEachReader(enqueuer);
+            // Publish the cell version before readers can observe its epoch.
+            // If another writer wins, retry with a fresh version so a reader
+            // that already saw the winning epoch will revisit this cell.
+            long before;
+            do {
+                before = fieldEpochs.get(fieldId);
+                cell.advanceVersion(before + 1);
+            } while (!fieldEpochs.compareAndSet(fieldId, before, before + 1));
+            cell.forEachReader(notifyReader);
         }
     }
 

@@ -64,6 +64,8 @@ public class PointsToGraph {
         }
     }
 
+    public int fieldCount() { return nextFieldId.get(); }
+
     public int fieldId(String field) {
         Integer id = fieldIds.get(field);
         if (id != null) return id;

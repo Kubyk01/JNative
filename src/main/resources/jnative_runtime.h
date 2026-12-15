@@ -755,14 +755,17 @@ typedef struct JNativeLazyClinitEntryC {
 extern JNativeLazyClinitEntry jnative_lazy_clinit_map[]      JNATIVE_WEAK;
 extern const int64_t          jnative_lazy_clinit_map_size   JNATIVE_WEAK;
 
+/** Original row of the generated function and StackWalker tables, or -1. */
+extern int64_t __jnative_function_row(uintptr_t pc);
+
 /**
  * Resolves `pc` to the symbol and owning class of the function that
  * contains it. Returns 1 when the address is covered by the emitted
  * function index, 0 otherwise (the caller is expected to fall back to
  * dladdr, which it will rarely need to do).
  *
- * The implementation builds a sorted-by-address copy of the emitted
- * table on first use, then answers queries with a binary search.
+ * The first lookup builds a compact address-to-row index. A page lookup
+ * narrows the search, with a binary search fallback.
  */
 extern int __jnative_function_at_address(uintptr_t pc,
                                          const char** out_symbol,
@@ -1062,6 +1065,8 @@ extern void    __jnative_rc_pin(void* p);
 extern void    __jnative_rc_capture(void* closure, void* value);
 extern void    __jnative_rc_dec(void* p);
 extern void    __jnative_rc_hold(void** hold, void* object);
+extern void**  __jnative_rc_forward_enter(void);
+extern void    __jnative_rc_forward(void** frame, void* ret);
 extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
@@ -1654,7 +1659,7 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
     if (len != 4 && len != 16) return NULL;
 
     ReflectionClass* cls = jnative_class_by_name(len == 4 ? "java/net/Inet4Address" : "java/net/Inet6Address");
-    int o_holder = jnative_field_offset(cls, "holder");
+    int o_holder = jnative_field_offset_in(cls, "holder");
     if (o_holder < 0) return NULL;
 
     void* holder = jnative_alloc_object(h_cls);

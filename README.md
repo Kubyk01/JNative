@@ -140,11 +140,15 @@ Prints the class list, methods, and fields. `--bytecode` adds a per-method disas
 jnative analyze <file.jar|dir|.class> [options]
 ```
 
-Builds a native executable or, with `--no-compile`, generates LLVM IR only.
+Builds a native executable. With `--no-compile`, JNative writes the compilation units and skips native compilation and linking.
 
 The embedded runtime omits `lib/src.zip`, `lib/ct.sym` and `lib/jvm.lib` by default. Pass `-Djnative.embedDevelopmentFiles=true` before `-jar` if the application reads these files. To embed a smaller module set, set `-Djnative.runtimeImageHome=<path>` to a compatible jlink image for the same target and JDK version. Include modules required by reflection and service loading. Analysis still uses the full target JDK.
 
 On Windows, set the environment variable `JN_RC_STATS` to a positive interval in seconds to print live allocation counts, usable bytes, queued zero-count objects, reconciliation activity and cycle-tracking node counts to stderr. These counters cover JNative's managed heap. Leave the variable unset during latency measurements.
+
+Windows and Linux use a background worker to reconcile zero-count objects. Set `JNATIVE_ASYNC_RECON=0` in the executable's environment to perform this work synchronously. Threads still acknowledge root snapshots at each safepoint.
+
+Windows selectors reuse their WSAPoll buffers. Set `JNATIVE_IOCP=1` before starting the executable to use Winsock socket notifications on a completion port. This requires Windows SDK headers with socket notification support and an OS that exports `ProcessSocketNotifications`. Use this mode only when each socket belongs to a single selector, as described in [Microsoft's socket notification documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications). Unsupported registrations or an unavailable API trigger a fallback to WSAPoll.
 
 Generated IR goes in `target/generated-jnative`, relative to the current working directory. Temporary bodies stay in `target/generated-jnative/.jnative-spool` until generation finishes successfully. Native compiler workspaces, including extracted C sources and object files, are created under `target/generated-jnative/.temp` and removed after each build. Set the JVM property `-Djnative.llvmUnitBytes=<bytes>` before `-jar` to change the class-body grouping limit, or use `0` for one unit per class.
 
@@ -154,7 +158,7 @@ Generated IR goes in `target/generated-jnative`, relative to the current working
 | `--method` | Entry method name (default: `main`). |
 | `--descriptor` | Entry method descriptor (default: `([Ljava/lang/String;)V`). |
 | `--output` | Output file. By default, the input filename with `.jar`/`.class` stripped, next to the input; appends `.exe` for Windows targets. For example, `Test.jar` becomes `Test` or `Test.exe`. |
-| `--no-compile` | Generate LLVM IR only; do not invoke the compiler or linker. |
+| `--no-compile` | Generate LLVM IR and any target-specific assembly without compiling or linking. |
 | `--include-system` | Include JDK classes and methods in analysis dumps. |
 | `--classes` | Show user classes and methods in the build. |
 | `--alias` | Show alias-analysis points-to sets. |
@@ -166,9 +170,33 @@ Generated IR goes in `target/generated-jnative`, relative to the current working
 | `--all` | Equivalent to `--classes --alias --escape --lifetime --destructor --reachability`. |
 | `--debug-name` | Restrict analysis output to items whose names contain this substring. |
 | `--cores` | Maximum CPU cores. `0` (default) uses `Runtime.availableProcessors()`. Controls parallel analysis, compilation, and linking. |
-| `-O` | Optimization level `0`–`3` (default: `2`), applied during compilation and LTO linking. Omit `-flto` to disable LTO. |
+| `-O` | Optimization level `0`–`3` (default 2), applied during compilation and LTO linking. Use `-flto=none` to disable LTO. |
 | `--target` | LLVM target triple; auto-detected from the build host if omitted. |
 | `--data-layout` | Override the data layout derived from `--target`. |
+
+### Optimized builds
+
+JNative uses the target JDK's existing runtime image by default. Use `-flto=thin` (default), `-flto=full` or `-flto=none` to select the LTO mode independently of the embedded image.
+
+On Windows x64, keep `_ref_fixups.s` alongside the LLVM units when linking manually. It encodes pairs of 32-bit image-relative offsets. Use `-Djnative.absoluteFixups=true` to generate the portable pointer table instead.
+
+### Profile-guided optimization
+
+Use Clang with its profiling runtime and a matching `llvm-profdata`. Store profiles outside the generated output tree. For example, in PowerShell from the directory containing both JARs, build an instrumented executable.
+
+```powershell
+java "-Djnative.pgoGenerate=profiles" -jar jnative.jar analyze app.jar -O3 --output train.exe
+.\train.exe
+```
+
+Exercise representative requests and allow normal process shutdown so LLVM writes the raw profile. Merge only the profiles for this application and rebuild with the same inputs, target and optimization level.
+
+```powershell
+llvm-profdata merge -o app.profdata profiles
+java "-Djnative.pgoUse=app.profdata" -jar jnative.jar analyze app.jar -O3 --output app.exe
+```
+
+### Linker settings
 
 By default, the linker and LTO backends use the full `--cores` limit. To cap only LTO links, set `-Djnative.ltoJobs=N` before `-jar` with a positive integer. With ThinLTO, JNative compiles data-only global units (`_globals*.data.ll`) and the Windows self-symbol lookup table directly to native objects. This keeps large tables out of the ThinLTO index. Global units containing functions still use ThinLTO.
 
@@ -221,6 +249,22 @@ JNative uses static escape and lifetime analysis to classify each allocation sit
 | `GLOBAL` | Static fields hold strong references. The operating system reclaims storage still rooted at process exit. |
 | `THREAD` | The object is handed to another thread and is not released per-use. |
 | `UNKNOWN` | The analysis cannot classify the site, so cleanup is handled conservatively. |
+
+### Cycle tracking
+
+The compiler computes strongly connected components of the allocation graph. It excludes proven weak edges and keeps potential strong cycles, including cycles between different instances created at the same allocation site. The runtime treats soft referents as strong. The build log reports excluded local sites and classes whose fields only need ordinary reference counting. Set `-Djnative.explainComponents=true` to also compute diagnostic graphs with selected edges omitted.
+
+The runtime tries to repair components of up to 32 nodes under endpoint locks. For a root with no incoming edges it can lock just the root and its immediate targets. Larger or contended repairs can still take the graph writer lock. Unmapped nodes are recycled after existing readers leave.
+
+With `JN_RC_STATS=1`, compare changes in these counters over equal request counts and again during idle time.
+
+| Counter | Meaning |
+|---|---|
+| `arb_local` | Queue entries handled locally, including entries that no longer need repair |
+| `arb_global` | Queue entries passed to the graph writer |
+| `arb_gate_slow` | Reader entries reaching the writer gate slow path |
+| `repairs`, `repair_nodes`, `repair_freed` | Full repair traversals, nodes visited and nodes reclaimed by those traversals |
+| `queued` | Current shared repair queue length, excluding thread-local batches |
 
 ## Building
 
