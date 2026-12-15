@@ -2092,15 +2092,14 @@ final class RefCountPlanner {
         if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
         BitSet cyclic = conservativeCyclicSites(n);
         // Erased Object hubs overapproximate the targets of unknown stores.
-        // A proven local allocation with no incoming heap or capture edge
-        // cannot belong to a strong cycle, even if its class can.
+        // Every member of a strong cycle has an incoming heap or capture
+        // edge, so a site that is never stored cannot be in one, even if
+        // it is returned and its class can.
         int before = cyclic.cardinality();
         for (int id = cyclic.nextSetBit(0); id >= 0; id = cyclic.nextSetBit(id + 1)) {
-            if (stored.get(id) || returned.get(id) || captured.get(id) || weakTargets.get(id)
+            if (stored.get(id) || captured.get(id) || weakTargets.get(id)
                     || id == AllocationSite.UNKNOWN.getId()) continue;
-            AllocationSite site = AllocationSite.byId(id);
-            if (site != null && escape.getSiteStatus(site) == EscapeStatus.STACK
-                    && alias.getAllocationSiteToValue().get(site) instanceof Temporary t
+            if (alias.getAllocationSiteToValue().get(AllocationSite.byId(id)) instanceof Temporary t
                     && t.getDefiningInstruction() != null
                     && t.getDefiningInstruction().getResult() == t) cyclic.clear(id);
         }

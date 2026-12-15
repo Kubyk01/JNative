@@ -3571,6 +3571,45 @@ static pthread_cond_t jn_reaper_ready = PTHREAD_COND_INITIALIZER;
 static int jn_reaper_started, jn_reaper_pending, jn_reaper_stop;
 static void jn_arb_free_retired(void);
 
+#define JN_REAPER_HELPERS_MAX 7
+static pthread_t jn_reaper_helpers[JN_REAPER_HELPERS_MAX];
+static int jn_reaper_helper_n;
+static pthread_cond_t jn_reaper_assist = PTHREAD_COND_INITIALIZER;
+static uint64_t jn_reaper_round;
+
+// Helpers join each sealed batch through the same worker accounting as mutators.
+static void* jn_reaper_helper_main(void* unused) {
+    (void)unused;
+    uint64_t seen = 0;
+    for (;;) {
+        jn_mutex_lock(&jn_hold_list_lock);
+        while (jn_reaper_round == seen && !jn_reaper_stop)
+            pthread_cond_wait(&jn_reaper_assist, &jn_hold_list_lock);
+        int stop = jn_reaper_stop;
+        seen = jn_reaper_round;
+        jn_mutex_unlock(&jn_hold_list_lock);
+        if (stop) break;
+        if (jn_hold_self) jn_leave_native(jn_hold_self);
+        while (jn_recon_open()) jn_recon_help();
+        jn_arb_forget_flush();
+        jn_arb_free_retired();
+        jn_arb_slow_flush();
+        jn_zct_handoff(1);
+        if (jn_hold_self) jn_enter_native(jn_hold_self);
+    }
+    __jnative_rc_thread_exit();
+    return NULL;
+}
+
+static void jn_reaper_start_helpers(void) {
+    int want = (jn_cpu_count() - 1) / 4;
+    if (want > JN_REAPER_HELPERS_MAX) want = JN_REAPER_HELPERS_MAX;
+    while (jn_reaper_helper_n < want
+            && pthread_create(&jn_reaper_helpers[jn_reaper_helper_n], NULL, jn_reaper_helper_main, NULL) == 0) {
+        jn_reaper_helper_n++;
+    }
+}
+
 static void* jn_reaper_main(void* unused) {
     (void)unused;
     for (;;) {
@@ -3603,8 +3642,12 @@ static void jn_reaper_shutdown(void) {
     jn_mutex_lock(&jn_hold_list_lock);
     jn_reaper_stop = 1;
     pthread_cond_signal(&jn_reaper_ready);
+    pthread_cond_broadcast(&jn_reaper_assist);
     jn_mutex_unlock(&jn_hold_list_lock);
     pthread_join(jn_reaper, NULL);
+    for (int i = 0; i < jn_reaper_helper_n; i++) {
+        if (!pthread_equal(pthread_self(), jn_reaper_helpers[i])) pthread_join(jn_reaper_helpers[i], NULL);
+    }
 }
 
 // Called with the snapshot lock held. There is only one outstanding epoch.
@@ -3628,9 +3671,12 @@ static int jn_reaper_submit_locked(void) {
             pthread_cond_signal(&jn_reaper_ready);
             return 0;
         }
+        jn_reaper_start_helpers();
     }
     jn_reaper_pending = 1;
+    jn_reaper_round++;
     pthread_cond_signal(&jn_reaper_ready);
+    if (jn_reaper_helper_n > 0) pthread_cond_broadcast(&jn_reaper_assist);
     return 1;
 }
 #else
