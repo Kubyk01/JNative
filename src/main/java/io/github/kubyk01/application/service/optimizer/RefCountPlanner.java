@@ -81,6 +81,7 @@ final class RefCountPlanner {
     private int borrowedLoads;
     private final Map<String, Integer> returnedParameters = new HashMap<>();
     private final Set<String> trackedHolderFields = new HashSet<>();
+    private Set<String> ownedObjectFields = Set.of();
     private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
@@ -129,17 +130,8 @@ final class RefCountPlanner {
         stored.or(captured);
         erasedArrayOwners.or(captured);
         freed.andNot(captured);
-        Set<String> leaking = new HashSet<>();
-        List<LinkedHashSet<String>> leakParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
-            LinkedHashSet<String> part = new LinkedHashSet<>();
-            for (int id = r[0]; id < r[1]; id++) {
-                if (freed.get(id)) continue;
-                String cls = countableClass(AllocationSite.byId(id).getType());
-                if (cls != null) part.add(cls);
-            }
-            return part;
-        });
-        for (LinkedHashSet<String> part : leakParts) leaking.addAll(part);
+        Set<String> uncovered = leakingClasses(freed, n);
+        Set<String> leaking = uncovered.isEmpty() ? uncovered : ownObjectFields(freed, returned, uncovered, n);
         plan.getCountedClasses().addAll(leaking);
         plan.getCountDeclarers().addAll(leaking);
         List<CountedSites> countedParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
@@ -211,6 +203,64 @@ final class RefCountPlanner {
             + plan.getWeakFields().size() + " weak back-edge field(s), "
             + borrowedLoads + " borrowed load(s) in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
+    }
+
+    private Set<String> leakingClasses(BitSet freed, int n) {
+        Set<String> leaking = new HashSet<>();
+        List<LinkedHashSet<String>> leakParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
+            LinkedHashSet<String> part = new LinkedHashSet<>();
+            for (int id = r[0]; id < r[1]; id++) {
+                if (freed.get(id)) continue;
+                String cls = countableClass(AllocationSite.byId(id).getType());
+                if (cls != null) part.add(cls);
+            }
+            return part;
+        });
+        for (LinkedHashSet<String> part : leakParts) leaking.addAll(part);
+        return leaking;
+    }
+
+    private Set<String> ownObjectFields(BitSet freed, BitSet returned, Set<String> leaking, int n) {
+        long started = System.nanoTime();
+        Set<String> excluded = new HashSet<>(indirectlyWrittenFields(false));
+        if (reflectInfo != null) {
+            for (String raw : reflectInfo.getTargetedFields()) {
+                String key = fieldKey(raw);
+                if (key != null) excluded.add(key);
+            }
+        }
+        FieldWriteSummary refWrites = FieldWriteSummary.buildReferenceStores(module, resolver,
+            inst -> fieldKey(extractFieldName(inst)), scheduler);
+        OwnedObjectFields fields = new OwnedObjectFields(module, resolver, alias, escape, lifetime,
+            this::fieldKey, this::countableClass, refWrites, scheduler);
+        Set<String> owned = fields.candidates(excluded, freed, returned, captured, weakTargets);
+        int candidates = owned.size();
+        Set<String> counted = leaking;
+        while (!owned.isEmpty()) {
+            BitSet withOwned = (BitSet) freed.clone();
+            withOwned.or(fields.sites(owned));
+            counted = leakingClasses(withOwned, n);
+            Set<String> kept = fields.retainUncounted(owned, counted);
+            if (kept.size() == owned.size()) break;
+            owned = kept;
+        }
+        if (owned.isEmpty()) counted = leaking;
+        else freed.or(fields.sites(owned));
+        ownedObjectFields = owned;
+        System.out.println("RefCount: " + owned.size() + " of " + candidates + " uniquely owned object field(s) "
+            + owned.stream().limit(20).toList() + ", " + (leaking.size() - counted.size()) + " class(es) left uncounted in "
+            + (System.nanoTime() - started) / 1_000_000 + " ms");
+        return counted;
+    }
+
+    Set<String> ownedObjectFields() {
+        return ownedObjectFields;
+    }
+
+    String ownedObjectField(Instruction inst) {
+        if (ownedObjectFields.isEmpty()) return null;
+        String key = fieldKey(extractFieldName(inst));
+        return key != null && ownedObjectFields.contains(key) ? key : null;
     }
 
     private boolean hasOnlyCountedEdges(String cls) {
@@ -776,6 +826,10 @@ final class RefCountPlanner {
     };
 
     private Set<String> indirectlyWrittenFields() {
+        return indirectlyWrittenFields(true);
+    }
+
+    private Set<String> indirectlyWrittenFields(boolean registered) {
         Set<String> out = ConcurrentHashMap.newKeySet();
         Map<String, Integer> writers = new ConcurrentHashMap<>();
         VarHandleTargetResolver handles = new VarHandleTargetResolver(resolver);
@@ -829,7 +883,7 @@ final class RefCountPlanner {
         int direct = out.size();
         Map<String, Integer> byPackage = new HashMap<>();
         int reflected = 0;
-        if (reflectInfo != null && !writers.isEmpty()) {
+        if (registered && reflectInfo != null && !writers.isEmpty()) {
             for (var e : reflectInfo.getClassInfoMap().entrySet()) {
                 for (var ref : e.getValue().getFields()) {
                     String key = fieldKey(e.getKey() + "." + ref.getName());
@@ -1203,11 +1257,13 @@ final class RefCountPlanner {
 
     private boolean maybeCounted(Value v) {
         if (v == null) return false;
-        Type declared = v.getType();
-        if (declared != null && declared.isArray() && maybeCountedType(declared)) return true;
         PointsToSet pts = alias.getPointsTo(v);
         if (holdsCounted(pts)) return true;
         return (pts.isEmpty() || pts.containsUnknown()) && maybeCountedType(v.getType());
+    }
+
+    private static boolean unknownContents(PointsToSet pts) {
+        return pts == null || pts.isEmpty() || pts.containsUnknown();
     }
 
     private boolean maybeCountedContents(PointsToSet pts, Type declared) {
@@ -1612,7 +1668,7 @@ final class RefCountPlanner {
                 PointsToSet old = alias.getFieldPointsToForSites(alias.getPointsTo(ops.getFirst()), raw);
                 Type type = fieldType(raw);
                 if (!maybeCounted(ops.get(2)) && !maybeCountedContents(old, type)
-                        && !(managesArrays && maybeCountedType(type))) return false;
+                        && !(managesArrays && unknownContents(old) && maybeCountedType(type))) return false;
                 inst.setRcStore(true);
                 return true;
             }
@@ -1626,7 +1682,7 @@ final class RefCountPlanner {
                 Type arr = ops.getFirst().getType();
                 Type element = arr != null && arr.isArray() ? arr.getElementType() : null;
                 if (!maybeCounted(ops.get(2)) && !maybeCountedContents(old, element)
-                        && !(managesArrays && maybeCountedType(element))) return false;
+                        && !(managesArrays && unknownContents(old) && maybeCountedType(element))) return false;
                 inst.setRcStore(true);
                 return true;
             }
@@ -1635,7 +1691,7 @@ final class RefCountPlanner {
                 PointsToSet old = alias.getStaticFieldPointsTo(extractFieldName(inst));
                 Type type = fieldType(extractFieldName(inst));
                 if (!maybeCounted(ops.get(1)) && !maybeCountedContents(old, type)
-                        && !(managesArrays && maybeCountedType(type))) return false;
+                        && !(managesArrays && unknownContents(old) && maybeCountedType(type))) return false;
                 inst.setRcStore(true);
                 return true;
             }
@@ -2205,7 +2261,7 @@ final class RefCountPlanner {
                     for (FieldNode f : node.getFields()) {
                         if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
                         String key = instanceReferenceField(c + "." + f.getName());
-                        if (key != null) {
+                        if (key != null && !ownedObjectFields.contains(key)) {
                             plan.getCountedFields().computeIfAbsent(cls, k -> new HashSet<>()).add(key);
                             trackedHolderFields.add(key);
                         }

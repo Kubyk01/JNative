@@ -1651,11 +1651,13 @@ typedef struct {
     int64_t   extra;
 } JNativeShareSlot;
 
-static jn_mutex_t        jnative_share_lock = JN_MUTEX_INITIALIZER;
+JN_LINE(jn_mutex_t, jnative_share_lock, JN_MUTEX_INITIALIZER);
+#define jnative_share_lock (jnative_share_lock_line.v)
 static JNativeShareSlot* jnative_share_slots;
 static size_t            jnative_share_cap;
 static size_t            jnative_share_used;
-static int64_t           jnative_share_live;
+JN_LINE(int64_t, jnative_share_live, 0);
+#define jnative_share_live (jnative_share_live_line.v)
 
 static int jnative_share_grow(void) {
     size_t new_cap = jnative_share_cap == 0 ? 1024 : jnative_share_cap * 2;
@@ -9461,7 +9463,7 @@ static void* jn_stats_thread(void* arg) {
     return NULL;
 }
 
-__attribute__((constructor)) static void jn_stats_start(void) {
+__attribute__((constructor(101))) static void jn_stats_start(void) {
     const char* env = getenv("JN_RC_STATS");
     if (env == NULL) return;
     int seconds = atoi(env);

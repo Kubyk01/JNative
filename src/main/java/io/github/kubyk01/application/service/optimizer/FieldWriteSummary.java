@@ -66,16 +66,32 @@ final class FieldWriteSummary {
     private int[][] fields;
     private byte[] flags;
     private int lambdaNode;
+    private final boolean allReferences;
 
-    private FieldWriteSummary(Module module, DependencyResolver resolver) {
+    private FieldWriteSummary(Module module, DependencyResolver resolver, boolean allReferences) {
         this.module = module;
         this.resolver = resolver;
+        this.allReferences = allReferences;
     }
 
     static FieldWriteSummary build(Module module, DependencyResolver resolver, FieldKeys keys, Scheduler scheduler) {
-        FieldWriteSummary s = new FieldWriteSummary(module, resolver);
+        FieldWriteSummary s = new FieldWriteSummary(module, resolver, false);
         s.compute(keys, scheduler);
         return s;
+    }
+
+    static FieldWriteSummary buildReferenceStores(Module module, DependencyResolver resolver, FieldKeys keys, Scheduler scheduler) {
+        FieldWriteSummary s = new FieldWriteSummary(module, resolver, true);
+        s.compute(keys, scheduler);
+        return s;
+    }
+
+    private boolean tracked(Instruction store) {
+        if (!allReferences) return store.isRcStore();
+        List<Value> ops = store.getOperands();
+        if (ops.size() < 3 || ops.get(2) == null) return true;
+        Type t = ops.get(2).getType();
+        return t == null || !t.isPrimitive();
     }
 
     private record Direct(int[] fields, byte flags, int[] callees) {}
@@ -155,7 +171,7 @@ final class FieldWriteSummary {
                 Opcode op = inst.getOpcode();
                 switch (op) {
                     case PUT_FIELD -> {
-                        if (!inst.isRcStore()) break;
+                        if (!tracked(inst)) break;
                         List<Value> ops = inst.getOperands();
                         if (ops.size() >= 2 && ops.get(1) instanceof Constant c && c.getType() == Type.INT) {
                             fl |= ALL;
@@ -166,7 +182,7 @@ final class FieldWriteSummary {
                         else fs.add(fieldId(key));
                     }
                     case ASTORE -> {
-                        if (inst.isRcStore()) fl |= ARRAYS;
+                        if (tracked(inst)) fl |= ARRAYS;
                     }
                     case CALL, STATIC_CALL, SPECIAL_CALL, VIRTUAL_CALL, INTERFACE_CALL -> {
                         String callee = LlvmUtil.extractCalleeName(inst);
@@ -277,6 +293,28 @@ final class FieldWriteSummary {
             if (t == OPAQUE || hits(t, fid, fieldKey, arrayLoad)) return true;
         }
         return op == Opcode.INTERFACE_CALL && hits(lambdaNode, fid, fieldKey, arrayLoad);
+    }
+
+    boolean mayWriteAny(Instruction call, Set<String> fieldKeys, boolean arrays) {
+        String callee = LlvmUtil.extractCalleeName(call);
+        if (callee == null) return true;
+        if (ARRAYCOPY.equals(callee)) return arrays;
+        if (PURE_NATIVES.contains(callee)) return false;
+        for (int t : targets(call, callee)) {
+            if (t == OPAQUE || hitsAny(t, fieldKeys, arrays)) return true;
+        }
+        return call.getOpcode() == Opcode.INTERFACE_CALL && hitsAny(lambdaNode, fieldKeys, arrays);
+    }
+
+    private boolean hitsAny(int node, Set<String> fieldKeys, boolean arrays) {
+        byte fl = flags[node];
+        if ((fl & ALL) != 0 || (arrays && (fl & ARRAYS) != 0)) return true;
+        if (fieldKeys == null) return fields[node].length != 0;
+        for (String key : fieldKeys) {
+            Integer fid = fieldIds.get(key);
+            if (fid != null && Arrays.binarySearch(fields[node], fid) >= 0) return true;
+        }
+        return false;
     }
 
     private boolean hits(int node, Integer fid, String fieldKey, boolean arrayLoad) {

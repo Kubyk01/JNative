@@ -14,6 +14,7 @@ import java.util.function.BiFunction;
 @Getter
 public class ReflectInfo {
     private final Map<String, ReflectClassInfo> classInfoMap = new ConcurrentHashMap<>();
+    private final Set<String> targetedFields = ConcurrentHashMap.newKeySet();
 
     public ReflectClassInfo getOrCreateClassInfo(String className) {
         return classInfoMap.computeIfAbsent(className, ReflectClassInfo::new);
@@ -25,6 +26,7 @@ public class ReflectInfo {
 
     public void addField(String className, FieldReference field) {
         getOrCreateClassInfo(className).addField(field);
+        targetedFields.add(className + "." + field.getName());
     }
 
     public void addConstructor(String className, MethodReference constructor) {

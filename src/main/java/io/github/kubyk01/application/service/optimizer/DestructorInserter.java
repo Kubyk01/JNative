@@ -356,7 +356,7 @@ public class DestructorInserter {
                 || deathStores.contains(inst)
                 || (containerBorrows != null && containerBorrows.instrumentedKey(inst) != null)
                 || !shouldInstrumentPutField(inst)
-                || !oldValueIsDead(inst, block, liveOut)) {
+                || (refCounts.ownedObjectField(inst) == null && !oldValueIsDead(inst, block, liveOut))) {
                 i++;
                 continue;
             }
@@ -393,7 +393,11 @@ public class DestructorInserter {
     }
 
     private void createStorageReleases() {
-        Map<String, List<String>> owned = containerBorrows.ownedArrayFields();
+        Map<String, List<String>> owned = new HashMap<>();
+        containerBorrows.ownedArrayFields().forEach((cls, keys) -> owned.put(cls, new ArrayList<>(keys)));
+        for (String key : refCounts.ownedObjectFields()) {
+            owned.computeIfAbsent(key.substring(0, key.lastIndexOf('.')), k -> new ArrayList<>()).add(key);
+        }
         Set<String> instantiated = new HashSet<>();
         for (int id = 0, n = AllocationSite.count(); id < n; id++) {
             Type t = AllocationSite.byId(id).getType();
@@ -417,15 +421,16 @@ public class DestructorInserter {
                     if (coAllocatedFields.contains(key)) continue;
                     int dot = key.lastIndexOf('.');
                     FieldNode f = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
-                    if (f != null && f.getType() != null && f.getType().isArray()) fields.add(f);
+                    if (f != null && f.getType() != null && (f.getType().isArray()
+                            || refCounts.ownedObjectFields().contains(key))) fields.add(f);
                 }
                 ClassNode n = resolver.getClassNode(c);
                 c = n == null || n.getSuperName() == null || n.getSuperName().equals(c) ? null : n.getSuperName();
             }
             if (fields.isEmpty()) continue;
             Set<String> ownedKeys = new LinkedHashSet<>();
-            for (FieldNode f : fields) ownedKeys.add(f.getOwner() + "." + f.getName());
-            refCounts.plan().getOwnedArrayFields().put(cls, ownedKeys);
+            for (FieldNode f : fields) if (f.getType().isArray()) ownedKeys.add(f.getOwner() + "." + f.getName());
+            if (!ownedKeys.isEmpty()) refCounts.plan().getOwnedArrayFields().put(cls, ownedKeys);
             String name = ContainerArrayBorrows.STORAGE_PREFIX + cls.replace('/', '_').replace('.', '_');
             if (module.getFunction(name) != null) continue;
             Function func = new Function(name, Type.VOID);
@@ -450,13 +455,15 @@ public class DestructorInserter {
                 clear.addOperand(new Constant(Type.reference(key), key));
                 clear.addOperand(new Constant(Type.NULL, null));
                 body.addInstruction(clear);
-                body.addInstruction(runtimeCall(body, "__jnative_release_array_field", self, value));
+                body.addInstruction(f.getType().isArray()
+                    ? runtimeCall(body, "__jnative_release_array_field", self, value)
+                    : runtimeCall(body, "__jnative_destruct_dispatch", value));
             }
             body.setTerminator(new ReturnTerminator(null));
             module.addFunction(func);
             made++;
         }
-        System.out.println("DestructorInserter: " + made + " owned-array release function(s) generated");
+        System.out.println("DestructorInserter: " + made + " owned-field release function(s) generated");
     }
 
     private List<Function> instrumentableFunctions() {

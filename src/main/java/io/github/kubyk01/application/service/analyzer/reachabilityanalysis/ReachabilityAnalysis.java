@@ -373,13 +373,13 @@ public class ReachabilityAnalysis {
                         : classNode.getFields()) {
                     FieldReference ref = new FieldReference(
                         className, f.getName(), f.getDescriptor());
-                    info.addField(ref);
+                    reflectInfo.addField(className, ref);
                 }
             } else {
                 for (String fieldName : rc.getFields()) {
                     FieldReference ref = new FieldReference(
                         className, fieldName, null);
-                    info.addField(ref);
+                    reflectInfo.addField(className, ref);
                 }
             }
             if (rc.isAllDeclaredConstructors() || rc.isAllPublicConstructors()) {
@@ -541,8 +541,7 @@ public class ReachabilityAnalysis {
             return false;
         }
         boolean added = false;
-        List<? extends String> jnLoop18 = species;
-        for (String cls : jnLoop18) {
+        for (String cls : species) {
             if (reachableClasses.contains(cls)) continue;
             addClassWithInit(cls, false);
             ClassNode cn = resolver.getClassNode(cls);
@@ -761,8 +760,7 @@ public class ReachabilityAnalysis {
             for (MethodNode mn : jnLoop22) {
                 List<Type> params = mn.getParameterTypes();
                 if (params != null) {
-                    List<? extends Type> jnLoop23 = params;
-                    for (Type t : jnLoop23) {
+                    for (Type t : params) {
                         enqueueDescriptorType(t, visited, worklist);
                     }
                 }
