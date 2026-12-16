@@ -20,7 +20,7 @@ import static io.github.kubyk01.util.LlvmUtil.canonicalCalleeKey;
 import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldOwnerAndName;
 import static io.github.kubyk01.util.LlvmUtil.getCallArguments;
-import static io.github.kubyk01.util.LlvmUtil.isAllocation;
+import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
 import static io.github.kubyk01.util.LlvmUtil.isLazyClinitWrapper;
 import static io.github.kubyk01.util.LlvmUtil.lambdaCaptures;
 
@@ -552,7 +552,7 @@ public class EscapeSummaryBuilder {
         int idx = 0;
         for (BasicBlock block : func.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
-                if (isAllocation(inst.getOpcode()) && inst.getResult() != null) {
+                if (isPointsToAllocation(inst) && inst.getResult() != null) {
                     AllocationSite site = AllocationSite.fromInstruction(
                             inst, func.getName(), idx);
                     Set<AllocationSite> pts = new HashSet<>();
@@ -1111,7 +1111,10 @@ public class EscapeSummaryBuilder {
                              Map<AllocationSite, Set<AllocationSite>> localSiteContents) {
 
         String calleeName = extractCalleeName(inst);
-        if (calleeName == null) return;
+        if (calleeName == null) {
+            markUnknownCall(inst, paramAliases, paramsEscaped, flags);
+            return;
+        }
 
         if (calleeName.startsWith("java/util/concurrent/ExecutorService.submit")
                 || calleeName.startsWith("java/util/concurrent/ForkJoinPool.submit")

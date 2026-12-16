@@ -398,7 +398,6 @@ public class Compiler implements CompilerPort {
             if (!Files.isRegularFile(exePath)) {
                 throw new IOException("Linker exited with 0 but did not create " + exePath);
             }
-            if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
 
         }
     }

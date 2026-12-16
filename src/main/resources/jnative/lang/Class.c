@@ -124,11 +124,21 @@ static int class_implements_interface(struct ReflectionClass* cls,
 
 static void** lookup_type_info(struct ReflectionClass* cls) {
     if (!cls || !cls->cname) return NULL;
+    // Class mirrors and the generated type tables live for the process lifetime.
+    static __thread struct ReflectionClass* keys[256];
+    static __thread void** values[256];
+    uintptr_t key = (uintptr_t)cls;
+    size_t i = ((key >> 4) ^ (key >> 12)) & 255;
+    if (keys[i] == cls) return values[i];
     char symbol[512];
     jnative_type_info_name(cls->cname, symbol, sizeof(symbol));
     void* handle = jn_dlsym_default;
     if (!handle) return NULL;
-    void** type_info = (void**)jn_dlsym_default( symbol);
+    void** type_info = (void**)jn_dlsym_default(symbol);
+    if (type_info != NULL) {
+        values[i] = type_info;
+        keys[i] = cls;
+    }
     return type_info;
 }
 

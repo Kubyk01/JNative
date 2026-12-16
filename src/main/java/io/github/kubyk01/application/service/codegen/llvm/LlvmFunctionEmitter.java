@@ -630,20 +630,10 @@ public class LlvmFunctionEmitter {
             switch (inst.getOpcode()) {
                 case PHI -> pendingPhiHolds.add(inst);
                 case CHECKCAST, CAST -> emitPlainHold(sb, inst, inst.getResult());
-                case NEW -> {
-                    boolean held = emitHold(sb, inst, inst.getResult());
-                    // An object stored only in a weak field never gets a last strong decrement.
-                    if (held && (inst.isRcWeak() || inst.isRcBirthDrop()) && !inst.isStackAllocated()) {
-                        String object = asPointer(sb, inst.getResult());
-                        sb.append("  call void @__jnative_rc_drop(i8* ").append(object).append(")\n");
-                    }
-                }
+                // The first hold already enqueues a zero-count allocation.
+                case NEW -> emitHold(sb, inst, inst.getResult());
                 case INVOKEDYNAMIC -> {
-                    boolean held = heldInline.contains(inst) || emitHold(sb, inst, inst.getResult());
-                    if (held && inst.isRcBirthDrop() && !inst.isStackAllocated()) {
-                        String object = asPointer(sb, inst.getResult());
-                        sb.append("  call void @__jnative_rc_drop(i8* ").append(object).append(")\n");
-                    }
+                    if (!heldInline.contains(inst)) emitHold(sb, inst, inst.getResult());
                 }
                 case NEW_ARRAY -> {
                     if (!inst.isRcManagedArray()) emitHold(sb, inst, inst.getResult());
@@ -790,7 +780,7 @@ public class LlvmFunctionEmitter {
         Instruction call = body.getLast();
         if (call.getOpcode() != Opcode.VIRTUAL_CALL && call.getOpcode() != Opcode.INTERFACE_CALL
                 && call.getOpcode() != Opcode.STATIC_CALL && call.getOpcode() != Opcode.SPECIAL_CALL) return false;
-        if (call.isPolymorphicSignature() || call.isRcStore() || call.isRcWeak() || call.isRcBirthDrop()
+        if (call.isPolymorphicSignature() || call.isRcStore() || call.isRcWeak()
                 || call.isRcManagedArray() || call.isStackAllocated() || call.getRcHold() < 0
                 || call.getResult() == null || call.getResult() != ret.getValue()
                 || !"i8*".equals(LlvmTypeMapper.toLlvmType(call.getResult().getType()))) return false;
@@ -801,7 +791,7 @@ public class LlvmFunctionEmitter {
         for (int i = 0; i + 1 < body.size(); i++) {
             Instruction load = body.get(i);
             if (load.getOpcode() != Opcode.LOAD || load.getResult() == null || load.isRcWeak()
-                    || load.isRcStore() || load.isRcBirthDrop() || load.isStackAllocated()) return false;
+                    || load.isRcStore() || load.isStackAllocated()) return false;
             boolean matched = false;
             for (Parameter p : f.getParameters()) {
                 if (p.getIndex() == load.getLocalIndex() && p.getType().equals(load.getResult().getType())) {
@@ -1839,7 +1829,7 @@ public class LlvmFunctionEmitter {
                     if (!emitMissingClassThrow(sb, owner)) {
                         String diag = "unresolved call target '" + directMangled
                                 + "' (original: " + owner + "." + methodName + methodDesc
-                                + ") — the method is referenced by reachable bytecode "
+                                + ") â€” the method is referenced by reachable bytecode "
                                 + "but has no body in the module. "
                                 + "This is a reachability-analysis gap.";
                         String msgRef = stringRef(diag);
@@ -2149,7 +2139,7 @@ public class LlvmFunctionEmitter {
                 if (!isCallableSymbolDefined(mangledCallee)) {
                     if (!emitMissingClassThrow(sb, calleeOwner(calleeName))) {
                         String diag = "unresolved call target '" + mangledCallee
-                                + "' (original: " + calleeName + ") — the method is referenced "
+                                + "' (original: " + calleeName + ") â€” the method is referenced "
                                 + "by reachable bytecode but was never translated into the module. "
                                 + "This is almost always a reachability-analysis gap.";
                         String msgRef = stringRef(diag);
@@ -2374,7 +2364,7 @@ public class LlvmFunctionEmitter {
                 if (!isCallableSymbolDefined(mangledCallee)) {
                     if (!emitMissingClassThrow(sb, calleeOwner(calleeName))) {
                         String diag = "unresolved call target '" + mangledCallee
-                                + "' (original: " + calleeName + ") — the method is referenced "
+                                + "' (original: " + calleeName + ") â€” the method is referenced "
                                 + "by reachable bytecode but was never translated into the module. "
                                 + "This is almost always a reachability-analysis gap.";
                         String msgRef = stringRef(diag);
@@ -2542,7 +2532,10 @@ public class LlvmFunctionEmitter {
                             .append(" to i8*\n");
                     emitHeapRefStore(sb, allocReg, vtablePtr, false);
                 }
-                if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(allocReg).append(")\n");
+                if (inst.isRcCyclic()) {
+                    String mark = globalEmitter.hasCountHeader(className) ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
+                    sb.append("  call void @").append(mark).append("(i8* ").append(allocReg).append(")\n");
+                }
                 break;
             }
 
@@ -3638,20 +3631,27 @@ public class LlvmFunctionEmitter {
                 .append(structName).append("* ").append(gepReg).append(" to i64\n");
 
         String alloc = newAux("lambda_alloc");
-        sb.append("  ").append(alloc).append(" = call i8* @__jnative_obj_alloc(i64 ")
-                .append(sizeReg).append(")\n");
-
-        String objPtr = Objects.requireNonNullElseGet(resultName, () -> newAux("lambda_obj"));
-        sb.append("  ").append(objPtr).append(" = bitcast i8* ").append(alloc)
-                .append(" to ").append(structName).append("*\n");
-
         String vtablePtr = newAux("lambda_vtable_ptr");
         sb.append("  ").append(vtablePtr)
                 .append(" = bitcast %JNativeVTable* ").append(vtableName)
                 .append(" to i8*\n");
 
-        emitHeapRefStore(sb, alloc, vtablePtr, false);
-        if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(alloc).append(")\n");
+        boolean singleton = captured.isEmpty() && capturedTypes.isEmpty() && globalEmitter.countsLambdaCaptures();
+        if (singleton) {
+            sb.append("  ").append(alloc).append(" = call i8* @__jnative_stateless_lambda(i8* ")
+                    .append(vtablePtr).append(", i64 ").append(sizeReg).append(")\n");
+        } else {
+            sb.append("  ").append(alloc).append(" = call i8* @__jnative_obj_alloc(i64 ")
+                    .append(sizeReg).append(")\n");
+            emitHeapRefStore(sb, alloc, vtablePtr, false);
+            if (inst.isRcCyclic()) {
+                String mark = globalEmitter.countsLambdaCaptures() ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
+                sb.append("  call void @").append(mark).append("(i8* ").append(alloc).append(")\n");
+            }
+        }
+        String objPtr = Objects.requireNonNullElseGet(resultName, () -> newAux("lambda_obj"));
+        sb.append("  ").append(objPtr).append(" = bitcast i8* ").append(alloc)
+                .append(" to ").append(structName).append("*\n");
 
         // Register the newborn before the first capture creates an ownership
         // graph node. Once that node exists jn_zct_note treats it as tracked.

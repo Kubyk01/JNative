@@ -2433,6 +2433,13 @@ public class LlvmGlobalEmitter {
         return false;
     }
 
+    boolean hasCountHeader(String name) {
+        RefCountPlan plan = module.getRefCountPlan();
+        if (plan == null || !plan.isCounted(name)) return false;
+        ClassNode node = resolver.getClassNode(name);
+        return node != null && !node.isExternal();
+    }
+
     boolean countsLambdaCaptures() {
         RefCountPlan plan = module.getRefCountPlan();
         return plan != null && !plan.getCountedClasses().isEmpty();

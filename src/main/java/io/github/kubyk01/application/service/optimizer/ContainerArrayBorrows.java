@@ -526,7 +526,10 @@ final class ContainerArrayBorrows {
             Instruction def = t.getDefiningInstruction();
             List<Value> ops = def.getOperands();
             switch (def.getOpcode()) {
-                case NEW_ARRAY, MULTI_NEW_ARRAY -> defs.add(def);
+                case NEW_ARRAY, MULTI_NEW_ARRAY -> {
+                    if (def.isRcCyclic()) return "array participates in cycle tracking";
+                    defs.add(def);
+                }
                 case CAST, CHECKCAST, STORE -> work.push(ops.getFirst());
                 case PHI, SELECT -> {
                     for (Value op : ops) if (isReference(op)) work.push(op);

@@ -238,7 +238,8 @@ public class ScalarReplacer {
                 }
                 if (!local) continue;
                 if (isUsedAsObject(inst)) {
-                    if (!loopBlocks.contains(block)) inst.setStackAllocated(true);
+                    if (!loopBlocks.contains(block) && !inst.isRcCyclic() && !inst.isRcWeak()
+                            && inst.getOperands().size() == 1) inst.setStackAllocated(true);
                 } else if (pts.size() == 1 && !inst.isRcWeak() && !inst.isRcCyclic()
                         && (func.getTryCatchRanges() == null || func.getTryCatchRanges().isEmpty())) {
                     if (allocations == null) allocations = new ArrayList<>();
