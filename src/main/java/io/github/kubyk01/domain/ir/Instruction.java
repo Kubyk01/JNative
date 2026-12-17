@@ -24,6 +24,13 @@ public class Instruction {
     // Speculative only. Generated code must check the actual dispatch target.
     @Setter
     private String receiverHint;
+    // Proven from SSA allocation origins before alias and escape analysis.
+    @Setter
+    private String exactCallee;
+    @Setter
+    private boolean localIterator;
+    @Setter
+    private boolean localLifetime;
     @Setter
     private boolean stackAllocated;
     @Setter

@@ -467,8 +467,12 @@ public class InterproceduralPointsTo {
                         if (calleeName == null) continue;
                         String calleeKey = canonicalCalleeKey(calleeName);
                         if (isLazyClinitWrapper(calleeKey)) continue;
-                        CallInfo ci = op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL
-                            ? dispatchInfo(calleeName, calleeKey) : callInfo(calleeKey);
+                        CallInfo ci = inst.getExactCallee() == null ? null
+                                : callInfo(canonicalCalleeKey(inst.getExactCallee()));
+                        if (ci == null || ci.summary == null) {
+                            ci = op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL
+                                    ? dispatchInfo(calleeName, calleeKey) : callInfo(calleeKey);
+                        }
                         if (ci.summary == null && ci.dispatch == null && res == null) continue;
                         boolean virtualLike = isVirtualLike(op);
                         int argc = ci.summary == null && ci.dispatch == null ? 0 : argCount(inst, virtualLike);

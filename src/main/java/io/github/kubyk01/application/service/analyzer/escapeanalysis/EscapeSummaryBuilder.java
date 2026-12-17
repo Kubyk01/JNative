@@ -133,7 +133,10 @@ public class EscapeSummaryBuilder {
                     List<String> keys = new ArrayList<>(1);
                     if (seen.add(calleeKey)) keys.add(calleeKey);
                     Opcode op = inst.getOpcode();
-                    if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
+                    if (inst.getExactCallee() != null) {
+                        String target = canonicalCalleeKey(inst.getExactCallee());
+                        if (seen.add(target)) keys.add(target);
+                    } else if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
                         for (String method : resolver.dispatchTargets(callee)) {
                             String mk = canonicalCalleeKey(method);
                             if (seen.add(mk)) keys.add(mk);
@@ -1134,7 +1137,10 @@ public class EscapeSummaryBuilder {
         String calleeKey = canonicalCalleeKey(calleeName);
         boolean virtual = inst.getOpcode() == Opcode.VIRTUAL_CALL || inst.getOpcode() == Opcode.INTERFACE_CALL;
         EscapeSummary effect;
-        if (virtual) {
+        if (inst.getExactCallee() != null) {
+            String target = inst.getExactCallee();
+            effect = callEffect(target, canonicalCalleeKey(target), false);
+        } else if (virtual) {
             effect = dispatch.computeIfAbsent(calleeName, name -> callEffect(name, calleeKey, true));
         } else {
             effect = callEffect(calleeName, calleeKey, virtual);

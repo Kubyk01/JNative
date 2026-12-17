@@ -427,7 +427,9 @@ public class IntraproceduralEscape {
         String calleeKey = canonicalCalleeKey(calleeName);
         EscapeSummary summary = summaries.get(calleeKey);
         Opcode op = callInst.getOpcode();
-        if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
+        if (callInst.getExactCallee() != null) {
+            summary = summaries.getOrDefault(canonicalCalleeKey(callInst.getExactCallee()), UNKNOWN_CALL);
+        } else if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
             summary = dispatch.computeIfAbsent(calleeName, name -> dispatchSummary(name, calleeKey));
         }
         if (summary == null) {

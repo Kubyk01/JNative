@@ -20,6 +20,7 @@ import io.github.kubyk01.application.service.optimizer.ArrayCoAllocator;
 import io.github.kubyk01.application.service.optimizer.DestructorInserter;
 import io.github.kubyk01.application.service.optimizer.LocalSlotWidthValidator;
 import io.github.kubyk01.application.service.optimizer.Optimizer;
+import io.github.kubyk01.application.service.optimizer.ScalarReplacer;
 import io.github.kubyk01.domain.analyzer.AnalyzerResult;
 import io.github.kubyk01.domain.analyzer.ClinitScheduleEntry;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
@@ -360,6 +361,7 @@ public class Orchestrator implements OrchestratorPort {
         analysis.registerClassLiterals(module);
         OutOfSsaPass.transform(module, scheduler);
         LocalSlotWidthValidator.validate(module, scheduler);
+        ScalarReplacer.planLocalIterators(module, scheduler);
 
         Set<String> pointsToStaticFields =
                 Set.copyOf(aliasResult.getGraph().getStaticFieldPointsToMap().keySet());
@@ -715,7 +717,7 @@ public class Orchestrator implements OrchestratorPort {
                     if ((inst.getOpcode() != Opcode.INTERFACE_CALL && inst.getOpcode() != Opcode.VIRTUAL_CALL)
                             || inst.getOperands().isEmpty() || inst.isPolymorphicSignature()) continue;
                     Value receiver = inst.getOperands().getFirst();
-                    if (receiver == null || !(receiver.getPointsTo() instanceof PointsToSet sites)
+                    if (inst.getReceiverHint() != null || receiver == null || !(receiver.getPointsTo() instanceof PointsToSet sites)
                             || sites.isEmpty() || sites.containsUnknown()) continue;
                     String hint = null;
                     for (var site : sites) {

@@ -1518,8 +1518,11 @@ public class LlvmGlobalEmitter {
         for (Function function : module.getFunctions()) {
             for (var block : function.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
-                    if (inst.getReceiverHint() == null) continue;
-                    var actual = byClass.get(inst.getReceiverHint());
+                    String receiver = inst.getReceiverHint();
+                    String exact = inst.getExactCallee();
+                    if (exact != null) receiver = exact.substring(0, exact.lastIndexOf('.'));
+                    if (receiver == null) continue;
+                    var actual = byClass.get(receiver);
                     String callee = LlvmUtil.extractCalleeName(inst);
                     if (actual == null || callee == null) continue;
                     int dot = callee.lastIndexOf('.');

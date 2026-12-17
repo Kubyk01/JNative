@@ -134,6 +134,9 @@ public final class FreshObjectOwnershipLifetimeStrategy implements LifetimeAnaly
                 Instruction root = roots.get(r);
                 points.clear();
                 placeDeaths(root, points);
+                // This proof belongs to the allocation instruction, never to a shared factory's result.
+                if (!points.isEmpty() && (root.getOpcode() == Opcode.NEW || root.getOpcode() == Opcode.NEW_ARRAY))
+                    root.setLocalLifetime(true);
                 for (int k = 0; k < points.size(); k++) out.add(new Death(points.get(k), frames.get(r)));
                 if (dbg) System.out.println("DBG root " + root.getOpcode() + " " + extractCalleeName(root) + " deaths=" + points.size() + " why=" + why);
             }

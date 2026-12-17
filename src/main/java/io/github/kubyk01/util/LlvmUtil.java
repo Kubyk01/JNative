@@ -289,6 +289,10 @@ public class LlvmUtil {
         return null;
     }
 
+    public static String analysisCalleeName(Instruction inst) {
+        return inst.getExactCallee() != null ? inst.getExactCallee() : extractCalleeName(inst);
+    }
+
     public static List<Value> getCallArguments(Instruction inst) {
         Opcode op = inst.getOpcode();
         List<Value> args = new ArrayList<>();

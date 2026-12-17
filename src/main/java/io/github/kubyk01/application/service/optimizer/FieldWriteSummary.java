@@ -185,7 +185,7 @@ final class FieldWriteSummary {
                         if (tracked(inst)) fl |= ARRAYS;
                     }
                     case CALL, STATIC_CALL, SPECIAL_CALL, VIRTUAL_CALL, INTERFACE_CALL -> {
-                        String callee = LlvmUtil.extractCalleeName(inst);
+                        String callee = LlvmUtil.analysisCalleeName(inst);
                         if (callee == null) {
                             fl |= ALL;
                             break;
@@ -199,7 +199,7 @@ final class FieldWriteSummary {
                             if (t == OPAQUE) fl |= ALL;
                             else callees.add(t);
                         }
-                        if (op == Opcode.INTERFACE_CALL) callees.add(lambdaNode);
+                        if (op == Opcode.INTERFACE_CALL && inst.getExactCallee() == null) callees.add(lambdaNode);
                     }
                     case INVOKEDYNAMIC -> {
                         if (LlvmUtil.isLambdaCreation(inst)) break;
@@ -221,7 +221,7 @@ final class FieldWriteSummary {
 
     private int[] targets(Instruction inst, String callee) {
         Opcode op = inst.getOpcode();
-        if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
+        if (inst.getExactCallee() == null && (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL)) {
             return virtualTargets.computeIfAbsent(callee, this::resolveVirtual);
         }
         return directTargets.computeIfAbsent(callee, this::resolveDirect);
@@ -284,7 +284,7 @@ final class FieldWriteSummary {
 
     boolean mayWrite(Instruction call, String fieldKey, boolean arrayLoad) {
         Opcode op = call.getOpcode();
-        String callee = LlvmUtil.extractCalleeName(call);
+        String callee = LlvmUtil.analysisCalleeName(call);
         if (callee == null) return true;
         if (ARRAYCOPY.equals(callee)) return arrayLoad;
         if (PURE_NATIVES.contains(callee)) return false;
@@ -292,18 +292,19 @@ final class FieldWriteSummary {
         for (int t : targets(call, callee)) {
             if (t == OPAQUE || hits(t, fid, fieldKey, arrayLoad)) return true;
         }
-        return op == Opcode.INTERFACE_CALL && hits(lambdaNode, fid, fieldKey, arrayLoad);
+        return op == Opcode.INTERFACE_CALL && call.getExactCallee() == null && hits(lambdaNode, fid, fieldKey, arrayLoad);
     }
 
     boolean mayWriteAny(Instruction call, Set<String> fieldKeys, boolean arrays) {
-        String callee = LlvmUtil.extractCalleeName(call);
+        String callee = LlvmUtil.analysisCalleeName(call);
         if (callee == null) return true;
         if (ARRAYCOPY.equals(callee)) return arrays;
         if (PURE_NATIVES.contains(callee)) return false;
         for (int t : targets(call, callee)) {
             if (t == OPAQUE || hitsAny(t, fieldKeys, arrays)) return true;
         }
-        return call.getOpcode() == Opcode.INTERFACE_CALL && hitsAny(lambdaNode, fieldKeys, arrays);
+        return call.getOpcode() == Opcode.INTERFACE_CALL && call.getExactCallee() == null
+                && hitsAny(lambdaNode, fieldKeys, arrays);
     }
 
     private boolean hitsAny(int node, Set<String> fieldKeys, boolean arrays) {

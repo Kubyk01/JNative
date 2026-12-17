@@ -662,10 +662,10 @@ final class ContainerArrayBorrows {
     private final Map<String, List<Function>> dispatchCache = new ConcurrentHashMap<>();
 
     private List<Function> resolveTargets(Instruction inst) {
-        String callee = extractCalleeName(inst);
+        String callee = LlvmUtil.analysisCalleeName(inst);
         if (callee == null) return List.of();
         Opcode op = inst.getOpcode();
-        if (op != Opcode.VIRTUAL_CALL && op != Opcode.INTERFACE_CALL) {
+        if (inst.getExactCallee() != null || (op != Opcode.VIRTUAL_CALL && op != Opcode.INTERFACE_CALL)) {
             Function g = module.getFunction(canonicalCalleeKey(callee));
             return g != null && g.getEntryBlock() != null ? List.of(g) : List.of();
         }

@@ -724,6 +724,11 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
             for (BasicBlock block : f.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
                     if (!isCall(inst.getOpcode())) continue;
+                    if (inst.getExactCallee() != null) {
+                        Target target = directTargets.computeIfAbsent(inst.getExactCallee(), this::direct);
+                        out.add(new Site(inst, target, true));
+                        continue;
+                    }
                     Target t = targetOf(inst);
                     if (isArrayClone(inst)) {
                         out.add(new Site(inst, FRESH_NATIVE, true));

@@ -165,6 +165,7 @@ public class Analyzer {
 
         inlineAllocationFactories(module, resolver);
         deferFailureSuppliers(module);
+        resolveAllocationCalls(module, resolver);
         AliasAnalysisResult aliasResult = new AliasAnalyzer(module, resolver, scheduler, parallelism).analyze();
         if (showAlias) {
             System.out.println("\n--- Alias Analysis ---");
@@ -2256,16 +2257,87 @@ public class Analyzer {
         return true;
     }
 
+    // All incoming values must be non-null allocations of the same concrete class.
+    private static String allocationReceiver(Value value) {
+        if (!(value instanceof Temporary t) || t.getDefiningInstruction() == null) return null;
+        if (t.getDefiningInstruction().getResult() != value) return null;
+        if (t.getDefiningInstruction().getOpcode() == Opcode.NEW)
+            return extractCalleeConstant(t.getDefiningInstruction(), 0);
+        Set<Value> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Value> pending = new ArrayDeque<>();
+        pending.push(value);
+        String owner = null;
+        while (!pending.isEmpty()) {
+            Value current = pending.pop();
+            if (!seen.add(current)) continue;
+            if (!(current instanceof Temporary tmp)) return null;
+            Instruction def = tmp.getDefiningInstruction();
+            if (def == null || def.getResult() != current) return null;
+            switch (def.getOpcode()) {
+                case NEW -> {
+                    String cls = extractCalleeConstant(def, 0);
+                    if (cls == null || (owner != null && !owner.equals(cls))) return null;
+                    owner = cls;
+                }
+                case STORE, CAST, CHECKCAST, PHI -> {
+                    if (def.getOperands().isEmpty()) return null;
+                    for (Value input : def.getOperands()) {
+                        if (!(input instanceof Temporary)) return null;
+                        pending.push(input);
+                        if (def.getOpcode() != Opcode.PHI) break;
+                    }
+                }
+                default -> { return null; }
+            }
+        }
+        return owner;
+    }
+
+    private static void resolveAllocationCalls(Module module, DependencyResolver resolver) {
+        int resolved = 0;
+        for (Function f : module.getFunctions()) {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction call : block.getInstructions()) {
+                    if ((call.getOpcode() != Opcode.VIRTUAL_CALL && call.getOpcode() != Opcode.INTERFACE_CALL)
+                            || call.isPolymorphicSignature() || call.getOperands().size() < 2) continue;
+                    String raw = extractCalleeConstant(call, 1);
+                    if (raw == null) continue;
+                    int dot = raw.lastIndexOf('.'), paren = raw.indexOf('(');
+                    if (dot < 1 || paren <= dot) continue;
+                    String cls = allocationReceiver(call.getOperands().getFirst());
+                    if (cls == null) continue;
+                    String name = raw.substring(dot + 1, paren), desc = raw.substring(paren);
+                    MethodNode declared = resolver.getMethodNode(raw.substring(0, dot), name, desc);
+                    if (declared == null || declared.isStatic() || (declared.getAccess() & Opcodes.ACC_PUBLIC) == 0) continue;
+                    MethodNode method = resolver.getMethodNode(cls, name, desc);
+                    if (method == null || method.isAbstract() || method.isStatic()
+                            || (method.getAccess() & (Opcodes.ACC_PUBLIC | Opcodes.ACC_NATIVE)) != Opcodes.ACC_PUBLIC) continue;
+                    String target = cls + raw.substring(dot);
+                    String key = LlvmUtil.canonicalCalleeKey(target);
+                    Function body = module.getFunction(key);
+                    if (body == null || !key.equals(body.getName()) || body.getEntryBlock() == null || body.isJniNative()
+                            || !cls.equals(body.getOwnerClass()) || module.getFunction("__jnative_" + key) != null
+                            || !resolver.dispatchTargets(raw).contains(target)) continue;
+                    call.setExactCallee(target);
+                    resolved++;
+                }
+            }
+        }
+        System.out.println("Resolved " + resolved + " virtual calls from allocation origins");
+    }
+
     // Give each caller its own allocation site before points-to and escape analysis.
     private static void inlineAllocationFactories(Module module, DependencyResolver resolver) {
         Map<String, Function> factories = new HashMap<>();
+        Set<String> signatures = new HashSet<>();
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() == null || f.getBlocks().size() != 1 || f.isJniNative()
-                    || f.getOwnerClass() == null || !f.getOwnerClass().startsWith("java/util/")
+                    || f.getOwnerClass() == null
                     || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
                     || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
                     || !(ret.getValue() instanceof Temporary t) || t.getDefiningInstruction() == null
-                    || t.getDefiningInstruction().getOpcode() != Opcode.NEW) continue;
+                    || (t.getDefiningInstruction().getOpcode() != Opcode.NEW
+                        && t.getDefiningInstruction().getOpcode() != Opcode.NEW_ARRAY)) continue;
             List<Instruction> body = f.getEntryBlock().getInstructions();
             if (body.size() > 12 || module.getFunction("__jnative_" + f.getName()) != null) continue;
             int constructors = 0;
@@ -2282,7 +2354,15 @@ public class Analyzer {
                     break;
                 }
             }
-            if (valid && constructors == 1) factories.put(f.getName(), f);
+            if (!valid || constructors != (t.getDefiningInstruction().getOpcode() == Opcode.NEW ? 1 : 0)) continue;
+            ClassNode cls = resolver.getClassNode(f.getOwnerClass());
+            if (cls == null || cls.isExternal() || cls.getMethods() == null) continue;
+            for (MethodNode m : cls.getMethods()) {
+                if (!LlvmRuntime.mangleMethod(f.getOwnerClass(), m.getName(), m.getDescriptor()).equals(f.getName())) continue;
+                if (m.isCallerSensitive() || (m.getAccess() & (Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE)) != 0) continue;
+                signatures.add(m.getName() + m.getDescriptor());
+                factories.put(f.getName(), f);
+            }
         }
         if (factories.isEmpty()) return;
         int inlined = 0;
@@ -2298,23 +2378,18 @@ public class Analyzer {
                     if (raw == null) continue;
                     int dot = raw.lastIndexOf('.'), paren = raw.indexOf('(');
                     if (dot < 1 || paren <= dot) continue;
+                    if (!signatures.contains(raw.substring(dot + 1))) continue;
                     String owner = raw.substring(0, dot);
                     if (!stat) {
-                        // A declared interface or a speculative receiver hint cannot prove dispatch.
-                        Value receiver = call.getOperands().getFirst();
-                        while (receiver instanceof Temporary tmp && tmp.getDefiningInstruction() != null
-                                && tmp.getDefiningInstruction().getOpcode() == Opcode.STORE
-                                && tmp.getDefiningInstruction().getOperands().size() == 1) {
-                            receiver = tmp.getDefiningInstruction().getOperands().getFirst();
-                        }
-                        if (!(receiver instanceof Temporary tmp) || tmp.getDefiningInstruction() == null
-                                || tmp.getDefiningInstruction().getOpcode() != Opcode.NEW) continue;
-                        owner = extractCalleeConstant(tmp.getDefiningInstruction(), 0);
+                        MethodNode declared = resolver.getMethodNode(owner, raw.substring(dot + 1, paren), raw.substring(paren));
+                        if (declared == null || (declared.getAccess() & Opcodes.ACC_PUBLIC) == 0) continue;
+                        owner = allocationReceiver(call.getOperands().getFirst());
+                        if (owner == null) continue;
+                        if (!resolver.dispatchTargets(raw).contains(owner + raw.substring(dot))) continue;
                     }
-                    if (owner == null || !owner.startsWith("java/util/")) continue;
                     String name = raw.substring(dot + 1, paren), desc = raw.substring(paren);
                     Function f = factories.get(LlvmRuntime.mangleMethod(owner, name, desc));
-                    if (f == null || !owner.equals(f.getOwnerClass())
+                    if (f == null || f == caller || !owner.equals(f.getOwnerClass())
                             || f.getParameters().size() + 1 != call.getOperands().size()) continue;
                     MethodNode method = resolver.getMethodNode(owner, name, desc);
                     if (method == null || method.isStatic() != stat || method.isCallerSensitive()
@@ -2322,8 +2397,10 @@ public class Analyzer {
                     Map<Value, Value> args = new IdentityHashMap<>();
                     for (Parameter param : f.getParameters()) {
                         int k = param.getOrdinal();
+                        if (k < 0 || k >= f.getParameters().size()) break;
                         args.put(param, call.getOperands().get(!stat && k == 0 ? 0 : k + 1));
                     }
+                    if (args.size() != f.getParameters().size()) continue;
                     List<Instruction> copies = new ArrayList<>();
                     for (Instruction src : f.getEntryBlock().getInstructions()) {
                         if (src.getOpcode() == Opcode.NOP) continue;
@@ -2357,7 +2434,7 @@ public class Analyzer {
         if (inst.getOperands().size() <= operandIdx) return null;
         Value v = inst.getOperands().get(operandIdx);
         if (v instanceof Constant c && c.getType().isReference()) {
-            return c.getValue().toString();
+            return Objects.toString(c.getValue(), null);
         }
         return null;
     }

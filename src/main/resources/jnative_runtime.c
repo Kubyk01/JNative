@@ -594,7 +594,7 @@ static __thread size_t     jn_asan_pos;
 #define JN_SITE_CAP   ((size_t)1 << 20)
 
 typedef struct {
-    uint64_t born, live, peak, inc, dec, arb, bins[48];
+    uint64_t born, live, peak, inc, dec, arb, edge_add, edge_remove, bins[48];
     uint64_t reported;
 } JnLife;
 
@@ -3669,7 +3669,8 @@ JN_LINE(int, jn_recon_gate, 0);
 // batch across safepoints instead of draining the entire batch in that call.
 #define JN_RECON_SLICE 1024
 
-static size_t jn_recon_drain(void) {
+static void jn_arb_progress(void);
+static size_t jn_recon_drain(int background) {
     size_t kept = 0;
     size_t processed = 0;
     size_t total = __atomic_load_n(&jn_sealed_n, __ATOMIC_ACQUIRE);
@@ -3686,6 +3687,7 @@ static size_t jn_recon_drain(void) {
         }
         jn_recon_collect_sources = 0;
         jn_arb_finish_sources();
+        if (background) jn_arb_progress();
     }
     if (__atomic_load_n(&jn_recon_next, __ATOMIC_RELAXED) >= total) jn_arb_slow_all();
     else jn_arb_slow_flush();
@@ -3721,7 +3723,7 @@ static void jn_recon_help(void) {
     int join = jn_recon_open();
     if (join) jn_recon_workers++;
     jn_mutex_unlock(&jn_hold_list_lock);
-    if (join) jn_recon_leave(jn_recon_drain());
+    if (join) jn_recon_leave(jn_recon_drain(0));
 }
 
 // The coordinator retains one worker reservation until the last slice has
@@ -3738,6 +3740,7 @@ static pthread_t jn_reaper_helpers[JN_REAPER_HELPERS_MAX];
 static int jn_reaper_helper_n;
 static pthread_cond_t jn_reaper_assist = PTHREAD_COND_INITIALIZER;
 static uint64_t jn_reaper_round;
+static int jn_reaper_budget;
 
 // Helpers join each sealed batch through the same worker accounting as mutators.
 static void* jn_reaper_helper_main(void* unused) {
@@ -3749,15 +3752,18 @@ static void* jn_reaper_helper_main(void* unused) {
             pthread_cond_wait(&jn_reaper_assist, &jn_hold_list_lock);
         int stop = jn_reaper_stop;
         seen = jn_reaper_round;
-        int join = !stop && jn_recon_open();
-        if (join) jn_recon_workers++;
+        int join = !stop && jn_reaper_budget > 0 && jn_recon_open();
+        if (join) {
+            jn_reaper_budget--;
+            jn_recon_workers++;
+        }
         jn_mutex_unlock(&jn_hold_list_lock);
         if (stop) break;
         if (!join) continue;
         if (jn_hold_self) jn_leave_native(jn_hold_self);
         // Keep one reservation for the whole sealed batch, including TLS handoff.
         size_t kept = 0;
-        while (jn_recon_open()) kept += jn_recon_drain();
+        while (jn_recon_open()) kept += jn_recon_drain(1);
         jn_arb_forget_flush();
         jn_arb_free_retired();
         jn_arb_slow_flush();
@@ -3769,9 +3775,7 @@ static void* jn_reaper_helper_main(void* unused) {
     return NULL;
 }
 
-static void jn_reaper_start_helpers(void) {
-    int want = (jn_cpu_count() - 1) / 4;
-    if (want > JN_REAPER_HELPERS_MAX) want = JN_REAPER_HELPERS_MAX;
+static void jn_reaper_start_helpers(int want) {
     while (jn_reaper_helper_n < want
             && pthread_create(&jn_reaper_helpers[jn_reaper_helper_n], NULL, jn_reaper_helper_main, NULL) == 0) {
         jn_reaper_helper_n++;
@@ -3792,7 +3796,7 @@ static void* jn_reaper_main(void* unused) {
         jn_mutex_unlock(&jn_hold_list_lock);
         if (jn_hold_self) jn_leave_native(jn_hold_self);
         size_t kept = 0;
-        while (jn_recon_open()) kept += jn_recon_drain();
+        while (jn_recon_open()) kept += jn_recon_drain(1);
         // A sleeping worker cannot rely on a future Java call to flush TLS.
         jn_arb_forget_flush();
         jn_arb_free_retired();
@@ -3845,12 +3849,19 @@ static int jn_reaper_start_locked(void) {
 
 static int jn_reaper_submit_locked(void) {
     if (!jn_reaper_start_locked()) return 0;
-    int parallel = __atomic_load_n(&jn_sealed_n, __ATOMIC_RELAXED) > JN_RECON_SLICE;
-    if (parallel && !jn_reaper_helper_n) jn_reaper_start_helpers();
+    // Reserve several slices per worker to amortize wakeups and gate contention.
+    size_t total = __atomic_load_n(&jn_sealed_n, __ATOMIC_RELAXED);
+    size_t extra = total ? (total - 1) / (8 * JN_RECON_SLICE) : 0;
+    int want = (jn_cpu_count() - 1) / 4;
+    if (want > JN_REAPER_HELPERS_MAX) want = JN_REAPER_HELPERS_MAX;
+    if (extra < (size_t)want) want = (int)extra;
+    if (want > jn_reaper_helper_n) jn_reaper_start_helpers(want);
+    jn_reaper_budget = want < jn_reaper_helper_n ? want : jn_reaper_helper_n;
     jn_reaper_pending = 1;
-    if (parallel) jn_reaper_round++;
+    if (jn_reaper_budget) jn_reaper_round++;
     pthread_cond_signal(&jn_reaper_ready);
-    if (parallel && jn_reaper_helper_n > 0) pthread_cond_broadcast(&jn_reaper_assist);
+    if (jn_reaper_budget == 1) pthread_cond_signal(&jn_reaper_assist);
+    else if (jn_reaper_budget > 1) pthread_cond_broadcast(&jn_reaper_assist);
     return 1;
 }
 #else
@@ -3951,7 +3962,7 @@ static void jn_recon_step(JnHoldThread* self) {
     __atomic_store_n(&jn_recon_waiting_for, NULL, __ATOMIC_RELEASE);
     int started = jn_recon_try(self);
     __atomic_store_n(&jn_recon_gate, 0, __ATOMIC_RELEASE);
-    if (started) jn_recon_leave(jn_recon_drain());
+    if (started) jn_recon_leave(jn_recon_drain(0));
 }
 
 // The sweeper owns no Java roots. Seal a partial batch only after a quiet
@@ -4571,6 +4582,11 @@ void* __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self)
 }
 
 void __jnative_rc_store_ref(void* slot, void* value, void* self) {
+    if (!value) {
+        void* old = jn_ref_xchg(slot, NULL);
+        if (old) jn_ref_release_at(self, slot, old);
+        return;
+    }
     jn_ref_t enc = jn_encode(value);
     if (__atomic_load_n((jn_ref_t*)slot, __ATOMIC_RELAXED) == enc) {
         jn_ref_t expected = enc;
@@ -4582,6 +4598,11 @@ void __jnative_rc_store_ref(void* slot, void* value, void* self) {
 }
 
 void __jnative_rc_store(void** addr, void* value, void* self) {
+    if (!value) {
+        void* old = __atomic_exchange_n(addr, (void*)NULL, __ATOMIC_SEQ_CST);
+        if (old) jn_ref_release_at(self, addr, old);
+        return;
+    }
     if (__atomic_load_n(addr, __ATOMIC_RELAXED) == value) {
         void* expected = value;
         if (__atomic_compare_exchange_n(addr, &expected, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
@@ -4808,10 +4829,12 @@ static int jn_arb_read_leave(void) {
     return 1;
 }
 
-static void jn_arb_read_exit(void) {
-    if (!jn_arb_read_leave()) return;
+static void jn_arb_progress(void) {
     if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
-    jn_arb_drain();
+}
+
+static void jn_arb_read_exit(void) {
+    if (jn_arb_read_leave() && jn_arb_dead_n) jn_arb_drain();
 }
 
 static void jn_arb_write_enter(void) {
@@ -5657,6 +5680,10 @@ static void jn_arb_lock_pair(JnArbNode* a, JnArbNode* b) {
 }
 
 static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
+    if (jn_birth) {
+        JnLife* life = jn_life_for(src, owner);
+        if (life) __atomic_add_fetch(&life->edge_add, 1, __ATOMIC_RELAXED);
+    }
     jn_arb_read_enter();
     JnArbNode* s = jn_arb_node(src, owner);
     JnArbNode* d = s == NULL ? NULL : jn_arb_node(dst, value);
@@ -5688,6 +5715,10 @@ static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* val
 }
 
 static int jn_arb_edge_remove(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
+    if (jn_birth) {
+        JnLife* life = jn_life_for(src, owner);
+        if (life) __atomic_add_fetch(&life->edge_remove, 1, __ATOMIC_RELAXED);
+    }
     jn_arb_read_enter();
     JnArbNode* s = jn_arb_find_known(src, owner);
     JnArbNode* d = s == NULL ? NULL : jn_arb_find_known(dst, value);
@@ -5868,7 +5899,6 @@ static void jn_arb_forget_flush(void) {
         jn_arb_reclaim_unmapped();
     }
     for (size_t i = 0; i < k; i++) jn_free_raw(objs[i]);
-    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
 }
 
 static void jn_arb_forget(void* obj) {
@@ -5887,7 +5917,6 @@ static void jn_arb_forget(void* obj) {
     }
     jn_arb_free_retired_locked();
     jn_arb_write_exit();
-    if (__atomic_load_n(&jn_arb_slow_n, __ATOMIC_RELAXED) >= JN_ARB_SLOW_BATCH) jn_arb_process(1);
 }
 
 typedef struct {
@@ -5895,6 +5924,7 @@ typedef struct {
     size_t      head;
     size_t      n;
     size_t      cap;
+    JnArbNode*  small[16];
 } JnArbQueue;
 
 static void jn_arb_q_push(JnArbQueue* q, JnArbNode* node) {
@@ -5906,8 +5936,9 @@ static void jn_arb_q_push(JnArbQueue* q, JnArbNode* node) {
         }
         if (q->n == q->cap) {
             size_t cap = q->cap == 0 ? 64 : q->cap * 2;
-            JnArbNode** grown = (JnArbNode**)realloc(q->items, cap * sizeof(JnArbNode*));
+            JnArbNode** grown = (JnArbNode**)realloc(q->items == q->small ? NULL : q->items, cap * sizeof(JnArbNode*));
             if (grown == NULL) __jnative_throw_out_of_memory_error_ctx("arborescent repair");
+            if (q->items == q->small) memcpy(grown, q->small, q->n * sizeof(*grown));
             q->items = grown;
             q->cap = cap;
         }
@@ -5934,13 +5965,15 @@ typedef struct {
     JnArbNode** items;
     size_t      n;
     size_t      cap;
+    JnArbNode*  small[16];
 } JnArbList;
 
 static void jn_arb_list_add(JnArbList* l, JnArbNode* n) {
     if (l->n == l->cap) {
         size_t cap = l->cap == 0 ? 64 : l->cap * 2;
-        JnArbNode** grown = (JnArbNode**)realloc(l->items, cap * sizeof(JnArbNode*));
+        JnArbNode** grown = (JnArbNode**)realloc(l->items == l->small ? NULL : l->items, cap * sizeof(JnArbNode*));
         if (grown == NULL) __jnative_throw_out_of_memory_error_ctx("arborescent repair");
+        if (l->items == l->small) memcpy(grown, l->small, l->n * sizeof(*grown));
         l->items = grown;
         l->cap = cap;
     }
@@ -6068,8 +6101,8 @@ static const char* jn_stat_arb_repair_max_cls;
 static void jn_arb_repair(JnArbNode* root) {
     if ((root->state & JN_ARB_DEAD) || JN_ARB_NODE(root->parent) != NULL || jn_arb_rc(root) != 0) return;
     if (jn_arb_adopt_exclusive(root, 1)) return;
-    JnArbQueue anchors = {0};
-    JnArbList loose = {0};
+    JnArbQueue anchors = {.items = anchors.small, .cap = sizeof(anchors.small) / sizeof(*anchors.small)};
+    JnArbList loose = {.items = loose.small, .cap = sizeof(loose.small) / sizeof(*loose.small)};
     int reranks = 0;
     jn_arb_mark_loose(root, &loose);
     for (size_t cursor = 0; cursor < loose.n; cursor++) {
@@ -6158,8 +6191,8 @@ static void jn_arb_repair(JnArbNode* root) {
             else jn_arb_node_free(l);
         }
     }
-    free(loose.items);
-    free(anchors.items);
+    if (loose.items != loose.small) free(loose.items);
+    if (anchors.items != anchors.small) free(anchors.items);
 }
 
 static void jn_arb_slow_all(void) {
@@ -6181,12 +6214,8 @@ static void jn_arb_process(int limited) {
     }
 }
 
-// A connected component is stable once both directions of every edge
-// have been covered under endpoint locks. Never wait for another node
-// while growing the set. Large or contended components use the writer.
-// Large connected graphs otherwise spend quadratic work probing locks
-// before falling back to the exclusive repair path.
-#define JN_ARB_LOCAL_LIMIT 8
+// Never block while growing a repair's lock set. Fall back before editing the graph.
+#define JN_ARB_LOCAL_LIMIT 16
 static int jn_arb_local_lock(JnArbNode** nodes, size_t* count, JnArbNode* node) {
     for (size_t i = 0; i < *count; i++) if (nodes[i] == node) return 1;
     if (*count == JN_ARB_LOCAL_LIMIT || !jn_arb_node_trylock(node)) return 0;
@@ -6278,14 +6307,32 @@ static int jn_arb_try_component(JnArbNode* root) {
         handled = jn_arb_try_source_locked(root, 1);
         goto done;
     }
+    // Only the parent tree can become loose. Lock its incident edges and
+    // the ancestor chains that adoption may rerank, including external parents.
+    JnArbNode* tree[JN_ARB_LOCAL_LIMIT] = {root};
+    size_t tree_n = 1;
+    for (size_t i = 0; i < tree_n; i++) {
+        JnArbNode* v = tree[i];
+        if (v->nrefs > JN_ARB_LOCAL_LIMIT) goto done;
+        for (JnArbRef* r = JN_ARB_REF(v->incoming); r; r = JN_ARB_REF(r->next_in)) {
+            JnArbNode* from = JN_ARB_NODE(r->from);
+            for (size_t depth = 0; from; depth++) {
+                if (depth == JN_ARB_LOCAL_LIMIT || !jn_arb_local_lock(nodes, &count, from)) goto done;
+                from = JN_ARB_NODE(from->parent);
+            }
+        }
+        for (JnArbRef* r = JN_ARB_REF(v->outgoing); r; r = JN_ARB_REF(r->next_out)) {
+            JnArbNode* to = JN_ARB_NODE(r->to);
+            if (!jn_arb_local_lock(nodes, &count, to)) goto done;
+            if (JN_ARB_NODE(to->parent) == v) {
+                if (tree_n == JN_ARB_LOCAL_LIMIT) goto done;
+                tree[tree_n++] = to;
+            }
+        }
+    }
     for (size_t i = 0; i < count; i++) {
-        JnArbNode* v = nodes[i];
-        if ((v->state & JN_ARB_DEAD) || v->rank >= JN_ARB_RANK_LIMIT - JN_ARB_LOCAL_LIMIT
-                || v->nrefs > JN_ARB_LOCAL_LIMIT) goto done;
-        for (JnArbRef* r = JN_ARB_REF(v->incoming); r; r = JN_ARB_REF(r->next_in))
-            if (!jn_arb_local_lock(nodes, &count, JN_ARB_NODE(r->from))) goto done;
-        for (JnArbRef* r = JN_ARB_REF(v->outgoing); r; r = JN_ARB_REF(r->next_out))
-            if (!jn_arb_local_lock(nodes, &count, JN_ARB_NODE(r->to))) goto done;
+        if ((nodes[i]->state & (JN_ARB_DEAD | JN_ARB_LOOSE | JN_ARB_QUEUED))
+                || nodes[i]->rank >= JN_ARB_RANK_LIMIT - JN_ARB_LOCAL_LIMIT) goto done;
     }
     root->state &= ~JN_ARB_SLOW;
     jn_arb_local_repair = 1;
@@ -6577,12 +6624,6 @@ void __jnative_rc_cloned(void* copy) {
     }
 }
 
-static void* jn_rc_take(jn_ref_t* addr) {
-    void* v = jn_decode(__atomic_load_n(addr, __ATOMIC_SEQ_CST));
-    if (v == NULL) return NULL;
-    return jn_rc_try_inc(v) == 2 ? v : NULL;
-}
-
 int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t destPos, int32_t length) {
     if (src == NULL || dest == NULL || length <= 0) return 0;
     if (src == dest && srcPos == destPos) return 1;
@@ -6593,14 +6634,26 @@ int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t d
     int backward = src == dest && destPos > srcPos;
     for (int32_t k = 0; k < length; k++) {
         int32_t i = backward ? length - 1 - k : k;
-        void* taken = jn_rc_take(&s[i]);
-        void* value = taken != NULL ? taken : jn_ref_get_acq(&s[i]);
+        void* value = jn_decode(__atomic_load_n(&s[i], __ATOMIC_SEQ_CST));
+        JnRcRef ref;
+        int taken = value && jn_rc_get(value, &ref) && jn_rc_word_inc(value, ref.word) == 2;
+        if (!taken) value = jn_ref_get_acq(&s[i]);
         if (jn_ref_get_acq(&d[i]) == value) {
-            if (taken != NULL) __jnative_rc_dec(taken);
+            if (taken) jn_rc_dec_ref(value, &ref);
             continue;
         }
-        jn_ref_acquire(dest, value);
-        if (taken != NULL) __jnative_rc_dec(taken);
+        if (!taken) {
+            jn_ref_acquire(dest, value);
+        } else if (value == dest) {
+            jn_rc_dec_ref(value, &ref);
+        } else {
+            // Transfer the source pin to a counted slot. A graph edge replaces the pin.
+            JnRcInfo* owner = jn_ref_edge(dest, &d[i], &ref);
+            if (owner) {
+                jn_arb_edge_add(dest, value, owner, ref.info);
+                jn_rc_dec_ref(value, &ref);
+            }
+        }
         void* old = jn_ref_xchg(&d[i], value);
         jn_ref_release(dest, old);
     }
@@ -10037,16 +10090,17 @@ static void jn_life_report(uint64_t elapsed) {
         for (int j = 0; j < 48; j++) done += (bins[j] = JN_LIFE_READ(bins[j]));
         unsigned long long born = JN_LIFE_READ(born), inc = JN_LIFE_READ(inc);
         unsigned long long dec = JN_LIFE_READ(dec), arb = JN_LIFE_READ(arb);
-        uint64_t events = born + done + inc + dec + arb;
+        unsigned long long adds = JN_LIFE_READ(edge_add), removes = JN_LIFE_READ(edge_remove);
+        uint64_t events = born + done + inc + dec + arb + adds + removes;
         if (events == l->reported) continue;
         l->reported = events;
         uintptr_t* pc = jn_sites[i].pc;
-        fprintf(stderr, "RCLIFE t=%llu site=%zu born=%llu freed=%llu live=%llu peak=%llu inc=%llu dec=%llu arb=%llu p50_ns_le=%llu p90_ns_le=%llu p99_ns_le=%llu pc=%p,%p,%p,%p,%p,%p\n",
+        fprintf(stderr, "RCLIFE t=%llu site=%zu born=%llu freed=%llu live=%llu peak=%llu inc=%llu dec=%llu arb=%llu p50_ns_le=%llu p90_ns_le=%llu p99_ns_le=%llu pc=%p,%p,%p,%p,%p,%p p95_ns_le=%llu edge_add=%llu edge_remove=%llu\n",
                 (unsigned long long)elapsed, i + 1, born, (unsigned long long)done,
                 JN_LIFE_READ(live), JN_LIFE_READ(peak), inc, dec, arb,
                 jn_life_percentile(bins, done, 50), jn_life_percentile(bins, done, 90),
                 jn_life_percentile(bins, done, 99), (void*)pc[0], (void*)pc[1], (void*)pc[2],
-                (void*)pc[3], (void*)pc[4], (void*)pc[5]);
+                (void*)pc[3], (void*)pc[4], (void*)pc[5], jn_life_percentile(bins, done, 95), adds, removes);
 #undef JN_LIFE_READ
     }
     fprintf(stderr, "RCLIFE_END t=%llu dropped=%llu\n", (unsigned long long)elapsed,
