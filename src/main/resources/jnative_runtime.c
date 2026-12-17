@@ -2020,9 +2020,15 @@ static void jnative_containers_init(void) {
 static void jnative_free_array_rc(void* arr);
 static void jnative_rc_release_fields(void* obj);
 
+static int jn_array_has_storage(void* arr) {
+    // Shared empty sentinels lack the compiler's container ownership bit.
+    return *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET) > 0
+        || (*(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET) & JAVA_ARR_FLAG_OWNED);
+}
+
 static void jnative_free_array_storage(void* arr) {
     if (arr == NULL) return;
-    if (*(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET) <= 0) return;
+    if (!jn_array_has_storage(arr)) return;
     jnative_free_array_rc(arr);
 }
 
@@ -2031,7 +2037,7 @@ static uint32_t* jn_rc_word_locked(void* p);
 static void jnative_free_hash_table(void* table) {
     if (table == NULL) return;
     int32_t len = *(int32_t*)((char*)table + JAVA_ARR_LENGTH_OFFSET);
-    if (len <= 0) return;
+    if (!jn_array_has_storage(table)) return;
     jn_ref_t* slots = jn_arr_slots(table);
     int next_off = JN_OFF(HashMapNode_next);
     for (int32_t i = 0; i < len; i++) {
@@ -2354,7 +2360,7 @@ __attribute__((noinline)) void __jnative_replace_array(void* owner, void* old, v
         && addr >= jnative_static_low && addr < jnative_static_high) {
         return;
     }
-    if (*(int32_t*)((char*)old + JAVA_ARR_LENGTH_OFFSET) <= 0) return;
+    if (!jn_array_has_storage(old)) return;
     if (!__jnative_release_owner(old)) return;
     uintptr_t frame = JN_CALLER_FRAME();
     jnative_drop_borrows_below(frame, 0);
@@ -2595,7 +2601,7 @@ static void jn_ebr_retire(void* p) {
         && addr >= jnative_static_low && addr < jnative_static_high) {
         return;
     }
-    if (*(int32_t*)((char*)p + JAVA_ARR_LENGTH_OFFSET) <= 0) return;
+    if (!jn_array_has_storage(p)) return;
     if (!__jnative_release_owner(p)) return;
     jn_ebr_thread();
     if (jn_ebr_retired_n == jn_ebr_retired_cap) {
@@ -4001,9 +4007,13 @@ static void jn_rc_destroy(void* p, JnRcInfo* info) {
     }
     jn_weak_clear(p);
     int array = info != NULL && (info->flags & JN_RC_IS_ARRAY) != 0;
-    jnative_release_storage(p);
-    if (array) jnative_rc_release_elements(p);
-    else jnative_rc_release_known_fields(p, info);
+    if (array) {
+        jnative_release_retired(p);
+        jnative_rc_release_elements(p);
+    } else {
+        jnative_release_storage(p);
+        jnative_rc_release_known_fields(p, info);
+    }
     JnRcRef ref;
     int deferred = info != NULL && (info->flags & JN_RC_ARB)
         && jn_rc_get_known(p, info, &ref) && jn_rc_ref_tracked(&ref) && jn_arb_forget_deferred(p);
@@ -4446,19 +4456,6 @@ void* __jnative_rc_swap_in(void** addr, void* value, void** hold, void* self) {
     if (hold != NULL) jn_hold_set(hold, old);
     jn_ref_release_at(self, addr, old);
     return old;
-}
-
-static void jn_rc_register_array(void* p, void** hold) {
-    if (jn_rc_word_locked(p) != NULL) {
-        jn_hold_set(hold, p);
-        return;
-    }
-    if (jn_rc_array_add(p, 0)) {
-        jn_hold_set(hold, p);
-        return;
-    }
-    jn_free_raw(p);
-    __jnative_throw_out_of_memory_error_ctx("ARC array");
 }
 
 void __jnative_rc_dec(void* p) {
@@ -5509,16 +5506,17 @@ static int jn_arb_try_parent_locked(JnArbNode* child, JnArbNode* cand) {
 
 static int jn_arb_try_source_locked(JnArbNode* root, int queued);
 
-static void jn_arb_reattach(JnArbNode* n) {
+// Consumes the node lock. Retries must drop it before changing lock order.
+static void jn_arb_reattach_locked(JnArbNode* n) {
     for (;;) {
-        jn_arb_node_lock(n);
-        if ((n->state & JN_ARB_DEAD) || JN_ARB_NODE(n->parent) != NULL || jn_arb_rc(n) != 0) {
+        if ((n->state & JN_ARB_DEAD) || JN_ARB_NODE(n->parent) != NULL) {
             jn_arb_node_unlock(n);
             return;
         }
         // The sealed zero-count entry will revisit this root when its holds expire.
         uint32_t* word = jn_arb_word(n);
-        if (word && (__atomic_load_n(word, __ATOMIC_ACQUIRE) & JN_RC_ZCT)) {
+        if (!word || (__atomic_load_n(word, __ATOMIC_SEQ_CST)
+                & (JN_RC_COUNT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_ZCT))) {
             jn_arb_node_unlock(n);
             return;
         }
@@ -5571,6 +5569,7 @@ static void jn_arb_reattach(JnArbNode* n) {
         jn_arb_node_unlock(n);
         if (restart) {
             jn_yield();
+            jn_arb_node_lock(n);
             continue;
         }
         return;
@@ -5632,9 +5631,9 @@ static int jn_arb_edge_remove(void* src, void* dst, JnRcInfo* owner, JnRcInfo* v
             jn_arb_ref_unlink(ref);
             orphan = JN_ARB_NODE(d->parent) == NULL;
         }
-        jn_arb_node_unlock(d);
         jn_arb_node_unlock(s);
-        if (orphan) jn_arb_reattach(d);
+        if (orphan) jn_arb_reattach_locked(d);
+        else jn_arb_node_unlock(d);
     }
     jn_arb_read_exit();
     return found;
@@ -5649,7 +5648,10 @@ static void jn_arb_root_zero_locked(void* p, uint32_t* word, JnRcInfo* info) {
         if (!n) jn_arb_defer_dead(p);
         else jn_rc_unretire(word);
     }
-    if (n != NULL) jn_arb_reattach(n);
+    if (n != NULL) {
+        jn_arb_node_lock(n);
+        jn_arb_reattach_locked(n);
+    }
 }
 
 static void jn_arb_detach(JnArbNode* n) {
@@ -6609,14 +6611,25 @@ static void jnative_release_storage(void* p) {
             JNativeContainerKind* k = &jnative_containers[i];
             if (k->vtable != vt) continue;
             void* inner = JN_FIELD_REF(p, k->offset);
-            if (jn_arb_tracked(inner)) break;
+            if (jn_rc_managed_array(inner) || jn_arb_tracked(inner)) break;
             JN_SET_FIELD_REF(p, k->offset, NULL);
             if (k->kind == JN_BOX_HASH_TABLE) jnative_free_hash_table(inner);
             else jnative_free_array_storage(inner);
             break;
         }
         jnative_storage_fn fn = jnative_storage_for(vt);
-        if (fn != NULL) fn(p);
+        if (fn != NULL) {
+            // Generated storage cleanup clears owned slots, so release counted array edges first.
+            JnRcInfo* info = jn_rc_of(p);
+            if (info && info->fields) {
+                for (int32_t i = 1; i <= info->fields[0]; i++) {
+                    void* slot = (char*)p + info->fields[i];
+                    if (jn_rc_managed_array(jn_ref_get(slot)))
+                        jn_ref_release_at(p, slot, jn_ref_xchg(slot, NULL));
+                }
+            }
+            fn(p);
+        }
     }
     jnative_release_retired(p);
 }
@@ -8478,16 +8491,17 @@ void __jnative_unresolved_slot(const char* what) {
  *  String / array / reflection helpers
  * ====================================================================== */
 
-void* __jnative_rc_new_array(void* mirror, int32_t length, int32_t elem_size, void** hold) {
+void* __jnative_rc_new_array(void* mirror, int32_t length, int32_t elem_size, void** hold, int32_t cyclic) {
     if (length < 0) {
         __jnative_throw_exception(__jnative_make_exception_object(
             "vtable_java_lang_NegativeArraySizeException", "negative array size"));
     }
-    void* array = jnative_array_alloc_ex((ReflectionClass*)mirror, length, elem_size, 1);
+    void* array = jnative_array_alloc_raw((ReflectionClass*)mirror, length, elem_size, 1);
     if (array == NULL) __jnative_throw_out_of_memory_error_ctx("ARC array");
-    uint32_t* born = jn_rc_word_locked(array);
-    if (born != NULL) __atomic_and_fetch(born, ~JN_RC_CYCLIC, __ATOMIC_SEQ_CST);
-    jn_rc_register_array(array, hold);
+    jn_rc_array_add(array, JN_RC_ZCT | (cyclic ? JN_RC_CYCLIC : 0));
+    *hold = array;
+    jn_zct_append(array);
+    __jnative_native_born(array);
     return array;
 }
 

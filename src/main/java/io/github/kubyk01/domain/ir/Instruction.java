@@ -33,6 +33,8 @@ public class Instruction {
     @Setter
     private boolean rcManagedArray;
     @Setter
+    private boolean containerOwnedArray;
+    @Setter
     private boolean rcCyclic;
     @Setter
     private int rcHold = -1;

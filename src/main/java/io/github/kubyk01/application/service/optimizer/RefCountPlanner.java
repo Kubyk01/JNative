@@ -192,8 +192,15 @@ final class RefCountPlanner {
                 plan.getCyclicClasses().add(type.getClassName());
             }
         }
-        // Unknown stores cannot create a path back through a primitive array.
-        plan.getCyclicClasses().removeIf(this::hasNoReferenceSuccessor);
+        plan.getCyclicClasses().removeIf(this::hasAcyclicLayout);
+        for (int id = 0; id < n; id++) {
+            Type type = AllocationSite.byId(id).getType();
+            if (type != null && type.isArray()) {
+                String desc = siteArrayDescriptor(type);
+                if (desc != null && desc.startsWith("[L") && desc.endsWith(";")
+                        && finalAcyclicType(desc.substring(2, desc.length() - 1))) acyclicArrays.add(desc);
+            }
+        }
         trackCyclicArrays(n);
         collectArrayTypes();
         collectHolders(n);
@@ -286,7 +293,18 @@ final class RefCountPlanner {
         return key != null && ownedObjectFields.contains(key) ? key : null;
     }
 
-    private boolean hasNoReferenceSuccessor(String cls) {
+    private final Set<String> acyclicArrays = new HashSet<>();
+    private final Map<String, Boolean> acyclicLayouts = new HashMap<>();
+
+    private boolean finalAcyclicType(String cls) {
+        ClassNode node = resolver.getClassNode(cls);
+        return node != null && (node.getAccess() & Opcodes.ACC_FINAL) != 0 && hasAcyclicLayout(cls);
+    }
+
+    private boolean hasAcyclicLayout(String cls) {
+        // A recursive visit reaches an unfinished layout and conservatively keeps ARB.
+        Boolean known = acyclicLayouts.putIfAbsent(cls, false);
+        if (known != null) return known;
         Set<String> visited = new HashSet<>();
         for (String c = cls; c != null; c = superOf(c)) {
             if (!visited.add(c)) return false;
@@ -295,9 +313,13 @@ final class RefCountPlanner {
             for (FieldNode field : node.getFields()) {
                 if ((field.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
                 String d = field.getDescriptor();
-                if (d == null || d.startsWith("L") || d.startsWith("[L") || d.startsWith("[[")) return false;
+                if (d == null) return false;
+                if (d.startsWith("[")) d = d.substring(1);
+                if (d.startsWith("[")) return false;
+                if (d.startsWith("L") && (!d.endsWith(";") || !finalAcyclicType(d.substring(1, d.length() - 1)))) return false;
             }
         }
+        acyclicLayouts.put(cls, true);
         return true;
     }
 
@@ -1420,6 +1442,7 @@ final class RefCountPlanner {
             boolean all = !pts.isEmpty();
             for (long c = pts.cursor(); all && pts.has(c); c = pts.next(c)) all = owned.get(pts.id(c));
             if (all && !allocation.isRcCyclic()) {
+                allocation.setContainerOwnedArray(true);
                 allocation.setRcManagedArray(false);
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) releasedSites.set(pts.id(c));
                 released++;
@@ -1673,33 +1696,46 @@ final class RefCountPlanner {
         return call.getOperands().get(idx + 1);
     }
 
+    private static boolean forwardOnly(Function f) {
+        if (f.getEntryBlock() == null || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return false;
+        if (f.getBlocks().size() == 1) return f.getEntryBlock().getTerminator() != null
+                && f.getEntryBlock().getTerminator().getTargets().isEmpty();
+        Set<BasicBlock> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (BasicBlock block : f.getBlocks()) {
+            if (block.getTerminator() == null) return false;
+            seen.add(block);
+            for (BasicBlock target : block.getTerminator().getTargets()) if (seen.contains(target)) return false;
+        }
+        return true;
+    }
+
     int[] markFunctionStores(Function f) {
         int next = 0;
         Map<Integer, Integer> localHolds = new java.util.HashMap<>();
         Set<Instruction> borrowed = borrowedLoads(f);
-        boolean straight = f.getBlocks().size() == 1 && f.getEntryBlock() != null
-                && f.getEntryBlock().getTerminator() != null
-                && f.getEntryBlock().getTerminator().getTargets().isEmpty()
-                && (f.getTryCatchRanges() == null || f.getTryCatchRanges().isEmpty());
-        // Dedicated SSA roots survive to the end of a straight-line method.
-        // Local slots can be overwritten, so never use one as an SSA root.
-        Set<Value> rooted = straight
+        boolean singleVisit = forwardOnly(f);
+        // Dedicated SSA roots survive to exit if their definition cannot run twice.
+        Set<Value> rooted = singleVisit
                 ? Collections.newSetFromMap(new IdentityHashMap<>()) : null;
-        Set<Integer> rootedLocals = straight ? new HashSet<>() : null;
+        Set<Integer> rootedLocals = singleVisit ? new HashSet<>() : null;
         for (BasicBlock block : f.getBlocks()) {
+            if (singleVisit) {
+                rooted.clear();
+                rootedLocals.clear();
+            }
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
                 if (borrowed.contains(inst)) {
                     // A final field of an already protected object remains
                     // borrowed through local copies and reference casts. A
                     // mutable field is protected only for its checked window.
-                    if (straight && isFinalFieldLoad(inst)) {
+                    if (singleVisit && isFinalFieldLoad(inst)) {
                         Value owner = inst.getOperands().getFirst();
                         if (owner instanceof Parameter || rooted.contains(owner)) rooted.add(res);
                     }
                     continue;
                 }
-                if (straight && isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
+                if (singleVisit && isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
                     Value argument = borrowedArgument(inst);
                     if (argument != null && (argument instanceof Parameter || rooted.contains(argument))) {
                         rooted.add(res);
@@ -1720,7 +1756,7 @@ final class RefCountPlanner {
                 }
                 if (inst.getOpcode() == Opcode.STORE) {
                     Value stored = inst.getOperands().isEmpty() ? null : inst.getOperands().getFirst();
-                    if (straight && inst.getLocalIndex() >= 0) {
+                    if (singleVisit && inst.getLocalIndex() >= 0) {
                         rootedLocals.remove(inst.getLocalIndex());
                         if (isReference(stored) && (stored instanceof Parameter || rooted.contains(stored))) {
                             rootedLocals.add(inst.getLocalIndex());
@@ -1743,7 +1779,7 @@ final class RefCountPlanner {
                     // Stack objects stay in the frame arena until unwind. Their
                     // field cleanup remains on the separate stack-drop list.
                     inst.setRcHold(next++);
-                    if (straight) {
+                    if (singleVisit) {
                         rooted.add(res);
                         // A dedicated hold protects repeated reads until the local is overwritten.
                         if (inst.getOpcode() == Opcode.LOAD && inst.getLocalIndex() >= 0
@@ -2285,7 +2321,7 @@ final class RefCountPlanner {
                                 }
                             }
                         }
-                        if ((element != null && element.isPrimitive())
+                        if ((element != null && element.isPrimitive()) || (desc != null && acyclicArrays.contains(desc))
                                 || (!inst.getOperands().isEmpty() && inst.getOperands().getFirst() instanceof Constant len
                                 && Integer.valueOf(0).equals(len.getValue()))) mark = false;
                     }

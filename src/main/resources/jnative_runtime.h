@@ -1562,7 +1562,7 @@ static inline void* jnative_string(const char* s)
  * jnative_class_by_name lookup entirely for callers that know the class
  * (String's backing [B, the fixed klass of a lambda, ...).
  */
-static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
+static inline void* jnative_array_alloc_raw(ReflectionClass* cls,
                                            int32_t length,
                                            int32_t elem_size,
                                            int prefixed)
@@ -1578,6 +1578,13 @@ static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
     *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
     *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      =
         elem_size | (prefixed ? JAVA_ARR_FLAG_PREFIXED : 0);
+    return arr;
+}
+
+static inline void* jnative_array_alloc_ex(ReflectionClass* cls, int32_t length,
+                                           int32_t elem_size, int prefixed) {
+    void* arr = jnative_array_alloc_raw(cls, length, elem_size, prefixed);
+    if (!arr) return NULL;
     __jnative_array_born(arr);
     __jnative_native_born(arr);
     return arr;

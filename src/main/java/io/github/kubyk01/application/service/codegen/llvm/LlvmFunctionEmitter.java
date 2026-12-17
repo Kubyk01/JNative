@@ -2566,8 +2566,8 @@ public class LlvmFunctionEmitter {
                     String hold = holdPointer(sb, inst);
                     sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_new_array(")
                             .append("i8* bitcast (%ReflectionClass* ").append(arrClassRef).append(" to i8*), i32 ")
-                            .append(sizeRef).append(", i32 ").append(elemSize).append(", i8** ").append(hold).append(")\n");
-                    if (inst.isRcCyclic()) sb.append("  call void @__jnative_rc_cyclic(i8* ").append(resultName).append(")\n");
+                            .append(sizeRef).append(", i32 ").append(elemSize).append(", i8** ").append(hold)
+                            .append(", i32 ").append(inst.isRcCyclic() ? 1 : 0).append(")\n");
                     break;
                 }
 
@@ -2631,6 +2631,7 @@ public class LlvmFunctionEmitter {
                 String esPtrI32 = newAux("esptr_i32");
                 sb.append("  ").append(esPtrI32).append(" = bitcast i8* ").append(esPtr)
                         .append(" to i32*\n");
+                if (inst.isContainerOwnedArray()) elemSize |= JNativeLayout.JAVA_ARR_FLAG_OWNED;
                 sb.append("  store i32 ").append(elemSize).append(", i32* ")
                         .append(esPtrI32).append("\n");
 
