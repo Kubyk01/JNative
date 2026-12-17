@@ -134,7 +134,7 @@ public class LifetimeAnalyzer {
 
     private List<AllocationSite> returnedAllocations(Function func, Map<AllocationSite, Value> siteToValue) {
         Type type = func.getReturnType();
-        if (type == null || !type.isReference()) return List.of();
+        if (type == null || !(type.isReference() || type.isArray())) return List.of();
 
         List<AllocationSite> returned = null;
         for (BasicBlock block : func.getBlocks()) {
@@ -145,7 +145,7 @@ public class LifetimeAnalyzer {
                 if (!func.getName().equals(site.getMethodName())) continue;
                 if (!(siteToValue.get(site) instanceof Temporary allocation)) continue;
                 Instruction def = allocation.getDefiningInstruction();
-                if (def == null || def.getOpcode() != Opcode.NEW) continue;
+                if (def == null || !LlvmUtil.isPointsToAllocation(def)) continue;
                 if (returned == null) returned = new ArrayList<>();
                 returned.add(site);
             }

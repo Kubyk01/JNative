@@ -339,7 +339,7 @@ public class IntraproceduralEscape {
         if (inst.getOperands().size() < 2) return;
         Value array = inst.getOperands().getFirst();
         Value result = inst.getResult();
-        if (result == null) return;
+        if (result == null || (result.getType() != null && result.getType().isPrimitive())) return;
 
         EscapeStatus arrayEsc = valueEscapeStatus(array);
         PointsToSet arrayPts  = aliasResult.getPointsTo(array);
@@ -363,7 +363,7 @@ public class IntraproceduralEscape {
         if (inst.getOperands().size() < 3) return;
         Value array = inst.getOperands().get(0);
         Value value = inst.getOperands().get(2);
-        if (value == null) return;
+        if (value == null || (value.getType() != null && value.getType().isPrimitive())) return;
 
         EscapeStatus arrayEsc = valueEscapeStatus(array);
         EscapeStatus valuePromoted = maxEscape(arrayEsc, storeFloor(array));

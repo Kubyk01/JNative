@@ -134,6 +134,7 @@ public class LlvmRuntime {
             declare i8* @__jnative_rc_new_array(i8*, i32, i32, i8**)
             declare void @__jnative_rc_stack_push(i8*, i8**)
             declare void @__jnative_rc_hold(i8**, i8*)
+            declare void @__jnative_rc_birth(i8**, i8*, i32)
             declare i8** @__jnative_rc_forward_enter()
             declare void @__jnative_rc_forward(i8**, i8*)
             declare void @__jnative_rc_thread_attach()

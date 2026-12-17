@@ -165,9 +165,30 @@ public class ScalarReplacer {
 
     private static boolean arrayUses(Function f, BasicBlock owner, Instruction alloc, int length,
                                      Type elem, List<Instruction> uses) {
+        Set<Value> aliases = new HashSet<>();
+        if (!localUses(f, owner, alloc, uses, aliases, "__destruct_array_")) return false;
+        for (Instruction i : uses) {
+            if (i.getOpcode() == Opcode.STATIC_CALL || i.getOpcode() == Opcode.STORE
+                    || i.getOpcode() == Opcode.LOAD) continue;
+            List<Value> ops = i.getOperands();
+            if (i.getOpcode() == Opcode.ARRAYLENGTH) {
+                if (i.getResult() == null || ops.size() != 1) return false;
+            } else {
+                if (ops.size() < 2 || !(ops.get(1) instanceof Constant index)
+                        || !(index.getValue() instanceof Integer n) || n < 0 || n >= length) return false;
+                if (i.getOpcode() == Opcode.ALOAD) {
+                    if (ops.size() != 2 || i.getResult() == null || i.getResult().getType() != elem) return false;
+                } else if (i.getOpcode() != Opcode.ASTORE || ops.size() != 3 || aliases.contains(ops.get(2))
+                        || ops.get(2).getType() != elem || i.getResult() != null) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean localUses(Function f, BasicBlock owner, Instruction alloc,
+                                     List<Instruction> uses, Set<Value> aliases, String destructor) {
         // Follow copies through JVM local slots only when all accesses to a
         // slot belong to this block and it has a single defining store.
-        Set<Value> aliases = new HashSet<>();
         Set<Integer> locals = new HashSet<>(), touched = new HashSet<>();
         for (Instruction i : owner.getInstructions()) {
             if (i == alloc) {
@@ -192,20 +213,11 @@ public class ScalarReplacer {
                 if (i.getResult() != null) aliases.add(i.getResult());
             } else if (i.getOpcode() == Opcode.STATIC_CALL) {
                 String target = extractCalleeName(i);
-                if (target == null || !target.startsWith("__destruct_array_")
+                if (target == null || !target.startsWith(destructor)
                         || ops.size() != 2 || !aliases.contains(ops.get(1)) || i.getResult() != null) return false;
             } else {
                 if (!aliases.contains(ops.getFirst())) return false;
-                if (i.getOpcode() == Opcode.ARRAYLENGTH) {
-                    if (i.getResult() == null || ops.size() != 1) return false;
-                } else {
-                    if (ops.size() < 2 || !(ops.get(1) instanceof Constant index)
-                            || !(index.getValue() instanceof Integer n) || n < 0 || n >= length) return false;
-                    if (i.getOpcode() == Opcode.ALOAD) {
-                        if (ops.size() != 2 || i.getResult() == null || i.getResult().getType() != elem) return false;
-                    } else if (i.getOpcode() != Opcode.ASTORE || ops.size() != 3 || aliases.contains(ops.get(2))
-                            || ops.get(2).getType() != elem || i.getResult() != null) return false;
-                }
+                for (int j = 1; j < ops.size(); j++) if (aliases.contains(ops.get(j))) return false;
             }
             uses.add(i);
         }
@@ -365,38 +377,25 @@ public class ScalarReplacer {
     // A site may have several SSA aliases or reach a join. Only eliminate a
     // concrete allocation when its entire use chain is known, in program order.
     private boolean replaceObject(Function func, BasicBlock owner, Instruction alloc) {
-        Value object = alloc.getResult();
         Map<String, Type> types = new HashMap<>();
         List<Instruction> uses = new ArrayList<>();
-        boolean seen = false;
-        for (BasicBlock block : func.getBlocks()) {
-            if (terminatorUses(block.getTerminator(), object)) return false;
-            for (Instruction inst : block.getInstructions()) {
-                if (inst == alloc) { seen = true; continue; }
-                List<Value> ops = inst.getOperands();
-                if (!ops.contains(object)) continue;
-                if (!seen || block != owner || inst.isRcStore() || inst.isRcWeak()) return false;
-                if (inst.getOpcode() == Opcode.STATIC_CALL) {
-                    String target = extractCalleeName(inst);
-                    if (target == null || !target.startsWith("__destruct_") || ops.size() != 2
-                            || ops.get(1) != object || inst.getResult() != null) return false;
-                } else {
-                    if (ops.getFirst() != object || ops.size() < 2) return false;
-                    String field = extractFieldName(inst);
-                    if (field == null || field.indexOf('.') < 1) return false;
-                    if (inst.getOpcode() == Opcode.PUT_FIELD && ops.size() == 3 && inst.getResult() == null) {
-                        Type type = ops.get(2).getType();
-                        if (!type.isPrimitive() || type.isVoid()) return false;
-                        Type previous = types.put(field, type);
-                        if (previous != null && previous != type) return false;
-                    } else if (inst.getOpcode() == Opcode.GET_FIELD && ops.size() == 2 && inst.getResult() != null) {
-                        if (types.get(field) != inst.getResult().getType()) return false;
-                    } else return false;
-                }
-                uses.add(inst);
-            }
+        if (!localUses(func, owner, alloc, uses, new HashSet<>(), "__destruct_")) return false;
+        for (Instruction inst : uses) {
+            if (inst.getOpcode() == Opcode.STATIC_CALL || inst.getOpcode() == Opcode.STORE
+                    || inst.getOpcode() == Opcode.LOAD) continue;
+            List<Value> ops = inst.getOperands();
+            if (ops.size() < 2) return false;
+            String field = extractFieldName(inst);
+            if (field == null || field.indexOf('.') < 1) return false;
+            if (inst.getOpcode() == Opcode.PUT_FIELD && ops.size() == 3 && inst.getResult() == null) {
+                Type type = ops.get(2).getType();
+                if (!type.isPrimitive() || type.isVoid()) return false;
+                Type previous = types.put(field, type);
+                if (previous != null && previous != type) return false;
+            } else if (inst.getOpcode() == Opcode.GET_FIELD && ops.size() == 2 && inst.getResult() != null) {
+                if (types.get(field) != inst.getResult().getType()) return false;
+            } else return false;
         }
-        if (!seen) return false;
         Map<String, Value> fields = new HashMap<>();
         for (Instruction inst : uses) {
             if (inst.getOpcode() == Opcode.PUT_FIELD) {

@@ -631,7 +631,9 @@ public class LlvmFunctionEmitter {
                 case PHI -> pendingPhiHolds.add(inst);
                 case CHECKCAST, CAST -> emitPlainHold(sb, inst, inst.getResult());
                 // The first hold already enqueues a zero-count allocation.
-                case NEW -> emitHold(sb, inst, inst.getResult());
+                case NEW -> {
+                    if (!heldInline.contains(inst)) emitHold(sb, inst, inst.getResult());
+                }
                 case INVOKEDYNAMIC -> {
                     if (!heldInline.contains(inst)) emitHold(sb, inst, inst.getResult());
                 }
@@ -2532,8 +2534,15 @@ public class LlvmFunctionEmitter {
                             .append(" to i8*\n");
                     emitHeapRefStore(sb, allocReg, vtablePtr, false);
                 }
-                if (inst.isRcCyclic()) {
-                    String mark = globalEmitter.hasCountHeader(className) ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
+                boolean counted = globalEmitter.hasCountHeader(className);
+                String birth = counted && vtableName != null ? holdPointer(sb, inst) : null;
+                if (birth != null) {
+                    sb.append("  call void @__jnative_rc_birth(i8** ").append(birth)
+                            .append(", i8* ").append(allocReg).append(", i32 ")
+                            .append(inst.isRcCyclic() ? 1 : 0).append(")\n");
+                    heldInline.add(inst);
+                } else if (inst.isRcCyclic()) {
+                    String mark = counted ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
                     sb.append("  call void @").append(mark).append("(i8* ").append(allocReg).append(")\n");
                 }
                 break;

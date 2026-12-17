@@ -1569,11 +1569,17 @@ final class RefCountPlanner {
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() != null) functions.add(f);
         }
-        for (Function f : functions) {
+        Map<String, List<Function>> waiting = new HashMap<>();
+        ArrayDeque<Function> pending = new ArrayDeque<>(functions);
+        while (!pending.isEmpty()) {
+            Function f = pending.removeFirst();
             if (f.getBlocks().size() != 1 || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
                     || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) continue;
-            int parameter = returnedParameter(f, ret.getValue());
-            if (parameter >= 0) returnedParameters.put(f.getName(), parameter);
+            int parameter = returnedParameter(f, ret.getValue(), waiting);
+            if (parameter < 0) continue;
+            returnedParameters.put(f.getName(), parameter);
+            List<Function> callers = waiting.remove(f.getName());
+            if (callers != null) pending.addAll(callers);
         }
         List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
@@ -1606,7 +1612,7 @@ final class RefCountPlanner {
     // Trace backwards through one straight-line method. A LOAD sees the
     // most recent STORE, or the entry parameter if the slot was untouched.
     // Slot numbers and call argument ordinals differ after long/double.
-    private static int returnedParameter(Function f, Value returned) {
+    private int returnedParameter(Function f, Value returned, Map<String, List<Function>> waiting) {
         if (!isReference(returned)) return -1;
         int slot = -1;
         List<Instruction> instructions = f.getEntryBlock().getInstructions();
@@ -1616,12 +1622,29 @@ final class RefCountPlanner {
                 if (inst.getOpcode() != Opcode.STORE || inst.getLocalIndex() != slot) continue;
                 slot = -1;
             } else if (inst.getResult() != returned) continue;
+            if (inst.getOpcode() == Opcode.STATIC_CALL) {
+                // Follow exact forwarding calls only. Recursive chains without
+                // a proven identity return never acquire a summary.
+                Value argument = borrowedArgument(inst);
+                if (argument == null) {
+                    String raw = LlvmUtil.extractCalleeName(inst);
+                    if (raw != null && raw.contains(".")) {
+                        String name = LlvmRuntime.mangleCallable(raw);
+                        if (!returnedParameters.containsKey(name) && module.getFunction(name) != null)
+                            waiting.computeIfAbsent(name, unused -> new ArrayList<>()).add(f);
+                    }
+                    return -1;
+                }
+                returned = argument;
+                continue;
+            }
             if (inst.getOpcode() == Opcode.LOAD) {
                 slot = inst.getLocalIndex();
                 if (slot < 0) return -1;
                 continue;
             }
-            if ((inst.getOpcode() != Opcode.STORE && inst.getOpcode() != Opcode.CHECKCAST)
+            if ((inst.getOpcode() != Opcode.STORE && inst.getOpcode() != Opcode.CHECKCAST
+                    && inst.getOpcode() != Opcode.CAST)
                     || inst.getOperands().isEmpty()) return -1;
             returned = inst.getOperands().getFirst();
             if (!isReference(returned)) return -1;
@@ -1877,7 +1900,37 @@ final class RefCountPlanner {
                 }
             }
         }
-        return windows.keySet();
+        Set<Instruction> borrowed = Collections.newSetFromMap(new IdentityHashMap<>());
+        borrowed.addAll(windows.keySet());
+        // A dedicated LOAD hold remains valid for this execution of the
+        // block. Keep roots at joins, back edges and exception boundaries.
+        if (f.getBlocks().size() > 1 && (f.getTryCatchRanges() == null || f.getTryCatchRanges().isEmpty())) {
+            Set<Integer> protectedSlots = new HashSet<>();
+            for (BasicBlock block : f.getBlocks()) {
+                protectedSlots.clear();
+                for (Instruction inst : block.getInstructions()) {
+                    int slot = inst.getLocalIndex();
+                    if (slot < 0) continue;
+                    if (inst.getOpcode() != Opcode.LOAD) {
+                        protectedSlots.remove(slot);
+                        continue;
+                    }
+                    Value result = inst.getResult();
+                    if (!(result instanceof Temporary) || !isReference(result) || inst.isRcWeak()
+                            || inst.isRcManagedArray() || !maybeCounted(result)) continue;
+                    if (protectedSlots.add(slot)) continue;
+                    boolean local = true;
+                    for (Use use : uses.getOrDefault(result, List.of())) {
+                        if (use.block() != block || use.inst() == null || use.inst().getOpcode() == Opcode.PHI) {
+                            local = false;
+                            break;
+                        }
+                    }
+                    if (local) borrowed.add(inst);
+                }
+            }
+        }
+        return borrowed;
     }
 
     private static Value terminatorValue(Terminator t) {
