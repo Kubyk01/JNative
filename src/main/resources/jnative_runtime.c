@@ -2726,9 +2726,22 @@ static JnWeakNode* jn_weak[JN_WEAK_BUCKETS];
 #define JN_WEAK_STRIPES 256
 static jn_mutex_t jn_weak_locks[JN_WEAK_STRIPES] = { [0 ... JN_WEAK_STRIPES - 1] = JN_MUTEX_INITIALIZER };
 
+static inline void jn_spin_pause(unsigned attempt) {
+    if (attempt < 32) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+        return;
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+        return;
+#endif
+    }
+    jn_yield();
+}
+
 static void jn_spin_lock(int* lock) {
     while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) jn_yield();
+        for (unsigned i = 0; __atomic_load_n(lock, __ATOMIC_RELAXED); i++) jn_spin_pause(i);
     }
 }
 
@@ -3736,15 +3749,21 @@ static void* jn_reaper_helper_main(void* unused) {
             pthread_cond_wait(&jn_reaper_assist, &jn_hold_list_lock);
         int stop = jn_reaper_stop;
         seen = jn_reaper_round;
+        int join = !stop && jn_recon_open();
+        if (join) jn_recon_workers++;
         jn_mutex_unlock(&jn_hold_list_lock);
         if (stop) break;
+        if (!join) continue;
         if (jn_hold_self) jn_leave_native(jn_hold_self);
-        while (jn_recon_open()) jn_recon_help();
+        // Keep one reservation for the whole sealed batch, including TLS handoff.
+        size_t kept = 0;
+        while (jn_recon_open()) kept += jn_recon_drain();
         jn_arb_forget_flush();
         jn_arb_free_retired();
         jn_arb_slow_flush();
         jn_zct_handoff(1);
         if (jn_hold_self) jn_enter_native(jn_hold_self);
+        jn_recon_leave(kept);
     }
     __jnative_rc_thread_exit();
     return NULL;
@@ -3940,10 +3959,27 @@ static void jn_recon_step(JnHoldThread* self) {
 static void jn_idle_reconcile(void) {
 #if defined(__linux__) || defined(_WIN32)
     static uint64_t previous;
+    static size_t last_batch;
+    static unsigned delay, remaining;
     uint64_t epoch = __atomic_load_n(&jn_epoch, __ATOMIC_ACQUIRE);
-    if (epoch == previous && (__atomic_load_n(&jn_orphans_n, __ATOMIC_ACQUIRE)
-            || __atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE))) {
+    size_t pending = __atomic_load_n(&jn_orphans_n, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE)) {
+        // Never delay an in-flight snapshot.
         jn_recon_step(NULL);
+    } else if (!__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) {
+        if (!pending || pending != last_batch || pending >= JN_ZCT_BATCH) {
+            delay = remaining = 0;
+        }
+        if (epoch == previous && pending) {
+            if (remaining) --remaining;
+            else {
+                jn_recon_step(NULL);
+                // Root changes need no allocation, so periodically retry even a stable queue.
+                if (pending == last_batch && delay < 8) delay = delay ? delay * 2 : 1;
+                remaining = delay;
+                last_batch = pending;
+            }
+        }
     }
     previous = epoch;
 #endif
@@ -4277,11 +4313,12 @@ void __jnative_rc_forward(void** frame, void* ret) {
     jn_safepoint_ack(t);
 }
 
-void __jnative_rc_frame_exit(void** holds, int32_t n, void* ret) {
-    (void)n;
+static inline void jn_frame_return(void** holds, void* ret, int born) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL) return;
-    jn_hold_set(&t->ret, ret);
+    // Birth already queued the allocation. Transfer the root before popping its frame.
+    if (born) jn_hold_assign(&t->ret, ret);
+    else jn_hold_set(&t->ret, ret);
     int keep = jn_hold_frame_n;
     JnHoldFrame* top = keep ? &jn_hold_frames[keep - 1] : NULL;
     if (top && top->holds == holds && !top->drops && !top->pinned) {
@@ -4294,6 +4331,15 @@ void __jnative_rc_frame_exit(void** holds, int32_t n, void* ret) {
         jn_hold_pin(&jn_hold_frames[jn_hold_frame_n - 1], ret);
     }
     jn_safepoint_ack(t);
+}
+
+void __jnative_rc_frame_exit(void** holds, int32_t n, void* ret) {
+    (void)n;
+    jn_frame_return(holds, ret, 0);
+}
+
+void __jnative_rc_return_born(void** holds, void* ret) {
+    jn_frame_return(holds, ret, 1);
 }
 
 void __jnative_native_born(void* obj) {
@@ -4656,6 +4702,8 @@ JN_LINE(jn_mutex_t, jn_arb_write_lock, JN_MUTEX_INITIALIZER);
 JN_LINE(jn_mutex_t, jn_arb_gate_lock, JN_MUTEX_INITIALIZER);
 #define jn_arb_gate_lock (jn_arb_gate_lock_line.v)
 static jn_cond_t        jn_arb_gate_cond = JN_COND_INITIALIZER;
+static jn_cond_t        jn_arb_reader_done = JN_COND_INITIALIZER;
+static int              jn_arb_wait_slot = -1;
 JN_LINE(int, jn_arb_gate_waiters, 0);
 #define jn_arb_gate_waiters (jn_arb_gate_waiters_line.v)
 JN_LINE(int, jn_arb_slow_busy, 0);
@@ -4726,6 +4774,15 @@ void __jnative_rc_conservative(void* p) {
         __atomic_or_fetch(r.word, JN_RC_CYCLIC, __ATOMIC_SEQ_CST);
 }
 
+static inline void jn_arb_drop_reader(JnArbReaders* r) {
+    if (__atomic_sub_fetch(&r->n, 1, __ATOMIC_SEQ_CST) == 0
+            && __atomic_load_n(&jn_arb_wait_slot, __ATOMIC_SEQ_CST) == jn_arb_slot) {
+        jn_mutex_lock(&jn_arb_gate_lock);
+        pthread_cond_signal(&jn_arb_reader_done);
+        jn_mutex_unlock(&jn_arb_gate_lock);
+    }
+}
+
 static void jn_arb_read_enter(void) {
     if (jn_arb_writing) return;
     if (jn_arb_read_depth++ > 0) return;
@@ -4734,7 +4791,7 @@ static void jn_arb_read_enter(void) {
     for (;;) {
         __atomic_add_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) return;
-        __atomic_sub_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
+        jn_arb_drop_reader(r);
         if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) continue;
         jn_mutex_lock(&jn_arb_gate_lock);
         if (jn_stats_on) __atomic_add_fetch(&jn_stat_arb_waits, 1, __ATOMIC_RELAXED);
@@ -4747,7 +4804,7 @@ static void jn_arb_read_enter(void) {
 
 static int jn_arb_read_leave(void) {
     if (jn_arb_writing || --jn_arb_read_depth > 0) return 0;
-    __atomic_sub_fetch(&jn_arb_readers[jn_arb_slot].n, 1, __ATOMIC_SEQ_CST);
+    jn_arb_drop_reader(&jn_arb_readers[jn_arb_slot]);
     return 1;
 }
 
@@ -4761,7 +4818,20 @@ static void jn_arb_write_enter(void) {
     jn_mutex_lock(&jn_arb_write_lock);
     __atomic_store_n(&jn_arb_writer, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < JN_ARB_READER_SLOTS; i++) {
-        while (__atomic_load_n(&jn_arb_readers[i].n, __ATOMIC_SEQ_CST) != 0) jn_yield();
+        for (unsigned spin = 0; __atomic_load_n(&jn_arb_readers[i].n, __ATOMIC_SEQ_CST); spin++) {
+            if (spin < 32) {
+                jn_spin_pause(spin);
+                continue;
+            }
+            // Only one writer can wait. Publish the slot before rechecking the reader count.
+            jn_mutex_lock(&jn_arb_gate_lock);
+            __atomic_store_n(&jn_arb_wait_slot, i, __ATOMIC_SEQ_CST);
+            while (__atomic_load_n(&jn_arb_readers[i].n, __ATOMIC_SEQ_CST))
+                pthread_cond_wait(&jn_arb_reader_done, &jn_arb_gate_lock);
+            __atomic_store_n(&jn_arb_wait_slot, -1, __ATOMIC_SEQ_CST);
+            jn_mutex_unlock(&jn_arb_gate_lock);
+            break;
+        }
     }
     jn_arb_writing = 1;
 }
@@ -4779,7 +4849,7 @@ static void jn_arb_write_exit(void) {
 
 static void jn_arb_node_lock(JnArbNode* n) {
     while (__atomic_exchange_n(&n->lock, (uint8_t)1, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&n->lock, __ATOMIC_RELAXED)) jn_yield();
+        for (unsigned i = 0; __atomic_load_n(&n->lock, __ATOMIC_RELAXED); i++) jn_spin_pause(i);
     }
 }
 
@@ -5701,7 +5771,7 @@ static void jn_arb_reclaim_unmapped(void) {
                 jn_arb_write_exit();
                 return;
             }
-            jn_yield();
+            jn_spin_pause(spins);
         }
     }
     jn_arb_free_retired_locked();

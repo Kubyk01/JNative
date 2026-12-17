@@ -5333,15 +5333,22 @@ public class LlvmGlobalEmitter {
 
         StringBuilder sb = new StringBuilder();
         sb.append("define i8* @").append(adaptorName).append("(i8** %args) {\n");
+        String vtableName = getVtableName(className);
+        boolean counted = vtableName != null && hasCountHeader(className);
+        if (counted) sb.append("  %root = call i8** @__jnative_rc_frame_enter(i32 1)\n");
         sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
 
-        String vtableName = getVtableName(className);
         if (vtableName != null) {
             sb.append("  %vtable_int = ptrtoint %JNativeVTable* ").append(vtableName).append(" to i64\n");
             sb.append("  %vtable_shr = lshr i64 %vtable_int, ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
             sb.append("  %vtable_ref = trunc i64 %vtable_shr to i32\n");
             sb.append("  %vtable_slot = bitcast i8* %obj to i32*\n");
             sb.append("  store i32 %vtable_ref, i32* %vtable_slot\n");
+        }
+        if (counted) {
+            boolean cyclic = module.getRefCountPlan().getCyclicClasses().contains(className);
+            sb.append("  call void @__jnative_rc_birth(i8** %root, i8* %obj, i32 ")
+                .append(cyclic ? 1 : 0).append(")\n");
         }
 
         List<String> argLoads = new ArrayList<>();
@@ -5383,6 +5390,7 @@ public class LlvmGlobalEmitter {
         }
         sb.append("  call void @").append(origFuncName)
             .append("(").append(argsCsv).append(")\n");
+        if (counted) sb.append("  call void @__jnative_rc_return_born(i8** %root, i8* %obj)\n");
         sb.append("  ret i8* %obj\n");
         sb.append("}\n\n");
         return sb.toString();

@@ -814,6 +814,14 @@ public class LlvmFunctionEmitter {
         String ret = "null";
         if (retVal != null && retVal.getType() != null && (retVal.getType().isReference() || retVal.getType().isArray())) {
             ret = castValueToType(sb, getLlvmValue(sb, retVal), retVal.getType(), Type.reference("java/lang/Object"));
+            if (retVal instanceof Temporary tmp && tmp.getDefiningInstruction() != null) {
+                Instruction def = tmp.getDefiningInstruction();
+                if (def.getResult() == tmp && def.getRcHold() >= 0
+                        && ((def.getOpcode() == Opcode.NEW && heldInline.contains(def))
+                        || (def.getOpcode() == Opcode.NEW_ARRAY && def.isRcManagedArray()))) {
+                    return "  call void @__jnative_rc_return_born(i8** %jn_holds, i8* " + ret + ")\n";
+                }
+            }
         }
         return "  call void @__jnative_rc_frame_exit(i8** %jn_holds, i32 " + rcHoldCount + ", i8* " + ret + ")\n";
     }
@@ -3646,7 +3654,10 @@ public class LlvmFunctionEmitter {
                 .append(" = bitcast %JNativeVTable* ").append(vtableName)
                 .append(" to i8*\n");
 
-        boolean singleton = captured.isEmpty() && capturedTypes.isEmpty() && globalEmitter.countsLambdaCaptures();
+        boolean countCaptures = globalEmitter.countsLambdaCaptures();
+        boolean singleton = captured.isEmpty() && capturedTypes.isEmpty() && countCaptures;
+        String birthSlot = holdPointer(sb, inst);
+        boolean publish = countCaptures && !singleton && birthSlot != null;
         if (singleton) {
             sb.append("  ").append(alloc).append(" = call i8* @__jnative_stateless_lambda(i8* ")
                     .append(vtablePtr).append(", i64 ").append(sizeReg).append(")\n");
@@ -3654,8 +3665,8 @@ public class LlvmFunctionEmitter {
             sb.append("  ").append(alloc).append(" = call i8* @__jnative_obj_alloc(i64 ")
                     .append(sizeReg).append(")\n");
             emitHeapRefStore(sb, alloc, vtablePtr, false);
-            if (inst.isRcCyclic()) {
-                String mark = globalEmitter.countsLambdaCaptures() ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
+            if (!publish && inst.isRcCyclic()) {
+                String mark = countCaptures ? "__jnative_rc_cyclic_object" : "__jnative_rc_cyclic";
                 sb.append("  call void @").append(mark).append("(i8* ").append(alloc).append(")\n");
             }
         }
@@ -3665,15 +3676,17 @@ public class LlvmFunctionEmitter {
 
         // Register the newborn before the first capture creates an ownership
         // graph node. Once that node exists jn_zct_note treats it as tracked.
-        String birthSlot = holdPointer(sb, inst);
-        if (birthSlot != null) {
+        if (publish) {
+            sb.append("  call void @__jnative_rc_birth(i8** ").append(birthSlot)
+                    .append(", i8* ").append(alloc).append(", i32 ").append(inst.isRcCyclic() ? 1 : 0).append(")\n");
+            heldInline.add(inst);
+        } else if (birthSlot != null) {
             sb.append("  call void @__jnative_rc_hold(i8** ").append(birthSlot)
                     .append(", i8* ").append(alloc).append(")\n");
             heldInline.add(inst);
         }
 
         int[] offsets = LlvmGlobalEmitter.lambdaCaptureOffsets(capturedTypes);
-        boolean countCaptures = globalEmitter.countsLambdaCaptures();
         for (int i = 0; i < captured.size(); i++) {
             Value cap = captured.get(i);
             String fieldLlvm = LlvmTypeMapper.toLlvmType(cap.getType());

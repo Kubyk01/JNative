@@ -10,7 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
-#include <execinfo.h>
+#include <unwind.h>
 #endif
 
 /* =========================================================================
@@ -259,198 +259,32 @@ static struct ReflectionClass* class_for_active_clinit(void) {
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__unix__) || defined(__unix)
 
+typedef struct {
+    unsigned depth;
+    struct ReflectionClass* caller;
+} JnCallerWalk;
+
+static _Unwind_Reason_Code jn_caller_frame(struct _Unwind_Context* ctx, void* data) {
+    JnCallerWalk* walk = data;
+    if (walk->depth++ >= JNATIVE_MAX_FRAMES) return _URC_END_OF_STACK;
+    const char* sym = NULL;
+    struct ReflectionClass* cls = NULL;
+    if (!__jnative_function_at_address(_Unwind_GetIP(ctx), &sym, &cls)
+            || !is_java_frame_symbol(sym)) return _URC_NO_REASON;
+    // A wrapper can represent different active initializers at the same address.
+    if (has_prefix(sym, JNATIVE_LAZY_CLINIT_PREFIX)) cls = class_for_active_clinit();
+    else if (is_service_frame_symbol(sym)) return _URC_NO_REASON;
+    else if (!cls) cls = class_for_symbol(sym);
+    if (!cls) return _URC_NO_REASON;
+    walk->caller = cls;
+    return _URC_END_OF_STACK;
+}
+
 __attribute__((noinline))
 static struct ReflectionClass* find_first_java_caller(void) {
-    void* frames[JNATIVE_MAX_FRAMES];
-    int n = backtrace(frames, JNATIVE_MAX_FRAMES);
-
-    /*
-     * Walk every frame from the top down and return the first Java frame
-     * that is not a service frame. The rule is independent of how many
-     * frames the backend has inlined:
-     *
-     *   - non-Java frames are transparent;
-     *   - lazy-<clinit> wrapper frames are resolved through the
-     *     thread-local <clinit> identity stack: if a body is active on
-     *     this thread, its class is the answer, regardless of whether
-     *     the body's frame is still present;
-     *   - service frames (reflect adaptors, @CallerSensitive methods,
-     *     the C shim) are transparent;
-     *   - the first remaining Java frame is the answer.
-     *
-     * This matches HotSpot's vframe walk, which skips every method that
-     * carries the JVM-internal is_caller_sensitive flag and every
-     * non-Java frame, and returns the class of the first frame that
-     * survives. It is the reason the result is correct even when LLVM
-     * has inlined the shim into a @CallerSensitive method and that
-     * method into its caller: the walk does not depend on how many
-     * frames are present, only on which frames are service frames.
-     */
-    for (int i = 0; i < n; i++) {
-        const char* sym = NULL;
-        struct ReflectionClass* entry_cls = NULL;
-
-        if (!__jnative_function_at_address((uintptr_t)frames[i],
-                                           &sym, &entry_cls)) {
-            /*
-             * ------------------------------------------------------------------
-             * Address outside @jnative_function_index. Skip without dladdr.
-             * ------------------------------------------------------------------
-             *
-             * Why this is correct, and why dladdr is both unnecessary and
-             * catastrophically expensive here:
-             *
-             * 1. Cost of dladdr on this image.
-             *
-             *    dladdr() in glibc has no reverse index into .dynsym; it
-             *    performs a LINEAR scan of every exported FUNC symbol on
-             *    every call. On the image that motivated this code the
-             *    executable exports ~48 000 FUNC symbols (one per reachable
-             *    Java method plus every __jnative_* helper), so a single
-             *    dladdr call costs on the order of 9 million instructions
-             *    and takes ~2.5 ms. Twenty-four getCallerClass calls during
-             *    <clinit> processing produce 72 dladdr calls, i.e. ~185 ms
-             *    of the 345 ms total runtime — 54 % of the whole program,
-             *    spent inside _dl_addr. The profiler attributes 47 % of all
-             *    samples to this one glibc function.
-             *
-             * 2. What dladdr could have found that the index misses.
-             *
-             *    - __jnative_fn_* symbols: C implementations of Java native
-             *      methods. They are registered in the module as Function
-             *      objects WITHOUT an entry block (see
-             *      BytecodeToIr.translateMethod, the `isNative()` branch),
-             *      and both generateFunctionIndex() and
-             *      generateSymbolClassMap() filter on
-             *      `getEntryBlock() != null`. So:
-             *          - __jnative_function_at_address() cannot return them;
-             *          - class_for_symbol() has no entry for them;
-             *          - is_caller_sensitive_symbol() has no entry for them.
-             *      A __jnative_fn_* frame therefore falls through the loop
-             *      and produces no answer, with or without dladdr.
-             *
-             *    - __jnative_override_* symbols and their aliases: same
-             *      situation. registerOverrides() installs a body-less
-             *      Function; the alias registered via
-             *      Module.registerAlias() resolves to that same Function,
-             *      whose getEntryBlock() is null. Not in the index, not in
-             *      the symbol-class map. Transparent either way.
-             *
-             *    - __reflect_adaptor_* trampolines emitted by
-             *      emitAdaptorForMethod / emitAdaptorForConstructor: they
-             *      are written as raw IR text, not as Module Functions, so
-             *      they are not in the index. But their symbol prefix does
-             *      not match either `fn_` or `__jnative_fn_`, so
-             *      is_java_frame_symbol() rejects them on the first test.
-             *      Transparent either way.
-             *
-             *    - Runtime helpers, backtrace(), libc, ld, and this
-             *      function's own frame: not Java frames by construction.
-             *
-             * 3. The invariant that makes the skip unconditional.
-             *
-             *    Every Java bytecode-translated method (`fn_*`) has an
-             *    entry block, hence is in @jnative_function_index, hence is
-             *    resolved by __jnative_function_at_address() above. If the
-             *    lookup fails, the frame is NOT a `fn_*` method. The only
-             *    other Java-shaped frames are `__jnative_fn_*` and
-             *    `__jnative_override_*`, both of which are transparent to
-             *    the walk (item 2). Therefore skipping every non-indexed
-             *    frame is observationally equivalent to running dladdr on
-             *    it and acting on the result.
-             *
-             *    Two future changes would invalidate this invariant and
-             *    must therefore also update this comment:
-             *
-             *      (a) Adding body-less native Functions to
-             *          @jnative_function_index or @jnative_symbol_class_map.
-             *          If a __jnative_fn_* symbol gains a class entry, the
-             *          walk will then need to identify it, and this
-             *          unconditional continue will silently drop it.
-             *
-             *      (b) Removing the hasFunctionIndexSignature() exclusion
-             *          for fn_java_security_Provider_checkInitialized___V.
-             *          That function's emitted body has a signature that
-             *          does not match its IR declaration, which is why it
-             *          is currently omitted from the index. Until it is
-             *          fixed, a stack frame that lands on its symbol is
-             *          (harmlessly) treated as non-Java.
-             *
-             * 4. Cross-check with the profiling report.
-             *
-             *    The report's recommendation #1 is precisely this change:
-             *
-             *        "is_java_frame_symbol() accepts only symbols with the
-             *         prefix 'fn_' / '__jnative_fn_', and all generated Java
-             *         functions are already in
-             *         __jnative_function_at_address(). For the remaining
-             *         frames dladdr only leads to `continue` (foreign frame
-             *         == transparent). I.e. replacing the block with an
-             *         unconditional `continue;` produces the same result
-             *         and removes ~54 % of the time."
-             *
-             *    The measurement that backs it: 72 dladdr calls, 184.55 ms
-             *    total, ~2.56 ms per call, on a 344.9 ms end-to-end run.
-             */
-            continue;
-        }
-
-        if (!is_java_frame_symbol(sym)) continue;
-
-        /*
-         * Lazy-<clinit> guard wrapper. The wrapper's frame is on the
-         * stack only because the initializer body is (or was, before
-         * tail-call optimization) on the current dynamic extent of this
-         * thread. The identity stack records exactly that relationship,
-         * so the wrapper maps to whatever class the runtime reported as
-         * "currently initializing" when it granted this thread the right
-         * to run the body.
-         *
-         * If the stack is empty or the recorded class cannot be resolved,
-         * the wrapper is skipped and the walk continues. That preserves
-         * the pre-existing behaviour for the pathological case where a
-         * wrapper is on the stack outside any active initialization
-         * (which should be impossible, but the walk must not crash on
-         * it).
-         */
-        if (has_prefix(sym, JNATIVE_LAZY_CLINIT_PREFIX)) {
-            struct ReflectionClass* cls = class_for_active_clinit();
-            if (cls != NULL) return cls;
-            continue;
-        }
-
-        if (is_service_frame_symbol(sym)) continue;
-
-        /* Fast path: the emitter recorded the owning class directly in
-         * the function index, so no second lookup by symbol name is
-         * required for the common case of a Java method frame. */
-        if (entry_cls != NULL) return entry_cls;
-
-        struct ReflectionClass* cls = class_for_symbol(sym);
-        if (cls != NULL) return cls;
-
-        /*
-         * The frame is a genuine Java frame that is not a service
-         * symbol, but its symbol is not in @jnative_symbol_class_map.
-         * That happens for synthetic functions the emitter does not
-         * register against any class: the reflection adaptors that this
-         * walk filters above, the lambdas produced by
-         * generateLambdaAdaptors(), the JSR/RET blockaddress shims, and
-         * any function whose owning class was not part of the emitted
-         * symbol table.
-         *
-         * Such a frame cannot be the answer to getCallerClass(): the
-         * Java-level caller is always a real method with a real owning
-         * class, and the JDK never consults getCallerClass from a
-         * synthetic frame. Returning NULL here — as the previous
-         * revision did — would break the contract for the class that
-         * follows: callers such as ClassLoader.registerAsParallelCapable
-         * expect a non-null Class and would NPE on the subclass test.
-         * Continuing the walk lets the next frame answer instead, which
-         * is what HotSpot's own vframe walk does.
-         */
-    }
-    return NULL;
+    JnCallerWalk walk = {0};
+    _Unwind_Backtrace(jn_caller_frame, &walk);
+    return walk.caller;
 }
 
 #elif defined(_WIN32)

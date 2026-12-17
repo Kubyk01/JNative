@@ -1,5 +1,6 @@
 package io.github.kubyk01.application.service.optimizer;
 
+import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.runtime.JNativeProxySupport;
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
@@ -135,6 +136,14 @@ final class RefCountPlanner {
         freed.andNot(captured);
         Set<String> uncovered = leakingClasses(freed, n);
         Set<String> leaking = uncovered.isEmpty() ? uncovered : ownObjectFields(freed, returned, uncovered, n);
+        // Generated proxy constructors are called by reflection without a bytecode NEW.
+        Set<String> proxies = new HashSet<>();
+        for (String cls : resolver.getAllClasses()) {
+            if (cls.contains(JNativeProxySupport.MARKER)
+                    && "java/lang/reflect/Proxy".equals(superOf(cls))) proxies.add(cls);
+        }
+        leaking.addAll(proxies);
+        plan.getCyclicClasses().addAll(proxies);
         plan.getCountedClasses().addAll(leaking);
         plan.getCountDeclarers().addAll(leaking);
         List<CountedSites> countedParts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
@@ -176,7 +185,7 @@ final class RefCountPlanner {
             }
             if (part.managesArrays()) managesArrays = true;
         }
-        if (counted.isEmpty()) {
+        if (counted.isEmpty() && proxies.isEmpty()) {
             module.setRefCountPlan(plan);
             return;
         }
@@ -185,6 +194,8 @@ final class RefCountPlanner {
         inferBackEdges();
         plan.getCyclicClasses().addAll(fieldGraphCyclicClasses());
         BitSet cyclic = conservativeCyclicSites(n);
+        // Interface stores can hide the concrete callback even in nonempty field cells.
+        plan.getCyclicClasses().addAll(closureFields.keySet());
         // A site cycle through a capture can be invisible in the class-only graph.
         for (int id = cyclic.nextSetBit(0); id >= 0; id = cyclic.nextSetBit(id + 1)) {
             Type type = AllocationSite.byId(id).getType();
@@ -193,6 +204,9 @@ final class RefCountPlanner {
             }
         }
         plan.getCyclicClasses().removeIf(this::hasAcyclicLayout);
+        for (String cls : leaking) {
+            if (finalAcyclicType(cls)) acyclicCaptures.add(cls);
+        }
         for (int id = 0; id < n; id++) {
             Type type = AllocationSite.byId(id).getType();
             if (type != null && type.isArray()) {
@@ -294,6 +308,8 @@ final class RefCountPlanner {
     }
 
     private final Set<String> acyclicArrays = new HashSet<>();
+    private final Set<String> acyclicCaptures = new HashSet<>();
+    private final Set<String> staticRoots = new HashSet<>();
     private final Map<String, Boolean> acyclicLayouts = new HashMap<>();
 
     private boolean finalAcyclicType(String cls) {
@@ -879,6 +895,9 @@ final class RefCountPlanner {
         }
         int total = seen.size();
         seen.removeAll(cyclicKeys);
+        for (List<FieldNode> callbacks : closureFields.values()) {
+            for (FieldNode field : callbacks) seen.remove(field.getOwner() + "." + field.getName());
+        }
         int afterCyclic = seen.size();
         seen.removeAll(plan.getWeakFields());
         int afterWeak = seen.size();
@@ -1102,7 +1121,7 @@ final class RefCountPlanner {
 
     private boolean addSiteTargets(PointsToGraph graph, Map<Integer, List<Value>> captures, PointsToSet pts,
                                    Map<String, Integer> index, BitSet out, BitSet visited) {
-        if (pts == null || pts.containsUnknown()) return false;
+        if (unknownContents(pts)) return false;
         for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
             int id = pts.id(c);
             Type t = AllocationSite.byId(id).getType();
@@ -1605,6 +1624,7 @@ final class RefCountPlanner {
             if (callers != null) pending.addAll(callers);
         }
         List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
+        collectStaticRoots(functions);
         writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
         List<int[]> counts = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStores);
         int marked = 0;
@@ -1616,6 +1636,44 @@ final class RefCountPlanner {
             if (c[2] > 0) pinned.add(functions.get(i));
         }
         return marked;
+    }
+
+    // Keep the counted static store. Only its direct value is rooted for the class lifetime.
+    private void collectStaticRoots(List<Function> functions) {
+        staticRoots.clear();
+        Set<String> excluded = new HashSet<>();
+        if (reflectInfo != null) excluded.addAll(reflectInfo.staticFieldKeys(resolver::getField));
+        Set<String> written = new HashSet<>();
+        VarHandleTargetResolver handles = new VarHandleTargetResolver(resolver);
+        for (Function f : functions) {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.isPolymorphicSignature()) {
+                        VarHandleTargetResolver.Target target = handles.resolveCallSite(inst);
+                        if (target != null && target.kind() == VarHandleTargetResolver.Kind.STATIC_FIELD)
+                            excluded.add(target.owner() + "." + target.fieldName());
+                    }
+                    if (inst.getOpcode() != Opcode.PUT_STATIC) continue;
+                    String key = extractFieldName(inst);
+                    if (key == null) continue;
+                    if (!written.add(key) || !inst.isRcStore()) {
+                        excluded.add(key);
+                        continue;
+                    }
+                    int dot = key.lastIndexOf('.');
+                    if (dot <= 0) continue;
+                    String owner = key.substring(0, dot);
+                    if (owner.equals("java/lang/System") || !owner.equals(f.getOwnerClass())
+                            || !f.getName().equals(LlvmRuntime.mangleMethod(owner, "<clinit>", "()V"))
+                            || !forwardOnly(f)) continue;
+                    FieldNode field = resolver.getField(owner, key.substring(dot + 1));
+                    int flags = Opcodes.ACC_STATIC | Opcodes.ACC_FINAL;
+                    if (field != null && owner.equals(field.getOwner())
+                            && (field.getAccess() & (flags | Opcodes.ACC_VOLATILE)) == flags) staticRoots.add(key);
+                }
+            }
+        }
+        staticRoots.removeAll(excluded);
     }
 
     private int[] markFunctionStoreFlags(Function f) {
@@ -1725,6 +1783,11 @@ final class RefCountPlanner {
             }
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
+                if (inst.getOpcode() == Opcode.GET_STATIC && isReference(res) && !inst.isRcWeak()
+                        && !inst.isRcManagedArray() && staticRoots.contains(extractFieldName(inst))) {
+                    if (singleVisit) rooted.add(res);
+                    continue;
+                }
                 if (borrowed.contains(inst)) {
                     // A final field of an already protected object remains
                     // borrowed through local copies and reference casts. A
@@ -2218,6 +2281,13 @@ final class RefCountPlanner {
         // Even a published closure cannot close a cycle through primitives.
         boolean hasReferences = false;
         for (Value capture : lambdaCaptures(inst)) {
+            if (capture instanceof Constant c && c.getValue() == null) continue;
+            if (capture != null && capture.getType() != null) {
+                Type type = capture.getType();
+                if (type.isNull() || (type.isArray() && type.getElementType() != null
+                        && type.getElementType().isPrimitive())) continue;
+                if (type.isReference() && acyclicCaptures.contains(type.getClassName())) continue;
+            }
             if (capture == null || capture.getType() == null || isReference(capture)) {
                 hasReferences = true;
                 break;
@@ -2296,6 +2366,18 @@ final class RefCountPlanner {
                     if (!mark) {
                         for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                             if (cyclic.get(pts.id(c))) {
+                                mark = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!mark && op == Opcode.NEW && !inst.getOperands().isEmpty()
+                            && inst.getOperands().getFirst() instanceof Constant owner
+                            && owner.getValue() instanceof String name && closureFields.containsKey(name)) {
+                        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                            int id = pts.id(c);
+                            if (stored.get(id) || returned.get(id) || captured.get(id)
+                                    || escape.getSiteStatus(AllocationSite.byId(id)) != EscapeStatus.STACK) {
                                 mark = true;
                                 break;
                             }
