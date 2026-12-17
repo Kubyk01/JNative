@@ -18,6 +18,7 @@ import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Instruction;
+import io.github.kubyk01.domain.ir.InvokeDynamicInfo;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.ir.Parameter;
@@ -75,12 +76,13 @@ final class RefCountPlanner {
     private final Set<Function> pinned = Collections.newSetFromMap(new IdentityHashMap<>());
     private int weakStores;
     private final Set<String> relatedTypes = new HashSet<>();
-    private final BitSet birthDrop = new BitSet();
     private boolean countsClosures;
     private final Map<String, String> fieldKeys = new java.util.concurrent.ConcurrentHashMap<>();
     private int borrowedLoads;
     private final Map<String, Integer> returnedParameters = new HashMap<>();
     private final Set<String> trackedHolderFields = new HashSet<>();
+    private final Map<String, List<FieldNode>> closureFields = new HashMap<>();
+    private final BitSet cyclicCallbacks = new BitSet();
     private Set<String> ownedObjectFields = Set.of();
     private final BitSet containedSites = new BitSet();
     private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
@@ -180,9 +182,18 @@ final class RefCountPlanner {
         }
         countsClosures = !plan.getCountedClasses().isEmpty();
         if (countsClosures) markClosureSites(n);
-        markBirthDrops(n, freed);
         inferBackEdges();
         plan.getCyclicClasses().addAll(fieldGraphCyclicClasses());
+        BitSet cyclic = conservativeCyclicSites(n);
+        // A site cycle through a capture can be invisible in the class-only graph.
+        for (int id = cyclic.nextSetBit(0); id >= 0; id = cyclic.nextSetBit(id + 1)) {
+            Type type = AllocationSite.byId(id).getType();
+            if (type != null && type.isReference() && plan.isCounted(type.getClassName())) {
+                plan.getCyclicClasses().add(type.getClassName());
+            }
+        }
+        // Unknown stores cannot create a path back through a primitive array.
+        plan.getCyclicClasses().removeIf(this::hasNoReferenceSuccessor);
         trackCyclicArrays(n);
         collectArrayTypes();
         collectHolders(n);
@@ -193,7 +204,7 @@ final class RefCountPlanner {
         // drop graph metadata when no instance field can carry an ARB edge.
         int candidates = plan.getCyclicClasses().size();
         plan.getCyclicClasses().removeIf(this::hasOnlyCountedEdges);
-        markCyclicAllocations(n, stored, returned);
+        markCyclicAllocations(n, stored, returned, cyclic);
         System.out.println("RefCount: removed cycle metadata from "
                 + (candidates - plan.getCyclicClasses().size()) + " acyclic holder class(es)");
         module.setRefCountPlan(plan);
@@ -273,6 +284,21 @@ final class RefCountPlanner {
         if (ownedObjectFields.isEmpty()) return null;
         String key = fieldKey(extractFieldName(inst));
         return key != null && ownedObjectFields.contains(key) ? key : null;
+    }
+
+    private boolean hasNoReferenceSuccessor(String cls) {
+        Set<String> visited = new HashSet<>();
+        for (String c = cls; c != null; c = superOf(c)) {
+            if (!visited.add(c)) return false;
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null || node.isExternal() || node.getFields() == null) return false;
+            for (FieldNode field : node.getFields()) {
+                if ((field.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                String d = field.getDescriptor();
+                if (d == null || d.startsWith("L") || d.startsWith("[L") || d.startsWith("[[")) return false;
+            }
+        }
+        return true;
     }
 
     private boolean hasOnlyCountedEdges(String cls) {
@@ -467,10 +493,11 @@ final class RefCountPlanner {
                 writeNames.add("write via unknown " + field);
             }
         }
+        Map<String, BitSet> callbacks = callbackTargets(captures);
         BitSet sources = new BitSet(n);
         for (int s = 0; s < n; s++) {
             if (s == unknown) continue;
-            if (captures.containsKey(s)) sources.set(s);
+            if (captures.containsKey(s) || (withCaptures && !closureFieldsAt(s).isEmpty())) sources.set(s);
             for (FieldCell cell : liveCells(s)) {
                 PointsToSet targets = cell.get();
                 if (targets != null && !targets.isEmpty()) {
@@ -482,6 +509,12 @@ final class RefCountPlanner {
         int[][] extra = new int[n][];
         for (int s = sources.nextSetBit(0); s >= 0; s = sources.nextSetBit(s + 1)) {
             BitSet targets = new BitSet();
+            // Interface dispatch can hide the concrete supplier even in a nonempty field cell.
+            if (withCaptures) {
+                for (FieldNode field : closureFieldsAt(s)) {
+                    targets.set(n + hub("capture:" + field.getDescriptor(), hubDescs, ids));
+                }
+            }
             for (FieldCell cell : liveCells(s)) {
                 PointsToSet pts = cell.get();
                 if (pts == null || !pts.containsUnknown()) continue;
@@ -519,6 +552,9 @@ final class RefCountPlanner {
             BitSet t;
             if (!hubOn.test(d)) {
                 t = new BitSet();
+            } else if (callbacks.containsKey(d)) {
+                hubs[j] = callbacks.get(d).stream().toArray();
+                continue;
             } else if (d.equals(OBJECT_DESC)) {
                 t = all;
             } else {
@@ -743,6 +779,14 @@ final class RefCountPlanner {
 
     private BitSet conservativeCyclicSites(int n) {
         int[] all = conservativeComponents(n);
+        // A callback in the same component as its holder can escape through that field.
+        for (var entry : hubIds.entrySet()) {
+            if (!entry.getKey().startsWith("capture:")) continue;
+            int hub = entry.getValue();
+            for (int site : lastHubs[hub]) {
+                if (all[site] == all[n + hub]) cyclicCallbacks.set(site);
+            }
+        }
         int ids = 0;
         for (int c : all) ids = Math.max(ids, c + 1);
         int[] size = new int[ids];
@@ -775,6 +819,11 @@ final class RefCountPlanner {
             @SuppressWarnings("unchecked")
             Set<String>[] part = new Set[]{new HashSet<String>(), new HashSet<String>()};
             for (int s = r[0]; s < r[1]; s++) {
+                for (FieldNode field : closureFieldsAt(s)) {
+                    if (comp[s] == comp[n + hubIds.get("capture:" + field.getDescriptor())]) {
+                        part[1].add(field.getOwner() + "." + field.getName());
+                    }
+                }
                 for (FieldCell cell : graph.fieldCells(s)) {
                     String key = fieldKey(cell.field());
                     if (key == null) continue;
@@ -963,6 +1012,40 @@ final class RefCountPlanner {
         return out;
     }
 
+    private List<FieldNode> closureFieldsAt(int site) {
+        Type type = AllocationSite.byId(site).getType();
+        return type instanceof Type.ReferenceType ref
+                ? closureFields.getOrDefault(ref.getClassName(), List.of()) : List.of();
+    }
+
+    private Map<String, BitSet> callbackTargets(Map<Integer, List<Value>> captures) {
+        Map<String, BitSet> targets = new HashMap<>();
+        for (var entry : captures.entrySet()) {
+            int id = entry.getKey();
+            if (id == AllocationSite.UNKNOWN.getId() || entry.getValue().isEmpty()) continue;
+            Value value = alias.getAllocationSiteToValue().get(AllocationSite.byId(id));
+            if (!(value instanceof Temporary tmp) || tmp.getDefiningInstruction() == null
+                    || !(tmp.getDefiningInstruction().getInvokedynamicData() instanceof InvokeDynamicInfo info)) continue;
+            Set<String> interfaces = new HashSet<>(info.lambdaMarkerInterfaces());
+            if (info.lambdaInterface() != null) interfaces.add(info.lambdaInterface());
+            for (String iface : interfaces) {
+                for (String parent : ancestors(iface)) {
+                    if (!parent.equals("java/lang/Object")) {
+                        targets.computeIfAbsent("capture:L" + parent + ";", k -> new BitSet()).set(id);
+                    }
+                }
+            }
+        }
+        if (!targets.isEmpty() && closureFields.isEmpty()) {
+            for (String cls : plan.getCountedClasses()) {
+                List<FieldNode> fields = instanceReferenceFields(cls).stream()
+                        .filter(f -> targets.containsKey("capture:" + f.getDescriptor())).toList();
+                if (!fields.isEmpty()) closureFields.put(cls, fields);
+            }
+        }
+        return targets;
+    }
+
     private Map<Integer, List<Value>> closureCaptures() {
         List<Map<Integer, List<Value>>> parts = LlvmUtil.parallelMapOrdered(new ArrayList<>(module.getFunctions()), scheduler, function -> {
             Map<Integer, List<Value>> part = new HashMap<>();
@@ -1116,31 +1199,6 @@ final class RefCountPlanner {
             return part;
         });
         for (BitSet part : parts) counted.or(part);
-    }
-
-    private void markBirthDrops(int n, BitSet freed) {
-        List<BitSet> parts = LlvmUtil.parallelMapOrdered(siteRanges(n), scheduler, r -> {
-            BitSet part = new BitSet();
-            for (int id = r[0]; id < r[1]; id++) {
-                if (!counted.get(id) || freed.get(id)) continue;
-                AllocationSite site = AllocationSite.byId(id);
-                Type t = site.getType();
-                if (t == null || !t.isReference() || t.isArray() || t.getClassName() == null
-                        || !plan.isCounted(t.getClassName())) continue;
-                if (escape.getSiteStatus(site) != null) part.set(id);
-            }
-            return part;
-        });
-        for (BitSet part : parts) birthDrop.or(part);
-    }
-
-    private boolean dropsAtBirth(Value v) {
-        PointsToSet pts = alias.getPointsTo(v);
-        if (pts == null || pts.isEmpty() || pts.containsUnknown()) return false;
-        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
-            if (!birthDrop.get(pts.id(c))) return false;
-        }
-        return true;
     }
 
     private BitSet freedSites() {
@@ -1361,7 +1419,7 @@ final class RefCountPlanner {
             PointsToSet pts = alias.getPointsTo(allocation.getResult());
             boolean all = !pts.isEmpty();
             for (long c = pts.cursor(); all && pts.has(c); c = pts.next(c)) all = owned.get(pts.id(c));
-            if (all) {
+            if (all && !allocation.isRcCyclic()) {
                 allocation.setRcManagedArray(false);
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) releasedSites.set(pts.id(c));
                 released++;
@@ -1579,7 +1637,7 @@ final class RefCountPlanner {
     // that an overriding method returns the same argument.
     private Value borrowedArgument(Instruction call) {
         if (returnedParameters.isEmpty() || call.isPolymorphicSignature()
-                || call.isRcBirthDrop() || call.getOpcode() != Opcode.STATIC_CALL) return null;
+                || call.getOpcode() != Opcode.STATIC_CALL) return null;
         String raw = LlvmUtil.extractCalleeName(call);
         if (raw == null || !raw.contains(".")) return null;
         String symbol = LlvmRuntime.mangleCallable(raw);
@@ -1662,17 +1720,19 @@ final class RefCountPlanner {
                     // Stack objects stay in the frame arena until unwind. Their
                     // field cleanup remains on the separate stack-drop list.
                     inst.setRcHold(next++);
-                    if (straight) rooted.add(res);
+                    if (straight) {
+                        rooted.add(res);
+                        // A dedicated hold protects repeated reads until the local is overwritten.
+                        if (inst.getOpcode() == Opcode.LOAD && inst.getLocalIndex() >= 0
+                                && !inst.isRcWeak() && !inst.isRcManagedArray()) {
+                            rootedLocals.add(inst.getLocalIndex());
+                        }
+                    }
                 }
                 if (inst.getOpcode() == Opcode.NEW && isCountedType(res == null ? null : res.getType())) {
                     if (mayBeWeakTarget(res)) {
                         inst.setRcWeak(true);
-                    } else if (dropsAtBirth(res)) {
-                        inst.setRcBirthDrop(true);
                     }
-                }
-                if (countsClosures && res != null && LlvmUtil.isLambdaCreation(inst)) {
-                    inst.setRcBirthDrop(true);
                 }
             }
         }
@@ -2083,20 +2143,42 @@ final class RefCountPlanner {
             AllocationSite site = AllocationSite.byId(id);
             if (!(site.getType() instanceof Type.ReferenceType ref && ref.isClosure())
                     || escape.getSiteStatus(site) != EscapeStatus.STACK
-                    || captured.get(id) || weakTargets.get(id)) return true;
+                    || cyclicCallbacks.get(id) || captured.get(id) || weakTargets.get(id)) return true;
         }
         return false;
     }
 
-    private void markCyclicAllocations(int n, BitSet stored, BitSet returned) {
+    private void markCyclicAllocations(int n, BitSet stored, BitSet returned, BitSet cyclic) {
         if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
-        BitSet cyclic = conservativeCyclicSites(n);
-        // Erased Object hubs overapproximate the targets of unknown stores.
-        // A proven local allocation with no incoming heap or capture edge
-        // cannot belong to a strong cycle, even if its class can.
+        // An interface implementation may retain the argument and point back to
+        // its caller even if dispatch supplied no corresponding field cell.
+        BitSet dispatched = new BitSet();
+        for (Function f : module.getFunctions()) {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction call : block.getInstructions()) {
+                    if (call.getOpcode() != Opcode.INTERFACE_CALL) continue;
+                    List<Value> args = call.getOperands();
+                    for (int i = 2; i < args.size(); i++) {
+                        Value arg = args.get(i);
+                        if (!isReference(arg)) continue;
+                        PointsToSet pts = alias.getPointsTo(arg);
+                        if (pts != null) addAll(dispatched, pts);
+                    }
+                }
+            }
+        }
+        dispatched.and(counted);
+        for (int id = dispatched.nextSetBit(0); id >= 0; id = dispatched.nextSetBit(id + 1)) {
+            Type t = AllocationSite.byId(id).getType();
+            if (isCountedType(t) && plan.getCyclicClasses().contains(t.getClassName())) {
+                cyclic.set(id);
+                stored.set(id);
+            }
+        }
+        // Exclude only proven local sites from the conservative graph.
         int before = cyclic.cardinality();
         for (int id = cyclic.nextSetBit(0); id >= 0; id = cyclic.nextSetBit(id + 1)) {
-            if (stored.get(id) || returned.get(id) || captured.get(id) || weakTargets.get(id)
+            if (stored.get(id) || returned.get(id) || captured.get(id) || cyclicCallbacks.get(id) || weakTargets.get(id)
                     || id == AllocationSite.UNKNOWN.getId()) continue;
             AllocationSite site = AllocationSite.byId(id);
             if (site != null && escape.getSiteStatus(site) == EscapeStatus.STACK
@@ -2134,8 +2216,22 @@ final class RefCountPlanner {
                             && inst.getOperands().getFirst() instanceof Constant owner
                             && owner.getValue() instanceof String name && plan.isCounted(name)
                             && !plan.getCyclicClasses().contains(name)) mark = false;
-                    if (mark && op == Opcode.NEW_ARRAY && inst.getResult().getType().isArray()) {
-                        Type element = inst.getResult().getType().getElementType();
+                    if (op == Opcode.NEW_ARRAY && inst.getResult().getType().isArray()) {
+                        Type array = inst.getResult().getType();
+                        Type element = array.getElementType();
+                        // Array elements can be published by native bulk copies and CAS
+                        // without an explicit array store in the points-to graph.
+                        String desc = siteArrayDescriptor(array);
+                        if (!mark && desc != null && plan.getTrackedArrays().contains(desc)) {
+                            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                                int id = pts.id(c);
+                                if (stored.get(id) || returned.get(id) || dispatched.get(id)
+                                        || escape.getSiteStatus(AllocationSite.byId(id)) != EscapeStatus.STACK) {
+                                    mark = true;
+                                    break;
+                                }
+                            }
+                        }
                         if ((element != null && element.isPrimitive())
                                 || (!inst.getOperands().isEmpty() && inst.getOperands().getFirst() instanceof Constant len
                                 && Integer.valueOf(0).equals(len.getValue()))) mark = false;

@@ -155,6 +155,8 @@ public class LlvmRuntime {
             declare void @__jnative_rc_native_exit(i32, i8*)
             declare void @__jnative_referent_store(i8*, i8*)
             declare void @__jnative_rc_cyclic(i8*)
+            declare void @__jnative_rc_cyclic_object(i8*)
+            declare i8* @__jnative_stateless_lambda(i8*, i64)
             declare i8* @__jnative_rc_load(i8**, i8**)
             declare i8* @__jnative_rc_load_ret(i8**)
             declare void @__jnative_rc_store(i8**, i8*, i8*)
