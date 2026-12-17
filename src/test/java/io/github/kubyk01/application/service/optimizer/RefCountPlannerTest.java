@@ -50,7 +50,8 @@ class RefCountPlannerTest {
     void overwrittenLocalDoesNotInheritParameterProtection() {
         add(Opcode.STORE, parameter);
         var incoming = add(Opcode.LOAD, null);
-        incoming.setLocalIndex(0);
+        // Slot 0 is the caller-held parameter; use a non-argument slot so the load needs its own hold.
+        incoming.setLocalIndex(2);
         add(Opcode.STORE, incoming.getResult());
         var load = add(Opcode.LOAD, null);
         plan(load.getResult());
