@@ -361,7 +361,7 @@ public class Orchestrator implements OrchestratorPort {
         analysis.registerClassLiterals(module);
         OutOfSsaPass.transform(module, scheduler);
         LocalSlotWidthValidator.validate(module, scheduler);
-        ScalarReplacer.planLocalIterators(module, scheduler);
+        ScalarReplacer.planFrameAllocations(module, scheduler);
 
         Set<String> pointsToStaticFields =
                 Set.copyOf(aliasResult.getGraph().getStaticFieldPointsToMap().keySet());

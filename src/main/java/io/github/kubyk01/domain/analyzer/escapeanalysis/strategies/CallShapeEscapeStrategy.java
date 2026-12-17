@@ -634,6 +634,14 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
                 Site[] ss = sites.get(i);
                 for (int k = 0; k < ss.length; k++) {
                     Site s = ss[k];
+                    if (s.target() == LAMBDA_DISPATCH) {
+                        CallShape mapper = directMapperShape(s.inst());
+                        if (mapper != null) {
+                            result.putSiteShape(s.inst(), mapper);
+                            exact++;
+                            continue;
+                        }
+                    }
                     if (!s.exact()) continue;
                     exact++;
                     if (ov != null && ov[k] != null) continue;
@@ -778,6 +786,32 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
                 return dispatchTargets.computeIfAbsent(callee, this::dispatch);
             }
             return directTargets.computeIfAbsent(callee, this::direct);
+        }
+
+        // Only a receiver defined by this lambda factory proves the target. A matching
+        // argument descriptor alone is enough for a dispatch guard, never a lifetime proof.
+        private CallShape directMapperShape(Instruction site) {
+            InvokeDynamicInfo info = InvokeDynamicInfo.directBiFunction(site);
+            if (info == null || !(info.bootstrapArgs()[1] instanceof org.objectweb.asm.Handle handle)) return null;
+            boolean stat = handle.getTag() == Opcodes.H_INVOKESTATIC;
+            if (!stat && handle.getTag() != Opcodes.H_INVOKEVIRTUAL
+                    && handle.getTag() != Opcodes.H_INVOKESPECIAL) return null;
+            String key = handle.getOwner() + "." + handle.getName() + handle.getDesc();
+            Function body = module.getFunction(canonicalCalleeKey(key));
+            if (body == null || !index.containsKey(body)) return null;
+            MethodNode method = resolver.getMethodNode(handle.getOwner(), handle.getName(), handle.getDesc());
+            if (method == null || method.isStatic() != stat || method.isNative()) return null;
+            if (!stat && (method.getAccess() & (Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL)) == 0) return null;
+            int captures = info.resolvedCall().getCapturedTypes().size();
+            if (captures > 60 || body.getParameters().size() != captures + 2
+                    || !body.getParameters().get(captures).getType().isReference()
+                    || !body.getParameters().get(captures + 1).getType().isReference()
+                    || !body.getReturnType().isReference()) return null;
+            CallShape shape = shapeOf(direct(key));
+            // Adapter arguments are [receiver, a, b], body arguments are [captures..., a, b].
+            // The receiver owns the captures and must remain conservative.
+            return new CallShape(1L | ((shape.retainedArgs() >>> captures) & 3L) << 1,
+                    1L | ((shape.returnedArgs() >>> captures) & 3L) << 1, false);
         }
 
         private Target direct(String callee) {

@@ -492,6 +492,71 @@ public class LlvmGlobalEmitter {
 
     private final Map<String, LambdaInfo> lambdaRegistry = new ConcurrentSkipListMap<>();
 
+    record LambdaTarget(String vtable, String adaptor) {}
+    private final Map<Instruction, List<LambdaTarget>> biFunctions = new java.util.IdentityHashMap<>();
+
+    List<LambdaTarget> biFunctions(Instruction site) {
+        return biFunctions.getOrDefault(site, List.of());
+    }
+
+    // The instantiated SAM signature survives erasure in the bootstrap arguments.
+    // Argument types predict likely receivers, but never prove that a mapper cannot escape.
+    void indexBiFunctions(List<Instruction> factories) {
+        record Candidate(String first, String second, int captures, LambdaTarget target) {}
+        Map<String, Candidate> candidates = new LinkedHashMap<>();
+        for (Instruction factory : factories) {
+            InvokeDynamicInfo info = (InvokeDynamicInfo) factory.getInvokedynamicData();
+            if (!info.isBiFunctionApply() || !(info.bootstrapArgs()[2] instanceof org.objectweb.asm.Type type)
+                    || type.getSort() != org.objectweb.asm.Type.METHOD) continue;
+            var args = type.getArgumentTypes();
+            if (args.length != 2 || args[0].getSort() != org.objectweb.asm.Type.OBJECT
+                    || args[1].getSort() != org.objectweb.asm.Type.OBJECT) continue;
+            String id = info.resolvedCall().getLambdaStructName();
+            LambdaInfo lambda = lambdaRegistry.get(id);
+            if (lambda == null || !InvokeDynamicInfo.BI_APPLY.equals(lambda.samInterface + "." + lambda.samSig)) continue;
+            String table = getVtableName(lambda.lambdaClassName);
+            Function body = module.getFunction(lambda.adaptorName);
+            if (table == null || body == null || body.getEntryBlock() == null) continue;
+            candidates.put(id, new Candidate(args[0].getInternalName(), args[1].getInternalName(),
+                    info.resolvedCall().getCapturedTypes().size(),
+                    new LambdaTarget(table, "@" + lambda.adaptorName)));
+        }
+        if (candidates.isEmpty()) return;
+        // Prefer adaptors that can expose more captured loads to inlining. A large
+        // overload set still gets bounded direct paths and an indirect fallback.
+        List<Candidate> ordered = candidates.values().stream()
+                .sorted(Comparator.comparingInt(Candidate::captures).reversed()).toList();
+        for (Function function : module.getFunctions()) for (BasicBlock block : function.getBlocks()) {
+            for (Instruction call : block.getInstructions()) {
+                if (call.getOpcode() != Opcode.INTERFACE_CALL || call.getOperands().size() != 4
+                        || call.getExactCallee() != null || call.isPolymorphicSignature()
+                        || !InvokeDynamicInfo.BI_APPLY.equals(LlvmUtil.extractCalleeName(call))) continue;
+                InvokeDynamicInfo direct = InvokeDynamicInfo.directBiFunction(call);
+                if (direct != null) {
+                    Candidate c = candidates.get(direct.resolvedCall().getLambdaStructName());
+                    if (c != null) biFunctions.put(call, List.of(c.target()));
+                    continue;
+                }
+                Type a = call.getOperands().get(2).getType(), b = call.getOperands().get(3).getType();
+                if (a == null || b == null || !a.isReference() || !b.isReference()) continue;
+                List<LambdaTarget> hits = new ArrayList<>();
+                for (Candidate c : ordered) {
+                    if (!matchesSamArgument(a.getClassName(), c.first())
+                            || !matchesSamArgument(b.getClassName(), c.second())) continue;
+                    hits.add(c.target());
+                    if (hits.size() == 12) break;
+                }
+                if (!hits.isEmpty()) biFunctions.put(call, List.copyOf(hits));
+            }
+        }
+        System.out.println("BiFunction.apply sites with direct lambda targets: " + biFunctions.size());
+    }
+
+    private boolean matchesSamArgument(String actual, String expected) {
+        return actual != null && !"java/lang/Object".equals(expected)
+                && (expected.equals(actual) || resolver.getSubclasses(expected).contains(actual));
+    }
+
     // =========================================================================
     //  Extra struct / vtable registry
     // =========================================================================

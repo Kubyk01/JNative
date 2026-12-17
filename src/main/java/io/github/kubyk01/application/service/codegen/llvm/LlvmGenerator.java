@@ -2205,6 +2205,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             InvokeDynamicInfo info = (InvokeDynamicInfo) inst.getInvokedynamicData();
             createLambdaAdaptor(info.resolvedCall(), info);
         }
+        globalEmitter.indexBiFunctions(lambdaInsts);
     }
 
     private void createLambdaAdaptor(ResolvedCall call, InvokeDynamicInfo info) {

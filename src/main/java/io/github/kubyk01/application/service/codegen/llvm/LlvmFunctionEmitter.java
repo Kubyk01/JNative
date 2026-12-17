@@ -2471,8 +2471,6 @@ public class LlvmFunctionEmitter {
                     pendingFrameAllocations.add("  " + rawAlloc + " = call i8* @__jnative_stack_alloc(i64 ptrtoint ("
                             + structType + "* getelementptr (" + structType + ", " + structType + "* null, i32 1) to i64))\n"
                             + "  " + allocName + " = bitcast i8* " + rawAlloc + " to " + structType + "*\n");
-                    String cleanup = newAux("stack_cleanup");
-                    pendingSlotDeclarations.add("  " + cleanup + " = alloca [2 x i8*], align 8\n");
 
                     String gepReg = newAux("alloc_gep");
                     sb.append("  ").append(gepReg)
@@ -2504,6 +2502,12 @@ public class LlvmFunctionEmitter {
                     valuePointers.put(inst.getResult(),
                             new StackAlloc(allocName, structType));
                     valueMapper.setValue(inst.getResult(), null);
+                    if (inst.isPrivateList()) {
+                        sb.append("  call void @__jnative_frame_list(i8* ").append(i8Ptr).append(")\n");
+                        break;
+                    }
+                    String cleanup = newAux("stack_cleanup");
+                    pendingSlotDeclarations.add("  " + cleanup + " = alloca [2 x i8*], align 8\n");
                     String cleanupPtr = newAux("stack_cleanup_ptr");
                     sb.append("  ").append(cleanupPtr).append(" = bitcast [2 x i8*]* ")
                             .append(cleanup).append(" to i8**\n");
@@ -2592,11 +2596,22 @@ public class LlvmFunctionEmitter {
                 String arrClassRef = globalEmitter.getRefClassGlobalName(arrClassName);
 
                 if (inst.isRcManagedArray()) {
+                    if (inst.isStackAllocated()) {
+                        sb.append("  ").append(resultName).append(" = call i8* @__jnative_frame_array(")
+                                .append("i8* bitcast (%ReflectionClass* ").append(arrClassRef).append(" to i8*), i32 ")
+                                .append(sizeRef).append(", i32 ").append(elemSize).append(")\n");
+                        break;
+                    }
+                    boolean backing = "[Ljava/lang/Object;".equals(arrClassName)
+                            && ("fn_java_util_ArrayList__init___I_V".equals(currentFunctionName)
+                            || "fn_java_util_ArrayList_grow__I__Ljava_lang_Object_".equals(currentFunctionName));
                     String hold = holdPointer(sb, inst);
-                    sb.append("  ").append(resultName).append(" = call i8* @__jnative_rc_new_array(")
+                    sb.append("  ").append(resultName).append(" = call i8* ")
+                            .append(backing ? "@__jnative_list_array(" : "@__jnative_rc_new_array(")
                             .append("i8* bitcast (%ReflectionClass* ").append(arrClassRef).append(" to i8*), i32 ")
                             .append(sizeRef).append(", i32 ").append(elemSize).append(", i8** ").append(hold)
-                            .append(", i32 ").append(inst.isRcCyclic() ? 1 : 0).append(")\n");
+                            .append(", i32 ").append(inst.isRcCyclic() ? 1 : 0)
+                            .append(backing ? ", i8* %param_0" : "").append(")\n");
                     break;
                 }
 
@@ -3933,6 +3948,31 @@ public class LlvmFunctionEmitter {
                               String indirect, String predicted, StringBuilder args) {
         String call = "call " + type + " ";
         String suffix = "(" + args + ")\n";
+        if (site.getOpcode() == Opcode.INTERFACE_CALL && "i8*".equals(type)) {
+            var targets = globalEmitter.biFunctions(site);
+            if (!targets.isEmpty()) {
+                String join = newLabel("mapper_end");
+                StringBuilder inputs = new StringBuilder();
+                for (var target : targets) {
+                    String match = newAux("mapper_match"), hit = newLabel("mapper_hit"), next = newLabel("mapper_next");
+                    String value = newAux("mapper_value");
+                    out.append("  ").append(match).append(" = icmp eq %JNativeVTable* ").append(vtable)
+                            .append(", ").append(target.vtable()).append("\n  br i1 ").append(match)
+                            .append(", label %").append(hit).append(", label %").append(next)
+                            .append("\n").append(hit).append(":\n  ").append(value).append(" = ")
+                            .append(call).append(target.adaptor()).append(suffix)
+                            .append("  br label %").append(join).append("\n").append(next).append(":\n");
+                    inputs.append("[ ").append(value).append(", %").append(hit).append(" ], ");
+                }
+                String fallback = newLabel("mapper_fallback"), other = newAux("mapper_other");
+                out.append("  br label %").append(fallback).append("\n").append(fallback).append(":\n")
+                        .append(lookup).append("  ").append(other).append(" = ").append(call).append(indirect)
+                        .append(suffix).append("  br label %").append(join).append("\n").append(join).append(":\n");
+                if (result != null) out.append("  ").append(result).append(" = phi i8* ").append(inputs)
+                        .append("[ ").append(other).append(", %").append(fallback).append(" ]\n");
+                return;
+            }
+        }
         if (site.isLocalIterator() && result != null && "i8*".equals(type)) {
             StringBuilder fast = new StringBuilder(), incoming = new StringBuilder();
             String end = newLabel("itr_end");

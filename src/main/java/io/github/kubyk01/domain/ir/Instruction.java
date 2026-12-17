@@ -30,6 +30,8 @@ public class Instruction {
     @Setter
     private boolean localIterator;
     @Setter
+    private boolean privateList;
+    @Setter
     private boolean localLifetime;
     @Setter
     private boolean stackAllocated;

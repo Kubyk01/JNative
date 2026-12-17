@@ -3466,6 +3466,17 @@ typedef struct JnStackDrop {
     struct JnStackDrop* next;
 } JnStackDrop;
 
+// Only lists proven private by the compiler register a buffer. Allocate it in
+// the caller's arena: grow() and the constructor both return before the list dies.
+#define JN_LIST_INLINE_LENGTH 10
+typedef struct JnFrameList {
+    JnStackDrop drop;
+    struct JnFrameList* previous;
+    void* buffer;
+    _Alignas(16) unsigned char storage[JAVA_ARR_HDR + JN_LIST_INLINE_LENGTH * sizeof(jn_ref_t)];
+} JnFrameList;
+static __thread JnFrameList* jn_frame_lists;
+
 typedef struct {
     JnHoldChunk* chunk;
     size_t       start;
@@ -4183,6 +4194,15 @@ static inline void jn_hold_pop_plain(JnHoldFrame* f) {
     jn_hold_cur = f->chunk;
 }
 
+static void jn_frame_array_release(void* array) {
+    jnative_release_retired(array);
+    jnative_rc_release_elements(array);
+    jn_weak_clear(array);
+    jn_rc_array_drop(array);
+    if (*(int32_t*)((char*)array + JAVA_ARR_ELEM_SIZE_OFFSET) & JAVA_ARR_FLAG_PREFIXED)
+        jn_obj_free(jn_array_base(array));
+}
+
 static void jn_hold_pop_to(int keep) {
     while (jn_hold_frame_n > keep) {
         JnHoldFrame* f = &jn_hold_frames[jn_hold_frame_n - 1];
@@ -4192,11 +4212,20 @@ static void jn_hold_pop_to(int keep) {
             continue;
         }
         while (f->drops != NULL) {
-            void* object = f->drops->object;
+            JnStackDrop* drop = f->drops;
+            void* object = drop->object;
             f->drops = f->drops->next;
-            __jnative_free_container_storage(object);
-            jn_weak_clear(object);
-            if (jn_arb_tracked(object)) jn_arb_forget(object);
+            if (jn_rc_managed_array(object)) {
+                jn_frame_array_release(object);
+            } else {
+                JnFrameList* list = jn_frame_lists;
+                if (list && drop == &list->drop) jn_frame_lists = list->previous;
+                else list = NULL;
+                __jnative_free_container_storage(object);
+                jn_weak_clear(object);
+                if (jn_arb_tracked(object)) jn_arb_forget(object);
+                if (list && list->buffer) jn_frame_array_release(list->buffer);
+            }
             f = &jn_hold_frames[jn_hold_frame_n - 1];
         }
         JnHoldChunk* chunk = f->chunk;
@@ -4273,6 +4302,14 @@ void __jnative_rc_stack_push(void* object, JnStackDrop* drop) {
         uint32_t* word = (uint32_t*)((char*)object + info->offset);
         *word = JN_RC_STACK | (*word & JN_RC_CYCLIC);
     }
+}
+
+void __jnative_frame_list(void* object) {
+    JnFrameList* list = __jnative_stack_alloc(sizeof(*list));
+    list->previous = jn_frame_lists;
+    list->buffer = NULL;
+    __jnative_rc_stack_push(object, &list->drop);
+    jn_frame_lists = list;
 }
 
 void __jnative_rc_hold(void** hold, void* object) {
@@ -8626,6 +8663,57 @@ void* __jnative_rc_new_array(void* mirror, int32_t length, int32_t elem_size, vo
     jn_zct_append(array);
     __jnative_native_born(array);
     return array;
+}
+
+static void jn_init_frame_array(void* array, void* mirror, int32_t length, int32_t size) {
+    memset(array, 0, JAVA_ARR_HDR + (size_t)length * size);
+    jn_obj_set_class(array, mirror);
+    *(int32_t*)((char*)array + JAVA_ARR_LENGTH_OFFSET) = length;
+    *(int32_t*)((char*)array + JAVA_ARR_ELEM_SIZE_OFFSET) = size;
+    jn_rc_array_add(array, JN_RC_STACK);
+}
+
+static void* jn_frame_large_array(void* mirror, int32_t length, int32_t size) {
+    void* array = jnative_array_alloc_raw((ReflectionClass*)mirror, length, size, 1);
+    if (!array) __jnative_throw_out_of_memory_error_ctx("frame array");
+    jn_rc_array_add(array, JN_RC_STACK);
+    return array;
+}
+
+void* __jnative_frame_array(void* mirror, int32_t length, int32_t size) {
+    if (length < 0) __jnative_throw_exception(__jnative_make_exception_object(
+        "vtable_java_lang_NegativeArraySizeException", "negative array size"));
+    JnStackDrop* drop = __jnative_stack_alloc(sizeof(*drop));
+    size_t bytes = JAVA_ARR_HDR + (size_t)length * size;
+    void* array;
+    if (bytes <= 4096) {
+        array = __jnative_stack_alloc(bytes);
+        jn_init_frame_array(array, mirror, length, size);
+    } else {
+        // Bound arena retention for variable-length buffers. The frame still owns the storage.
+        array = jn_frame_large_array(mirror, length, size);
+    }
+    __jnative_rc_stack_push(array, drop);
+    return array;
+}
+
+void* __jnative_list_array(void* mirror, int32_t length, int32_t size, void** hold,
+                           int32_t cyclic, void* receiver) {
+    if (length > 0 && size == sizeof(jn_ref_t)) {
+        for (JnFrameList* list = jn_frame_lists; list; list = list->previous) {
+            if (list->drop.object != receiver) continue;
+            if (list->buffer) break;
+            if (length <= JN_LIST_INLINE_LENGTH) {
+                jn_init_frame_array(list->storage, mirror, length, size);
+                list->buffer = list->storage;
+            } else {
+                list->buffer = jn_frame_large_array(mirror, length, size);
+            }
+            *hold = list->buffer;
+            return list->buffer;
+        }
+    }
+    return __jnative_rc_new_array(mirror, length, size, hold, cyclic);
 }
 
 void* __jnative_create_string_array(int argc, char** argv) {

@@ -325,31 +325,76 @@ public class ScalarReplacer {
     }
 
     // Inspect the final use chain after destructor lowering and phi copies have been inserted.
-    public static void planLocalIterators(Module module, Scheduler scheduler) {
-        List<Integer> counts = LlvmUtil.parallelMapOrdered(module.getFunctions(), scheduler, f -> {
+    public static void planFrameAllocations(Module module, Scheduler scheduler) {
+        record Counts(int iterators, int lists, int arrays) {}
+        Counts empty = new Counts(0, 0, 0);
+        List<Counts> counts = LlvmUtil.parallelMapOrdered(module.getFunctions(), scheduler, f -> {
             if (f.getEntryBlock() == null || f.getRcHolds() == 0
-                    || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return 0;
+                    || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return empty;
             Set<BasicBlock> loops = null;
-            int count = 0;
+            int count = 0, lists = 0, arrays = 0;
             for (BasicBlock block : f.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
-                    if ((inst.getOpcode() != Opcode.INTERFACE_CALL && inst.getOpcode() != Opcode.VIRTUAL_CALL)
-                            || inst.getRcHold() < 0 || inst.getResult() == null || inst.isPolymorphicSignature()
+                    if ((inst.getRcHold() < 0 && !inst.isStackAllocated()) || inst.getResult() == null) continue;
+                    boolean array = inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray()
+                            && !inst.isContainerOwnedArray() && inst.getOperands().size() == 2
+                            && inst.getOperands().get(1) instanceof Constant component
+                            && "java/lang/Object".equals(component.getValue());
+                    boolean list = inst.getOpcode() == Opcode.NEW && inst.getOperands().size() == 1
+                            && inst.getOperands().getFirst() instanceof Constant owner
+                            && "java/util/ArrayList".equals(owner.getValue());
+                    if (array || list) {
+                        // NEW's weak-target flag includes UNKNOWN from unrelated Reference stores.
+                        // Prove every alias locally instead: no approved use publishes a weak reference.
+                        if (loops == null) loops = computeLoopBlocks(f);
+                        if (!loops.contains(block) && localUsesOnly(f, inst)) {
+                            inst.setStackAllocated(true);
+                            inst.setPrivateList(list);
+                            inst.setRcCyclic(false);
+                            inst.setRcHold(-1);
+                            if (array) arrays++; else lists++;
+                        }
+                        continue;
+                    }
+                    if (inst.getRcHold() < 0 || (inst.getOpcode() != Opcode.INTERFACE_CALL && inst.getOpcode() != Opcode.VIRTUAL_CALL)
+                            || inst.isPolymorphicSignature()
                             || inst.getOperands().size() != 2 || inst.getExactCallee() != null) continue;
                     String name = extractCalleeName(inst);
                     if (name == null || !name.endsWith(".iterator()Ljava/util/Iterator;")) continue;
                     if (loops == null) loops = computeLoopBlocks(f);
-                    if (loops.contains(block) || !localIterator(f, inst)) continue;
+                    if (loops.contains(block) || !localUsesOnly(f, inst)) continue;
                     inst.setLocalIterator(true);
                     count++;
                 }
             }
-            return count;
+            return new Counts(count, lists, arrays);
         });
-        System.out.println("Local iterator factory sites: " + counts.stream().mapToInt(Integer::intValue).sum());
+        System.out.println("Frame sites: iterators=" + counts.stream().mapToInt(Counts::iterators).sum()
+                + " lists=" + counts.stream().mapToInt(Counts::lists).sum()
+                + " arrays=" + counts.stream().mapToInt(Counts::arrays).sum());
     }
 
-    private static boolean localIterator(Function f, Instruction factory) {
+    // Exact ArrayList receivers only. Iterators, views, callbacks and exported buffers can outlive the frame.
+    private static boolean privateListCall(Instruction use) {
+        String name = extractCalleeName(use);
+        if (name == null || use.isPolymorphicSignature()) return false;
+        if (use.getOpcode() == Opcode.SPECIAL_CALL)
+            return name.equals("java/util/ArrayList.<init>()V") || name.equals("java/util/ArrayList.<init>(I)V")
+                    || name.equals("java/util/ArrayList.<init>(Ljava/util/Collection;)V");
+        if (use.getOpcode() != Opcode.VIRTUAL_CALL && use.getOpcode() != Opcode.INTERFACE_CALL) return false;
+        if (!name.startsWith("java/util/ArrayList.") && !name.startsWith("java/util/List.")
+                && !name.startsWith("java/util/Collection.")) return false;
+        return switch (name.substring(name.indexOf('.') + 1)) {
+            case "size()I", "isEmpty()Z", "clear()V", "get(I)Ljava/lang/Object;",
+                 "set(ILjava/lang/Object;)Ljava/lang/Object;", "add(Ljava/lang/Object;)Z",
+                 "add(ILjava/lang/Object;)V", "remove(I)Ljava/lang/Object;", "toArray()[Ljava/lang/Object;",
+                 "toArray([Ljava/lang/Object;)[Ljava/lang/Object;", "addAll(Ljava/util/Collection;)Z",
+                 "addAll(ILjava/util/Collection;)Z", "ensureCapacity(I)V", "trimToSize()V" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean localUsesOnly(Function f, Instruction factory) {
         Set<Value> aliases = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         aliases.add(factory.getResult());
         Set<Integer> slots = new HashSet<>();
@@ -357,7 +402,11 @@ public class ScalarReplacer {
         do {
             changed = false;
             for (BasicBlock b : f.getBlocks()) for (Instruction i : b.getInstructions()) {
-                if (i.getOpcode() == Opcode.STORE && i.getOperands().size() == 1
+                if ((i.getOpcode() == Opcode.CAST || i.getOpcode() == Opcode.CHECKCAST)
+                        && !i.getOperands().isEmpty() && aliases.contains(i.getOperands().getFirst())
+                        && i.getResult() != null && (i.getResult().getType().isReference() || i.getResult().getType().isArray())) {
+                    changed |= aliases.add(i.getResult());
+                } else if (i.getOpcode() == Opcode.STORE && i.getOperands().size() == 1
                         && aliases.contains(i.getOperands().getFirst())) {
                     if (i.getLocalIndex() < 0) return false;
                     changed |= slots.add(i.getLocalIndex());
@@ -371,12 +420,32 @@ public class ScalarReplacer {
             for (Value alias : aliases) if (terminatorUses(b.getTerminator(), alias)) return false;
             for (Instruction use : b.getInstructions()) {
                 if (java.util.Collections.disjoint(use.getOperands(), aliases)) continue;
+                if ((use.getOpcode() == Opcode.CAST || use.getOpcode() == Opcode.CHECKCAST)
+                        && aliases.contains(use.getResult())) continue;
+                if (use.getOpcode() == Opcode.EQ || use.getOpcode() == Opcode.NE || use.getOpcode() == Opcode.INSTANCEOF) continue;
                 if (use.getOpcode() == Opcode.STORE && use.getOperands().size() == 1) continue;
                 if (use.getOpcode() == Opcode.STATIC_CALL && use.getOperands().size() == 2
                         && aliases.contains(use.getOperands().get(1))) {
                     String helper = extractCalleeName(use);
                     if ("__jnative_free_container".equals(helper) || "__jnative_borrow_enter".equals(helper)
                             || "__jnative_rc_drop".equals(helper) || "__jnative_rc_temp_dead".equals(helper)) continue;
+                }
+                if (factory.getOpcode() == Opcode.NEW || factory.getOpcode() == Opcode.NEW_ARRAY) {
+                    List<Value> args = use.getOperands();
+                    if (factory.getOpcode() == Opcode.NEW_ARRAY && use.getOpcode() == Opcode.STATIC_CALL
+                            && args.size() == 6 && "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V"
+                            .equals(extractCalleeName(use)) && (aliases.contains(args.get(1)) || aliases.contains(args.get(3)))) {
+                        calls.add(use);
+                        continue;
+                    }
+                    if (!aliases.contains(args.getFirst())
+                            || !java.util.Collections.disjoint(args.subList(1, args.size()), aliases)) return false;
+                    if (factory.getOpcode() == Opcode.NEW) {
+                        if (!privateListCall(use)) return false;
+                    } else if (use.getOpcode() != Opcode.ALOAD && use.getOpcode() != Opcode.ARRAYLENGTH
+                            && !(use.getOpcode() == Opcode.ASTORE && use.isRcStore())) return false;
+                    calls.add(use);
+                    continue;
                 }
                 if (use.getOpcode() != Opcode.INTERFACE_CALL || use.isPolymorphicSignature()
                         || use.getOperands().size() != 2 || !aliases.contains(use.getOperands().getFirst())) return false;
@@ -386,7 +455,8 @@ public class ScalarReplacer {
                 calls.add(use);
             }
         }
-        for (Instruction use : calls) use.setReceiverHint("java/util/ArrayList$Itr");
+        if (factory.getOpcode() != Opcode.NEW && factory.getOpcode() != Opcode.NEW_ARRAY)
+            for (Instruction use : calls) use.setReceiverHint("java/util/ArrayList$Itr");
         return !calls.isEmpty();
     }
 

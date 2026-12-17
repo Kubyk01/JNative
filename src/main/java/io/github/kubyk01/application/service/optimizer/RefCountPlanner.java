@@ -2406,8 +2406,9 @@ final class RefCountPlanner {
                 for (Instruction call : block.getInstructions()) {
                     if (call.getOpcode() != Opcode.INTERFACE_CALL) continue;
                     List<Value> args = call.getOperands();
-                    var effect = call.getExactCallee() == null ? null
-                            : escape.getCallShape(call, LlvmUtil.extractCalleeName(call));
+                    var effect = call.getExactCallee() != null
+                            ? escape.getCallShape(call, LlvmUtil.extractCalleeName(call))
+                            : InvokeDynamicInfo.directBiFunction(call) != null ? escape.getSiteShape(call) : null;
                     for (int i = 2; i < args.size(); i++) {
                         if (effect != null && !EscapeAnalysisResult.CallShape.has(effect.retainedArgs(), i - 1)
                                 && !EscapeAnalysisResult.CallShape.has(effect.returnedArgs(), i - 1)) continue;
