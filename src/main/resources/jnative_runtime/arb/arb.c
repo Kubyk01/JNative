@@ -1614,7 +1614,6 @@ static void jn_arb_slow_batches(int limited) {
             // JN_ARB_SLOW pins the remaining entries. Let blocked readers
             // proceed between groups, never in the middle of one repair.
             jn_arb_write_enter();
-            size_t processed = 0;
             do {
                 JnArbNode* node = batch[--n];
                 node->state &= ~JN_ARB_SLOW;
@@ -1623,9 +1622,7 @@ static void jn_arb_slow_batches(int limited) {
                 } else {
                     jn_arb_repair(node);
                 }
-                processed++;
-            } while (n != 0 && (processed % 32 != 0
-                     || !__atomic_load_n(&jn_arb_gate_waiters, __ATOMIC_RELAXED)));
+            } while (n != 0 && !__atomic_load_n(&jn_arb_gate_waiters, __ATOMIC_RELAXED));
             jn_arb_free_retired_locked();
             jn_arb_write_exit();
             if (n != 0) jn_yield();

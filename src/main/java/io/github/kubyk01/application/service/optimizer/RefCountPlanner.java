@@ -386,6 +386,7 @@ final class RefCountPlanner {
         }
         PointsToGraph graph = alias.getGraph();
         Map<Integer, List<Value>> captures = closureCaptures();
+        Map<String, BitSet> lambdaReach = lambdaCaptureTargets(graph, captures, index, byAncestor, all);
         List<BitSet> edges = LlvmUtil.parallelMapOrdered(classes, scheduler, cls -> {
             BitSet out = new BitSet();
             Map<String, List<PointsToSet>> cells = new HashMap<>();
@@ -408,7 +409,8 @@ final class RefCountPlanner {
                     }
                 }
                 if (exact) continue;
-                if (canHoldErasedArray(f.getType()) || mayHoldClosure(f.getDescriptor())) out.or(all);
+                if (canHoldErasedArray(f.getType())) out.or(all);
+                else if (mayHoldClosure(f.getDescriptor())) out.or(interfaceTargets(f.getDescriptor(), byAncestor, lambdaReach, all));
                 else out.or(targetsOfDescriptor(f.getDescriptor(), byAncestor));
             }
             return out;
@@ -416,6 +418,66 @@ final class RefCountPlanner {
         BitSet cyclic = cyclicNodes(edges);
         Set<String> out = new HashSet<>();
         for (int i = cyclic.nextSetBit(0); i >= 0; i = cyclic.nextSetBit(i + 1)) out.add(classes.get(i));
+        return out;
+    }
+
+    private static final String ANY_LAMBDA = "*";
+
+    private Map<String, BitSet> lambdaCaptureTargets(PointsToGraph graph, Map<Integer, List<Value>> captures,
+                                                     Map<String, Integer> index, Map<String, BitSet> byAncestor, BitSet all) {
+        List<Map<String, BitSet>> parts = LlvmUtil.parallelMapOrdered(new ArrayList<>(module.getFunctions()), scheduler, function -> {
+            Map<String, BitSet> part = new HashMap<>();
+            for (BasicBlock block : function.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (!LlvmUtil.isLambdaCreation(inst)) continue;
+                    if (!(inst.getInvokedynamicData() instanceof InvokeDynamicInfo info)) {
+                        part.computeIfAbsent(ANY_LAMBDA, k -> new BitSet()).or(all);
+                        continue;
+                    }
+                    BitSet targets = new BitSet();
+                    for (Value v : lambdaCaptures(inst)) {
+                        if (!isReference(v)) continue;
+                        if (v instanceof Constant constant && constant.getValue() == null
+                                || v.getType() != null && v.getType().isNull()) continue;
+                        PointsToSet pts = alias.getPointsTo(v);
+                        BitSet exact = new BitSet();
+                        if (pts != null && !pts.isEmpty() && addSiteTargets(graph, captures, pts, index, exact, new BitSet())) {
+                            targets.or(exact);
+                            continue;
+                        }
+                        String desc = descriptorOf(v.getType());
+                        if (desc == null || canHoldErasedArray(v.getType()) || mayHoldClosure(desc)) {
+                            targets.or(all);
+                            break;
+                        }
+                        targets.or(targetsOfDescriptor(desc, byAncestor));
+                    }
+                    Set<String> interfaces = new HashSet<>(info.lambdaMarkerInterfaces());
+                    if (info.lambdaInterface() != null) interfaces.add(info.lambdaInterface());
+                    if (interfaces.isEmpty()) part.computeIfAbsent(ANY_LAMBDA, k -> new BitSet()).or(all);
+                    for (String iface : interfaces) {
+                        for (String parent : ancestors(iface)) part.computeIfAbsent(parent, k -> new BitSet()).or(targets);
+                    }
+                }
+            }
+            return part;
+        });
+        Map<String, BitSet> out = new HashMap<>();
+        for (Map<String, BitSet> part : parts) {
+            part.forEach((k, v) -> out.computeIfAbsent(k, x -> new BitSet()).or(v));
+        }
+        return out;
+    }
+
+    private BitSet interfaceTargets(String desc, Map<String, BitSet> byAncestor, Map<String, BitSet> lambdaReach, BitSet all) {
+        if (desc == null || lambdaReach.containsKey(ANY_LAMBDA)) return all;
+        int dims = 0;
+        while (dims < desc.length() && desc.charAt(dims) == '[') dims++;
+        String name = desc.substring(dims + 1, desc.length() - 1);
+        if (resolver.getClassNode(name) == null) return all;
+        BitSet out = (BitSet) targetsOfDescriptor(desc, byAncestor).clone();
+        BitSet lambdas = lambdaReach.get(name);
+        if (lambdas != null) out.or(lambdas);
         return out;
     }
 
@@ -910,21 +972,13 @@ final class RefCountPlanner {
         int afterCyclic = seen.size();
         seen.removeAll(plan.getWeakFields());
         int afterWeak = seen.size();
-        seen.removeAll(indirectlyWrittenFields(false));
-        if (reflectInfo != null) {
-            for (String raw : reflectInfo.getTargetedFields()) {
-                String key = fieldKey(raw);
-                if (key != null) seen.remove(key);
-            }
-        }
+        seen.removeAll(indirectlyWrittenFields());
         int afterIndirect = seen.size();
-        seen.removeIf(this::copiedOutsideAnalysis);
-        int afterCopied = seen.size();
         seen.removeIf(this::volatileField);
         System.out.println("RefCount: acyclic field filter: " + total + " field(s) with cells, -" + (total - afterCyclic)
             + " cyclic, -" + (afterCyclic - afterWeak) + " weak, -" + (afterWeak - afterIndirect)
-            + " reflection/VarHandle/Unsafe, -" + (afterIndirect - afterCopied) + " clone/deserialization, -"
-            + (afterCopied - seen.size()) + " volatile/unresolved, " + seen.size() + " left");
+            + " reflection/VarHandle/Unsafe, -" + (afterIndirect - seen.size()) + " volatile/unresolved, "
+            + seen.size() + " left");
         plan.getAcyclicFields().addAll(seen);
         // A type-correct reflective store cannot introduce a back edge through a closed layout.
         Set<String> checked = new HashSet<>();
@@ -1047,25 +1101,6 @@ final class RefCountPlanner {
         }
         return cls && name;
     }
-
-    private boolean copiedOutsideAnalysis(String key) {
-        int dot = key.lastIndexOf('.');
-        String owner = key.substring(0, dot);
-        FieldNode field = resolver.getField(owner, key.substring(dot + 1));
-        boolean serialized = field == null || (field.getAccess() & Opcodes.ACC_TRANSIENT) == 0;
-        List<String> classes = new ArrayList<>(resolver.getSubclasses(owner));
-        classes.add(owner);
-        for (String cls : classes) {
-            int copy = copyKinds.computeIfAbsent(cls, c -> {
-                Set<String> up = ancestors(c);
-                return (up.contains("java/lang/Cloneable") ? 1 : 0) | (up.contains("java/io/Serializable") ? 2 : 0);
-            });
-            if ((copy & 1) != 0 || (serialized && (copy & 2) != 0)) return true;
-        }
-        return false;
-    }
-
-    private final Map<String, Integer> copyKinds = new HashMap<>();
 
     private Set<String> ancestors(String cls) {
         Set<String> out = new HashSet<>();
@@ -2426,6 +2461,19 @@ final class RefCountPlanner {
         return buffers;
     }
 
+    private static final String[] MARK_REASONS = {
+        "pts-null", "pts-empty", "pts-unknown", "cyclic-site", "closure-field", "tracked-array"};
+
+    private boolean effectiveMark(Instruction inst, Opcode op) {
+        if (op == Opcode.INVOKEDYNAMIC) return true;
+        if (op == Opcode.NEW) {
+            return !inst.getOperands().isEmpty() && inst.getOperands().getFirst() instanceof Constant owner
+                && owner.getValue() instanceof String name && plan.getCyclicClasses().contains(name);
+        }
+        String desc = siteArrayDescriptor(inst.getResult().getType());
+        return desc != null && plan.getTrackedArrays().contains(desc);
+    }
+
     private void markCyclicAllocations(int n, BitSet stored, BitSet returned, BitSet cyclic) {
         if (plan.getCyclicClasses().isEmpty() && plan.getTrackedArrays().isEmpty()) return;
         // An interface implementation may retain the argument and point back to
@@ -2487,6 +2535,7 @@ final class RefCountPlanner {
             int total = 0;
             Set<Value> buffers = privateBuffers(f);
             int privateCount = 0;
+            int[] why = new int[2 * MARK_REASONS.length];
             for (BasicBlock block : f.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
                     Opcode op = inst.getOpcode();
@@ -2496,10 +2545,12 @@ final class RefCountPlanner {
                     total++;
                     PointsToSet pts = alias.getPointsTo(inst.getResult());
                     boolean mark = pts == null || pts.isEmpty() || pts.containsUnknown();
+                    int reason = pts == null ? 0 : pts.isEmpty() ? 1 : pts.containsUnknown() ? 2 : -1;
                     if (!mark) {
                         for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                             if (cyclic.get(pts.id(c))) {
                                 mark = true;
+                                reason = 3;
                                 break;
                             }
                         }
@@ -2512,6 +2563,7 @@ final class RefCountPlanner {
                             if (stored.get(id) || returned.get(id) || captured.get(id)
                                     || escape.getSiteStatus(AllocationSite.byId(id)) != EscapeStatus.STACK) {
                                 mark = true;
+                                reason = 4;
                                 break;
                             }
                         }
@@ -2532,6 +2584,7 @@ final class RefCountPlanner {
                                 if (stored.get(id) || returned.get(id) || dispatched.get(id)
                                         || escape.getSiteStatus(AllocationSite.byId(id)) != EscapeStatus.STACK) {
                                     mark = true;
+                                    reason = 5;
                                     break;
                                 }
                             }
@@ -2550,19 +2603,35 @@ final class RefCountPlanner {
                     if (mark) {
                         inst.setRcCyclic(true);
                         marked++;
+                        int r = reason < 0 ? 3 : reason;
+                        why[r]++;
+                        if (effectiveMark(inst, op)) why[MARK_REASONS.length + r]++;
                     }
                 }
             }
-            return new int[]{marked, total, privateCount};
+            int[] out = new int[3 + why.length];
+            out[0] = marked;
+            out[1] = total;
+            out[2] = privateCount;
+            System.arraycopy(why, 0, out, 3, why.length);
+            return out;
         });
         int marked = 0;
         int total = 0;
         int privateCount = 0;
+        int[] why = new int[2 * MARK_REASONS.length];
         for (int[] c : counts) {
             marked += c[0];
             total += c[1];
             privateCount += c[2];
+            for (int r = 0; r < why.length; r++) why[r] += c[3 + r];
         }
+        StringBuilder reasons = new StringBuilder();
+        for (int r = 0; r < MARK_REASONS.length; r++) {
+            reasons.append(r == 0 ? "" : ", ").append(MARK_REASONS[r]).append('=').append(why[r])
+                .append('/').append(why[MARK_REASONS.length + r]);
+        }
+        System.out.println("RefCount: tracked allocation reasons (marked/effective): " + reasons);
         System.out.println("RefCount: " + privateCount + " private buffers excluded from cycle tracking");
         System.out.println("RefCount: " + cyclic.cardinality() + " cyclic allocation site(s) of " + n
             + ", " + marked + " of " + total + " allocation(s) tracked by the cycle collector");
