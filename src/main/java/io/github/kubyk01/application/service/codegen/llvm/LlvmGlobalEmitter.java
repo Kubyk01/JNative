@@ -2278,8 +2278,27 @@ public class LlvmGlobalEmitter {
 
     private final Map<String, FieldNode> arbFields = new ConcurrentHashMap<>();
 
-    private static boolean hasArbSlot(RefCountPlan plan, String cls) {
-        return plan.declaresCount(cls) && plan.isCounted(cls) && plan.getCyclicClasses().contains(cls);
+    private final Map<String, Boolean> arbSlots = new ConcurrentHashMap<>();
+
+    private boolean hasArbSlot(RefCountPlan plan, String cls) {
+        if (!plan.declaresCount(cls) || !plan.isCounted(cls)) return false;
+        return arbSlots.computeIfAbsent(cls, c -> {
+            if (plan.getCyclicClasses().contains(c)) return true;
+            for (String sub : resolver.getSubclasses(c)) {
+                if (plan.getCyclicClasses().contains(sub)) return true;
+            }
+            return false;
+        });
+    }
+
+    private String arbSlotOwner(RefCountPlan plan, String cls) {
+        Set<String> seen = new HashSet<>();
+        for (String c = cls; c != null && !c.equals("java/lang/Object") && seen.add(c); ) {
+            if (plan.declaresCount(c)) return hasArbSlot(plan, c) ? c : null;
+            ClassNode node = resolver.getClassNode(c);
+            c = node == null ? null : node.getSuperName();
+        }
+        return null;
     }
 
     private FieldNode arbField(String owner) {
@@ -2334,10 +2353,11 @@ public class LlvmGlobalEmitter {
             if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
             String sym = "__jnative_arb_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
-            if (hasArbSlot(plan, cls)) {
+            String slotOwner = arbSlotOwner(plan, cls);
+            if (slotOwner != null) {
                 String slot = "__jnative_arbslot_" + RefCountPlan.symbolName(cls);
                 lines.computeIfAbsent(slot, k -> new ArrayList<>())
-                    .add("@" + slot + " = constant i32 " + getFieldOffset(cls, RefCountPlan.ARB_FIELD));
+                    .add("@" + slot + " = constant i32 " + getFieldOffset(slotOwner, RefCountPlan.ARB_FIELD));
             }
         }
         for (String desc : plan.getTrackedArrays()) {

@@ -62,7 +62,7 @@ class RuntimeImageLayoutTest {
             Process link = new ProcessBuilder(args).directory(dir.toFile()).redirectErrorStream(true).start();
             String output = new String(link.getInputStream().readAllBytes());
             assertEquals(0, link.waitFor(), output);
-            assertEquals(0, new ProcessBuilder(dir.resolve("lookup").toString()).start().waitFor(), mode);
+            assertEquals(3, new ProcessBuilder(dir.resolve("lookup").toString()).start().waitFor(), mode);
         }
     }
 

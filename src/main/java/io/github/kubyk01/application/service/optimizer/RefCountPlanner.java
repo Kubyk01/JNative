@@ -910,13 +910,21 @@ final class RefCountPlanner {
         int afterCyclic = seen.size();
         seen.removeAll(plan.getWeakFields());
         int afterWeak = seen.size();
-        seen.removeAll(indirectlyWrittenFields());
+        seen.removeAll(indirectlyWrittenFields(false));
+        if (reflectInfo != null) {
+            for (String raw : reflectInfo.getTargetedFields()) {
+                String key = fieldKey(raw);
+                if (key != null) seen.remove(key);
+            }
+        }
         int afterIndirect = seen.size();
+        seen.removeIf(this::copiedOutsideAnalysis);
+        int afterCopied = seen.size();
         seen.removeIf(this::volatileField);
         System.out.println("RefCount: acyclic field filter: " + total + " field(s) with cells, -" + (total - afterCyclic)
             + " cyclic, -" + (afterCyclic - afterWeak) + " weak, -" + (afterWeak - afterIndirect)
-            + " reflection/VarHandle/Unsafe, -" + (afterIndirect - seen.size()) + " volatile/unresolved, "
-            + seen.size() + " left");
+            + " reflection/VarHandle/Unsafe, -" + (afterIndirect - afterCopied) + " clone/deserialization, -"
+            + (afterCopied - seen.size()) + " volatile/unresolved, " + seen.size() + " left");
         plan.getAcyclicFields().addAll(seen);
         // A type-correct reflective store cannot introduce a back edge through a closed layout.
         Set<String> checked = new HashSet<>();
@@ -1039,6 +1047,25 @@ final class RefCountPlanner {
         }
         return cls && name;
     }
+
+    private boolean copiedOutsideAnalysis(String key) {
+        int dot = key.lastIndexOf('.');
+        String owner = key.substring(0, dot);
+        FieldNode field = resolver.getField(owner, key.substring(dot + 1));
+        boolean serialized = field == null || (field.getAccess() & Opcodes.ACC_TRANSIENT) == 0;
+        List<String> classes = new ArrayList<>(resolver.getSubclasses(owner));
+        classes.add(owner);
+        for (String cls : classes) {
+            int copy = copyKinds.computeIfAbsent(cls, c -> {
+                Set<String> up = ancestors(c);
+                return (up.contains("java/lang/Cloneable") ? 1 : 0) | (up.contains("java/io/Serializable") ? 2 : 0);
+            });
+            if ((copy & 1) != 0 || (serialized && (copy & 2) != 0)) return true;
+        }
+        return false;
+    }
+
+    private final Map<String, Integer> copyKinds = new HashMap<>();
 
     private Set<String> ancestors(String cls) {
         Set<String> out = new HashSet<>();

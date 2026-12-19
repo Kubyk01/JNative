@@ -41,6 +41,7 @@ public class Compiler implements CompilerPort {
     private static final String RUNTIME_SOURCE_RESOURCE_PATH = "jnative_runtime.c";
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
     private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
+    private static final String RUNTIME_DIR_RESOURCE_PATH = "jnative_runtime";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 
@@ -170,6 +171,7 @@ public class Compiler implements CompilerPort {
             extractResource(
                 LAYOUT_HEADER_RESOURCE_PATH,
                 tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
+            extractResourceDir(RUNTIME_DIR_RESOURCE_PATH, tempDir.resolve(RUNTIME_DIR_RESOURCE_PATH));
             Path jniBridgeSource = extractResource(
                 JNI_BRIDGE_RESOURCE_PATH,
                 tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
@@ -1631,6 +1633,42 @@ public class Compiler implements CompilerPort {
             Files.copy(in, destination, StandardCopyOption.REPLACE_EXISTING);
         }
         return destination;
+    }
+
+    private void extractResourceDir(String resourceDir, Path destination) throws IOException {
+        java.net.URL url = Thread.currentThread().getContextClassLoader().getResource(resourceDir);
+        if (url == null) throw new IOException("Required resource not found on classpath: " + resourceDir);
+        java.net.URI uri;
+        try {
+            uri = url.toURI();
+        } catch (java.net.URISyntaxException e) {
+            throw new IOException("Bad resource URI: " + url, e);
+        }
+        java.nio.file.FileSystem jar = null;
+        if ("jar".equals(uri.getScheme())) {
+            try {
+                jar = java.nio.file.FileSystems.newFileSystem(uri, Map.of());
+            } catch (java.nio.file.FileSystemAlreadyExistsException e) {
+                jar = null;
+            }
+        }
+        try {
+            Path root = "jar".equals(uri.getScheme())
+                ? (jar != null ? jar : java.nio.file.FileSystems.getFileSystem(uri)).getPath(resourceDir)
+                : Path.of(uri);
+            List<Path> files;
+            try (var walk = Files.walk(root)) {
+                files = walk.filter(Files::isRegularFile).toList();
+            }
+            if (files.isEmpty()) throw new IOException("Resource directory is empty: " + resourceDir);
+            for (Path file : files) {
+                Path target = destination.resolve(root.relativize(file).toString());
+                Files.createDirectories(target.getParent());
+                Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            if (jar != null) jar.close();
+        }
     }
 
     private List<Path> extractSystemNativeSources(Set<String> usedClasses, Path tempDir)
