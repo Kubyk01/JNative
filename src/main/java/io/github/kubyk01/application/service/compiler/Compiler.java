@@ -255,6 +255,8 @@ public class Compiler implements CompilerPort {
             // ------------------------------------------------------------------
             // 4. Compile.
             // ------------------------------------------------------------------
+            // The JVM only waits on clang/lld from here; collect so G1 returns the analysis heap to the OS.
+            System.gc();
             int threadCount = Math.min(effectiveCores, tasks.size());
             System.out.println("Compiling " + tasks.size() + " translation unit(s) using "
                 + threadCount + " thread(s) (target " + target.triple() + ")...");

@@ -225,6 +225,9 @@ final class RefCountPlanner {
         int candidates = plan.getCyclicClasses().size();
         plan.getCyclicClasses().removeIf(this::hasOnlyCountedEdges);
         markCyclicAllocations(n, stored, returned, cyclic);
+        reportOwnedCycles(n, cyclic);
+        reportUnknownWriters(n);
+        reportUnknownCallers();
         System.out.println("RefCount: removed cycle metadata from "
                 + (candidates - plan.getCyclicClasses().size()) + " acyclic holder class(es)");
         module.setRefCountPlan(plan);
@@ -2537,6 +2540,298 @@ final class RefCountPlanner {
         System.out.println("RefCount: " + cyclic.cardinality() + " cyclic allocation site(s) of " + n
             + ", " + marked + " of " + total + " allocation(s) tracked by the cycle collector");
         explainCycles(n, cyclic);
+    }
+
+    // Diagnostic only (-Djnative.rc.ownedCycles=true): which cyclic classes form a group that is
+    // reachable solely from one owner class, so the group could die with its owner without RC/ARB.
+    // Class-level check; a per-instance ownership proof is still required before using it.
+    private void reportOwnedCycles(int n, BitSet cyclic) {
+        if (!Boolean.getBoolean("jnative.rc.ownedCycles")) return;
+        long started = System.nanoTime();
+        PointsToGraph graph = alias.getGraph();
+        int unknown = AllocationSite.UNKNOWN.getId();
+        final int cap = 12;
+        String[] key = new String[n];
+        for (int s = 0; s < n; s++) if (s != unknown) key[s] = ownedKey(s);
+        Map<String, Set<String>> incoming = new HashMap<>();
+        Map<String, String> pinned = new HashMap<>();
+        Map<String, Integer> cyclicSites = new HashMap<>();
+        for (int s = cyclic.nextSetBit(0); s >= 0 && s < n; s = cyclic.nextSetBit(s + 1)) {
+            if (key[s] != null) cyclicSites.merge(key[s], 1, Integer::sum);
+        }
+        java.util.function.BiConsumer<String, PointsToSet> link = (src, pts) -> {
+            if (pts == null) return;
+            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                int t = pts.id(c);
+                if (t < 0 || t >= n || key[t] == null) continue;
+                Set<String> in = incoming.computeIfAbsent(key[t], k -> new LinkedHashSet<>());
+                if (in.size() < cap || in.contains(src)) in.add(src);
+                else in.add("<many>");
+            }
+        };
+        for (int s = 0; s < n; s++) {
+            if (key[s] == null) continue;
+            for (FieldCell cell : graph.fieldCells(s)) link.accept(key[s], cell.get());
+        }
+        for (var e : graph.getStaticFieldPointsToMap().entrySet()) {
+            PointsToSet pts = e.getValue();
+            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                int t = pts.id(c);
+                if (t >= 0 && t < n && key[t] != null) pinned.putIfAbsent(key[t], "static " + e.getKey());
+            }
+        }
+        if (unknown >= 0 && unknown < n) {
+            for (FieldCell cell : graph.fieldCells(unknown)) {
+                PointsToSet pts = cell.get();
+                if (pts == null) continue;
+                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                    int t = pts.id(c);
+                    if (t >= 0 && t < n && key[t] != null) pinned.putIfAbsent(key[t], "written into unknown object via " + cell.field());
+                }
+            }
+        }
+        for (var e : closureCaptures().entrySet()) {
+            String src = e.getKey() < n && key[e.getKey()] != null ? key[e.getKey()] : "<lambda>";
+            for (Value v : e.getValue()) link.accept(src, alias.getPointsTo(v));
+        }
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) if (f.getEntryBlock() != null) functions.add(f);
+        List<Map<String, String>> parts = LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            Map<String, String> held = new HashMap<>();
+            String owner = f.getOwnerClass() == null ? "?" : f.getOwnerClass();
+            Set<Value> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    List<Value> vals = new ArrayList<>(inst.getOperands());
+                    if (inst.getResult() != null) vals.add(inst.getResult());
+                    for (Value v : vals) {
+                        if (v == null || !seen.add(v) || !isReference(v)) continue;
+                        PointsToSet pts = alias.getPointsTo(v);
+                        if (pts == null) continue;
+                        for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
+                            int t = pts.id(c);
+                            if (t >= 0 && t < n && key[t] != null) held.putIfAbsent(key[t], owner);
+                            if (held.size() > 4096) break;
+                        }
+                    }
+                }
+            }
+            return held;
+        });
+        Map<String, Set<String>> holders = new HashMap<>();
+        for (Map<String, String> part : parts) {
+            for (var e : part.entrySet()) {
+                Set<String> h = holders.computeIfAbsent(e.getKey(), k -> new LinkedHashSet<>());
+                if (h.size() < cap || h.contains(e.getValue())) h.add(e.getValue());
+                else h.add("<many>");
+            }
+        }
+        int passed = 0, passedSites = 0, total = 0, totalSites = 0;
+        List<String> passLines = new ArrayList<>();
+        Map<String, String> verdict = new HashMap<>();
+        List<Map.Entry<String, Integer>> order = new ArrayList<>(cyclicSites.entrySet());
+        order.sort((a, b) -> b.getValue() - a.getValue());
+        for (var e : order) {
+            String k = e.getKey();
+            total++;
+            totalSites += e.getValue();
+            String v = ownedVerdict(k, incoming, holders, pinned);
+            verdict.put(k, v);
+            if (v.startsWith("PASS")) {
+                passed++;
+                passedSites += e.getValue();
+                if (passLines.size() < 30) passLines.add(k + " (" + e.getValue() + " sites): " + v);
+            }
+        }
+        System.out.println("OwnedCycles: " + passed + " of " + total + " cyclic class(es), " + passedSites + " of "
+                + totalSites + " cyclic site(s) have a single owner class (class-level) in "
+                + (System.nanoTime() - started) / 1_000_000 + " ms");
+        for (String line : passLines) System.out.println("OwnedCycles: " + line);
+        String spec = System.getProperty("jnative.rc.ownedCycles.classes", "");
+        for (String k : spec.split(",")) {
+            k = k.trim();
+            if (k.isEmpty()) continue;
+            String v = verdict.containsKey(k) ? verdict.get(k) : ownedVerdict(k, incoming, holders, pinned) + " (not cyclic)";
+            System.out.println("OwnedCycles: target " + k + ": " + v);
+        }
+    }
+
+    // Diagnostic only (-Djnative.rc.unknownWriters=cls1,cls2): the stores that put these classes into
+    // the UNKNOWN object, and where each store's UNKNOWN base value comes from.
+    private void reportUnknownWriters(int n) {
+        String spec = System.getProperty("jnative.rc.unknownWriters", "");
+        if (spec.isBlank()) return;
+        Set<String> targets = new HashSet<>();
+        for (String k : spec.split(",")) if (!k.isBlank()) targets.add(k.trim());
+        int unknown = AllocationSite.UNKNOWN.getId();
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) if (f.getEntryBlock() != null) functions.add(f);
+        List<List<String[]>> parts = LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            List<String[]> out = new ArrayList<>();
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    Opcode op = inst.getOpcode();
+                    if (op != Opcode.PUT_FIELD && op != Opcode.ASTORE) continue;
+                    List<Value> ops = inst.getOperands();
+                    if (ops.size() < 3) continue;
+                    PointsToSet base = alias.getPointsTo(ops.getFirst());
+                    if (base != null && !base.isEmpty() && !base.containsUnknown()) continue;
+                    PointsToSet rhs = alias.getPointsTo(ops.get(2));
+                    if (rhs == null) continue;
+                    for (long c = rhs.cursor(); rhs.has(c); c = rhs.next(c)) {
+                        int t = rhs.id(c);
+                        if (t < 0 || t >= n || t == unknown) continue;
+                        String k = ownedKey(t);
+                        if (k == null || !targets.contains(k)) continue;
+                        String field = op == Opcode.ASTORE ? "[]" : LlvmUtil.extractFieldName(inst);
+                        String baseKind = base == null || base.isEmpty() ? "EMPTY base" : "UNKNOWN base";
+                        out.add(new String[]{k, f.getName() + " " + op + " " + field + " (" + baseKind + ")",
+                                originOf(ops.getFirst(), 4)});
+                        break;
+                    }
+                }
+            }
+            return out;
+        });
+        Map<String, List<String[]>> byTarget = new HashMap<>();
+        for (List<String[]> part : parts) for (String[] r : part) byTarget.computeIfAbsent(r[0], k -> new ArrayList<>()).add(r);
+        for (String k : targets) {
+            List<String[]> rows = byTarget.getOrDefault(k, List.of());
+            System.out.println("UnknownWriters: " + k + ": " + rows.size() + " store(s) into UNKNOWN");
+            Map<String, Integer> origins = new HashMap<>();
+            for (String[] r : rows) origins.merge(r[2], 1, Integer::sum);
+            for (int i = 0; i < Math.min(15, rows.size()); i++) {
+                System.out.println("UnknownWriters:   " + rows.get(i)[1] + " <= base from " + rows.get(i)[2]);
+            }
+            origins.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(10)
+                    .forEach(e -> System.out.println("UnknownWriters:   origin x" + e.getValue() + ": " + e.getKey()));
+        }
+    }
+
+    // Diagnostic only (-Djnative.rc.unknownCallers=owner/Cls.,...): calls on these owners whose receiver
+    // may be the UNKNOWN object, grouped by where that receiver comes from.
+    private void reportUnknownCallers() {
+        String spec = System.getProperty("jnative.rc.unknownCallers", "");
+        if (spec.isBlank()) return;
+        List<String> prefixes = new ArrayList<>();
+        for (String k : spec.split(",")) if (!k.isBlank()) prefixes.add(k.trim());
+        List<Function> functions = new ArrayList<>();
+        for (Function f : module.getFunctions()) if (f.getEntryBlock() != null) functions.add(f);
+        List<List<String[]>> parts = LlvmUtil.parallelMapOrdered(functions, scheduler, f -> {
+            List<String[]> out = new ArrayList<>();
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    Opcode op = inst.getOpcode();
+                    if (op != Opcode.VIRTUAL_CALL && op != Opcode.INTERFACE_CALL && op != Opcode.SPECIAL_CALL) continue;
+                    String callee = LlvmUtil.analysisCalleeName(inst);
+                    if (callee == null) continue;
+                    String prefix = null;
+                    for (String pre : prefixes) if (callee.startsWith(pre)) { prefix = pre; break; }
+                    if (prefix == null || inst.getOperands().isEmpty()) continue;
+                    Value recv = inst.getOperands().getFirst();
+                    PointsToSet pts = alias.getPointsTo(recv);
+                    if (pts != null && !pts.isEmpty() && !pts.containsUnknown()) continue;
+                    out.add(new String[]{prefix, f.getName() + " -> " + callee, originOf(recv, 5)});
+                }
+            }
+            return out;
+        });
+        Map<String, Map<String, Integer>> origins = new HashMap<>();
+        Map<String, Map<String, String>> example = new HashMap<>();
+        for (List<String[]> part : parts) {
+            for (String[] r : part) {
+                origins.computeIfAbsent(r[0], k -> new HashMap<>()).merge(r[2], 1, Integer::sum);
+                example.computeIfAbsent(r[0], k -> new HashMap<>()).putIfAbsent(r[2], r[1]);
+            }
+        }
+        for (String pre : prefixes) {
+            Map<String, Integer> o = origins.getOrDefault(pre, Map.of());
+            System.out.println("UnknownCallers: " + pre + ": " + o.values().stream().mapToInt(Integer::intValue).sum()
+                    + " call(s) with UNKNOWN receiver, " + o.size() + " distinct origin(s)");
+            o.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(20)
+                    .forEach(e -> System.out.println("UnknownCallers:   x" + e.getValue() + " " + e.getKey()
+                            + "   e.g. " + example.get(pre).get(e.getKey())));
+        }
+    }
+
+    private String originOf(Value v, int depth) {
+        if (v instanceof Parameter p) {
+            PointsToSet pp = alias.getPointsTo(p);
+            return "param " + p + (pp == null || pp.isEmpty() ? "{}" : pp.containsUnknown() ? "{?}" : "");
+        }
+        if (!(v instanceof Temporary t) || t.getDefiningInstruction() == null) return String.valueOf(v);
+        Instruction def = t.getDefiningInstruction();
+        Opcode op = def.getOpcode();
+        String here;
+        Value next = null;
+        switch (op) {
+            case GET_FIELD -> { here = "getfield " + LlvmUtil.extractFieldName(def); next = def.getOperands().getFirst(); }
+            case ALOAD -> { here = "aload"; next = def.getOperands().getFirst(); }
+            case GET_STATIC -> here = "getstatic " + LlvmUtil.extractFieldName(def);
+            case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> here = op + " " + LlvmUtil.extractCalleeName(def);
+            case CHECKCAST, CAST, PHI, SELECT -> {
+                here = op.toString();
+                for (Value o : def.getOperands()) {
+                    PointsToSet pts = o == null ? null : alias.getPointsTo(o);
+                    if (pts != null && (pts.isEmpty() || pts.containsUnknown()) && isReference(o)) { next = o; break; }
+                }
+            }
+            default -> here = op.toString();
+        }
+        PointsToSet pts = alias.getPointsTo(v);
+        here += pts == null || pts.isEmpty() ? "{}" : pts.containsUnknown() ? "{?}" : "";
+        if (next == null || depth <= 0) return here;
+        return here + " <- " + originOf(next, depth - 1);
+    }
+
+    private String ownedKey(int s) {
+        Type t = siteType(s);
+        if (t == null) return null;
+        if (t.isArray()) return descriptorOf(t);
+        return t.isReference() ? t.getClassName() : null;
+    }
+
+    private static String ownedClassOf(String key) {
+        if (key.startsWith("[L") && key.endsWith(";")) return null;
+        return key.startsWith("[") ? null : key;
+    }
+
+    private String ownedVerdict(String k, Map<String, Set<String>> incoming, Map<String, Set<String>> holders,
+                                Map<String, String> pinned) {
+        if (pinned.containsKey(k)) return "FAIL pinned: " + pinned.get(k);
+        Set<String> ext = new LinkedHashSet<>(incoming.getOrDefault(k, Set.of()));
+        ext.remove(k);
+        if (ext.contains("<many>")) return "FAIL referenced from >12 classes: " + ext;
+        if (ext.isEmpty()) return "FAIL no heap owner (locals only), holders=" + holders.getOrDefault(k, Set.of());
+        String why = null;
+        for (String owner : ext) {
+            Set<String> group = new LinkedHashSet<>(ext);
+            group.remove(owner);
+            group.add(k);
+            Set<String> allowed = new HashSet<>(group);
+            allowed.add(owner);
+            Set<String> allowedCode = new HashSet<>();
+            allowedCode.add(owner);
+            for (String g : group) {
+                String cls = ownedClassOf(g);
+                if (cls != null) allowedCode.add(cls);
+            }
+            String bad = null;
+            for (String g : group) {
+                if (pinned.containsKey(g)) { bad = g + " pinned: " + pinned.get(g); break; }
+                for (String in : incoming.getOrDefault(g, Set.of())) {
+                    if (!allowed.contains(in)) { bad = g + " also referenced from " + in; break; }
+                }
+                if (bad != null) break;
+                for (String h : holders.getOrDefault(g, Set.of())) {
+                    if (!allowedCode.contains(h)) { bad = g + " held in locals of " + h; break; }
+                }
+                if (bad != null) break;
+            }
+            if (bad == null) return "PASS owner=" + owner + " group=" + group;
+            if (why == null) why = "owner=" + owner + ": " + bad;
+        }
+        return "FAIL " + why + " (heap sources " + ext + ")";
     }
 
     private void explainCycles(int n, BitSet cyclic) {

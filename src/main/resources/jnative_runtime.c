@@ -4773,6 +4773,8 @@ static __thread int     jn_arb_read_depth;
 static __thread int     jn_arb_writing;
 static __thread int     jn_arb_local_repair;
 static uint64_t jn_stat_arb_local, jn_stat_arb_global, jn_stat_arb_waits;
+// Local repair fallbacks: 0 trylock contention, 1 node limit, 2 dead not gone, 3 state/rank, 4 source.
+static uint64_t jn_stat_arb_fail[5];
 static jn_mutex_t       jn_arb_slow_lock = JN_MUTEX_INITIALIZER;
 #define JN_ARB_SLOW_LOCAL 256
 static __thread JnArbNode* jn_arb_slow_local[JN_ARB_SLOW_LOCAL];
@@ -6252,10 +6254,17 @@ static void jn_arb_process(int limited) {
 }
 
 // Never block while growing a repair's lock set. Fall back before editing the graph.
-#define JN_ARB_LOCAL_LIMIT 16
+#define JN_ARB_LOCAL_MAX 512
+// shortcut: JN_ARB_LOCAL_LIMIT env knob (default 16, max 512) is for tuning; fix the default once measured.
+static size_t jn_arb_local_limit = 16;
+__attribute__((constructor)) static void jn_arb_local_limit_init(void) {
+    const char* env = getenv("JN_ARB_LOCAL_LIMIT");
+    int v = env ? atoi(env) : 0;
+    if (v > 0) jn_arb_local_limit = v < JN_ARB_LOCAL_MAX ? (size_t)v : JN_ARB_LOCAL_MAX;
+}
 static int jn_arb_local_lock(JnArbNode** nodes, size_t* count, JnArbNode* node) {
     for (size_t i = 0; i < *count; i++) if (nodes[i] == node) return 1;
-    if (*count == JN_ARB_LOCAL_LIMIT || !jn_arb_node_trylock(node)) return 0;
+    if (*count == jn_arb_local_limit || !jn_arb_node_trylock(node)) return 0;
     nodes[(*count)++] = node;
     return 1;
 }
@@ -6281,7 +6290,7 @@ static void jn_arb_finish_sources(void) {
 // direct targets. Never block on another endpoint while holding the root.
 static int jn_arb_try_source_locked(JnArbNode* root, int queued) {
     if (!queued && jn_arb_sources_n == JN_RECON_CHUNK) return 0;
-    JnArbNode* nodes[JN_ARB_LOCAL_LIMIT] = {root};
+    JnArbNode* nodes[JN_ARB_LOCAL_MAX] = {root};
     size_t count = 1;
     int handled = 0;
     for (JnArbRef* r = JN_ARB_REF(root->outgoing); r; r = JN_ARB_REF(r->next_out)) {
@@ -6312,10 +6321,10 @@ done:
 }
 
 static int jn_arb_try_component(JnArbNode* root) {
-    JnArbNode* nodes[JN_ARB_LOCAL_LIMIT];
+    JnArbNode* nodes[JN_ARB_LOCAL_MAX];
     size_t count = 0;
-    int handled = 0;
-    if (!jn_arb_local_lock(nodes, &count, root)) return 0;
+    int handled = 0, why = 0;
+    if (!jn_arb_local_lock(nodes, &count, root)) goto done;
     if (root->state & JN_ARB_DEAD) {
         // The slow pin kept this unmapped node alive. Retire after the reader grace period.
         if (root->state & JN_ARB_GONE) {
@@ -6323,6 +6332,7 @@ static int jn_arb_try_component(JnArbNode* root) {
             jn_arb_retire_node(root);
             handled = 1;
         }
+        why = 2;
         goto done;
     }
     if (root->parent || jn_arb_rc(root)) {
@@ -6342,34 +6352,38 @@ static int jn_arb_try_component(JnArbNode* root) {
             goto done;
         }
         handled = jn_arb_try_source_locked(root, 1);
+        why = 4;
         goto done;
     }
     // Only the parent tree can become loose. Lock its incident edges and
     // the ancestor chains that adoption may rerank, including external parents.
-    JnArbNode* tree[JN_ARB_LOCAL_LIMIT] = {root};
+    JnArbNode* tree[JN_ARB_LOCAL_MAX] = {root};
     size_t tree_n = 1;
+    why = 1;
     for (size_t i = 0; i < tree_n; i++) {
         JnArbNode* v = tree[i];
-        if (v->nrefs > JN_ARB_LOCAL_LIMIT) goto done;
+        if (v->nrefs > jn_arb_local_limit) goto done;
         for (JnArbRef* r = JN_ARB_REF(v->incoming); r; r = JN_ARB_REF(r->next_in)) {
             JnArbNode* from = JN_ARB_NODE(r->from);
             for (size_t depth = 0; from; depth++) {
-                if (depth == JN_ARB_LOCAL_LIMIT || !jn_arb_local_lock(nodes, &count, from)) goto done;
+                if (depth == jn_arb_local_limit) goto done;
+                if (!jn_arb_local_lock(nodes, &count, from)) { why = count == jn_arb_local_limit; goto done; }
                 from = JN_ARB_NODE(from->parent);
             }
         }
         for (JnArbRef* r = JN_ARB_REF(v->outgoing); r; r = JN_ARB_REF(r->next_out)) {
             JnArbNode* to = JN_ARB_NODE(r->to);
-            if (!jn_arb_local_lock(nodes, &count, to)) goto done;
+            if (!jn_arb_local_lock(nodes, &count, to)) { why = count == jn_arb_local_limit; goto done; }
             if (JN_ARB_NODE(to->parent) == v) {
-                if (tree_n == JN_ARB_LOCAL_LIMIT) goto done;
+                if (tree_n == jn_arb_local_limit) goto done;
                 tree[tree_n++] = to;
             }
         }
     }
+    why = 3;
     for (size_t i = 0; i < count; i++) {
         if ((nodes[i]->state & (JN_ARB_DEAD | JN_ARB_LOOSE | JN_ARB_QUEUED))
-                || nodes[i]->rank >= JN_ARB_RANK_LIMIT - JN_ARB_LOCAL_LIMIT) goto done;
+                || nodes[i]->rank >= JN_ARB_RANK_LIMIT - JN_ARB_LOCAL_MAX) goto done;
     }
     root->state &= ~JN_ARB_SLOW;
     jn_arb_local_repair = 1;
@@ -6377,6 +6391,7 @@ static int jn_arb_try_component(JnArbNode* root) {
     jn_arb_local_repair = 0;
     handled = 1;
 done:
+    if (!handled && jn_stats_on) __atomic_add_fetch(&jn_stat_arb_fail[why], 1, __ATOMIC_RELAXED);
     while (count) jn_arb_node_unlock(nodes[--count]);
     return handled;
 }
@@ -10207,10 +10222,13 @@ static void* jn_stats_thread(void* arg) {
         elapsed += seconds;
         if (jn_birth) jn_life_report(elapsed);
 #define JN_READ_STAT(v) ((unsigned long long)__atomic_load_n(&(v), __ATOMIC_RELAXED))
-        fprintf(stderr, "RCSTATS arb_local=%llu arb_global=%llu arb_gate_slow=%llu repairs=%llu repair_nodes=%llu repair_freed=%llu queued=%llu\n",
+        fprintf(stderr, "RCSTATS arb_local=%llu arb_global=%llu arb_gate_slow=%llu repairs=%llu repair_nodes=%llu repair_freed=%llu queued=%llu"
+                " fail_contended=%llu fail_limit=%llu fail_dead=%llu fail_state=%llu fail_source=%llu\n",
                 JN_READ_STAT(jn_stat_arb_local), JN_READ_STAT(jn_stat_arb_global), JN_READ_STAT(jn_stat_arb_waits),
                 JN_READ_STAT(jn_stat_arb_repairs), JN_READ_STAT(jn_stat_arb_repair_nodes),
-                JN_READ_STAT(jn_stat_arb_repair_freed), JN_READ_STAT(jn_arb_slow_n));
+                JN_READ_STAT(jn_stat_arb_repair_freed), JN_READ_STAT(jn_arb_slow_n),
+                JN_READ_STAT(jn_stat_arb_fail[0]), JN_READ_STAT(jn_stat_arb_fail[1]), JN_READ_STAT(jn_stat_arb_fail[2]),
+                JN_READ_STAT(jn_stat_arb_fail[3]), JN_READ_STAT(jn_stat_arb_fail[4]));
 #ifdef _WIN32
         // Avoid walking mutable object graphs from a diagnostic thread.
         unsigned long long allocs = JN_READ_STAT(jn_stat_obj_allocs), frees = JN_READ_STAT(jn_stat_obj_frees);

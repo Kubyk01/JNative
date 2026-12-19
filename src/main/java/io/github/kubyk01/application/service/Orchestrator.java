@@ -507,6 +507,8 @@ public class Orchestrator implements OrchestratorPort {
             return;
         }
         System.out.println("Generated " + llPaths.size() + " compilation unit(s) in " + genDir);
+        llvmGen = null;
+        embedded = null;
 
         // --- 11. Native compilation ---------------------------------------
         if (!noCompile) {
