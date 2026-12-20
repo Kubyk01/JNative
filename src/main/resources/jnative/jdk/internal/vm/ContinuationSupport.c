@@ -5,7 +5,7 @@
 #include "jnative_runtime.h"
 
 int32_t __jnative_fn_jdk_internal_vm_ContinuationSupport_isSupported0___Z(void) {
-    return 1;
+    return 0;
 }
 
 void __jnative_fn_jdk_internal_vm_Continuation_registerNatives___V(void) {

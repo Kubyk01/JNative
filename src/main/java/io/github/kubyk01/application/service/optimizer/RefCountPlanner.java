@@ -2098,12 +2098,31 @@ final class RefCountPlanner {
             Value tv = terminatorValue(b.getTerminator());
             if (tv instanceof Temporary) uses.computeIfAbsent(tv, k -> new ArrayList<>()).add(new Use(b, insts.size(), null));
         }
+        Set<Instruction> whole = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (boolean grew = true; grew; ) {
+            grew = false;
+            for (BasicBlock b : f.getBlocks()) {
+                for (Instruction inst : b.getInstructions()) {
+                    if (whole.contains(inst) || !isBorrowCandidate(inst) || !isFinalFieldLoad(inst)) continue;
+                    Value owner = inst.getOperands().getFirst();
+                    if (owner instanceof Parameter || owner instanceof Constant
+                            || (owner instanceof Temporary t && whole.contains(t.getDefiningInstruction()))) {
+                        whole.add(inst);
+                        grew = true;
+                    }
+                }
+            }
+        }
         Map<Instruction, Integer> windows = new IdentityHashMap<>();
         for (BasicBlock b : f.getBlocks()) {
             List<Instruction> insts = b.getInstructions();
             for (int i = 0; i < insts.size(); i++) {
                 Instruction inst = insts.get(i);
                 if (!isBorrowCandidate(inst)) continue;
+                if (whole.contains(inst)) {
+                    windows.put(inst, Integer.MAX_VALUE);
+                    continue;
+                }
                 List<Use> us = uses.getOrDefault(inst.getResult(), List.of());
                 int last = i;
                 boolean ok = true;
