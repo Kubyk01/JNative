@@ -945,6 +945,7 @@ extern void __jnative_monitor_notify(void* obj, int all);
  */
 extern void __jnative_free(void* p);
 extern void __jnative_free_fast(void* p);
+extern void __jnative_free_plain(void* p);
 
 /* ============================================================================
  *  Virtual destructor dispatch.
@@ -1057,8 +1058,10 @@ extern int  __jnative_dtor_enter(void* this_obj);
 extern void __jnative_dtor_unclaim(void* this_obj);
 extern void __jnative_free(void* p);
 extern void __jnative_free_fast(void* p);
+extern void __jnative_free_plain(void* p);
 extern void    __jnative_share(void* p);
 extern int32_t __jnative_release_owner(void* p);
+extern int32_t __jnative_release_owner_object(void* p);
 extern void    __jnative_free_owned(void* p);
 extern void    __jnative_free_unshared(void* p);
 extern void    __jnative_free_unshared_object(void* p);

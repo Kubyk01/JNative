@@ -510,6 +510,7 @@ static void jn_ref_release(void* self, void* v);
 #define JN_OBJ_MAX          16384
 #define JN_OBJ_REFILL_BYTES ((size_t)64 << 10)
 #define JN_OBJ_FREE_BATCH   1024
+#define JN_OBJ_LOCAL_BYTES  ((size_t)16 << 20)
 #define JN_LARGE_HDR        16
 #define JN_LARGE_MAGIC      0x4a4e4c4152474521ULL
 #define JN_CHUNK_LARGE      0xFF
@@ -1561,19 +1562,11 @@ static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
 
 // Bound retained bytes per size class, including large, rarely reused cells.
 static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
-    size_t budget = jn_refill_bytes[c] ? jn_refill_bytes[c] : JN_HEAP_PAGE;
-    size_t batch = budget / jn_obj_class_size(c);
-    if (batch > JN_OBJ_FREE_BATCH) batch = JN_OBJ_FREE_BATCH;
-    if (batch < 2) batch = 2;
-    if (jn_obj_local_n[c] >= 2 * batch) {
-        jn_obj_publish(c, batch);
-        if (budget > JN_HEAP_PAGE) {
-            jn_refill_bytes[c] = (uint32_t)(budget / 2);
-            jn_obj_free_limit[c] = 0;
-            return;
-        }
-    }
-    jn_obj_free_limit[c] = (uint32_t)(2 * batch);
+    size_t keep = JN_OBJ_LOCAL_BYTES / jn_obj_class_size(c);
+    if (keep < 4) keep = 4;
+    size_t batch = keep / 2 < JN_OBJ_FREE_BATCH ? keep / 2 : JN_OBJ_FREE_BATCH;
+    if (jn_obj_local_n[c] >= keep) jn_obj_publish(c, batch);
+    jn_obj_free_limit[c] = (uint32_t)keep;
 }
 
 static inline void jn_obj_push_local(void* p, unsigned c) {
@@ -1857,6 +1850,14 @@ void __jnative_free_fast(void* p) {
     jn_obj_free(p);
 }
 
+void __jnative_free_plain(void* p) {
+    if (p == NULL) return;
+    uintptr_t addr = (uintptr_t)p;
+    if (jnative_static_low != 0 && jnative_static_high != 0
+        && addr >= jnative_static_low && addr < jnative_static_high) return;
+    jn_obj_free(p);
+}
+
 typedef void (*jnative_destructor_fn)(void*);
 static jnative_destructor_fn jnative_destructor_for(void* key);
 static int jn_rc_managed_array(void* p);
@@ -1873,6 +1874,35 @@ static size_t            jnative_share_cap;
 static size_t            jnative_share_used;
 JN_LINE(int64_t, jnative_share_live, 0);
 #define jnative_share_live (jnative_share_live_line.v)
+#define JN_SHARED_CLASSES 1024
+static void* jnative_shared_classes[JN_SHARED_CLASSES];
+static int   jnative_shared_overflow;
+
+static void jnative_note_shared_class(void* type_word) {
+    size_t mask = JN_SHARED_CLASSES - 1;
+    size_t idx = (size_t)(jnative_mix((uintptr_t)type_word) & mask);
+    for (size_t probe = 0; probe < JN_SHARED_CLASSES; probe++, idx = (idx + 1) & mask) {
+        void* k = __atomic_load_n(&jnative_shared_classes[idx], __ATOMIC_RELAXED);
+        if (k == type_word) return;
+        if (k == NULL) {
+            __atomic_store_n(&jnative_shared_classes[idx], type_word, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    __atomic_store_n(&jnative_shared_overflow, 1, __ATOMIC_RELEASE);
+}
+
+static int jnative_class_shared(void* type_word) {
+    if (__atomic_load_n(&jnative_shared_overflow, __ATOMIC_ACQUIRE)) return 1;
+    size_t mask = JN_SHARED_CLASSES - 1;
+    size_t idx = (size_t)(jnative_mix((uintptr_t)type_word) & mask);
+    for (size_t probe = 0; probe < JN_SHARED_CLASSES; probe++, idx = (idx + 1) & mask) {
+        void* k = __atomic_load_n(&jnative_shared_classes[idx], __ATOMIC_ACQUIRE);
+        if (k == type_word) return 1;
+        if (k == NULL) return 0;
+    }
+    return 1;
+}
 
 static int jnative_share_grow(void) {
     size_t new_cap = jnative_share_cap == 0 ? 1024 : jnative_share_cap * 2;
@@ -1922,6 +1952,7 @@ void __jnative_share(void* p) {
     void* type_word = jn_obj_class(p);
     if (type_word == NULL || jnative_destructor_for(type_word) == NULL) return;
     jn_mutex_lock(&jnative_share_lock);
+    jnative_note_shared_class(type_word);
     if ((jnative_share_used + 1) * 2 > jnative_share_cap && !jnative_share_grow()) {
         jn_mutex_unlock(&jnative_share_lock);
         __jnative_throw_out_of_memory_error_ctx("__jnative_share");
@@ -1941,13 +1972,25 @@ void __jnative_share(void* p) {
     jn_mutex_unlock(&jnative_share_lock);
 }
 
+static int32_t jnative_release_shared(void* p);
+
 int32_t __jnative_release_owner(void* p) {
     if (p == NULL) return 0;
     if (jn_rc_managed_array(p)) {
         jn_rc_static_drop(p);
         return 0;
     }
+    return jnative_release_shared(p);
+}
+
+int32_t __jnative_release_owner_object(void* p) {
+    if (p == NULL) return 0;
+    return jnative_release_shared(p);
+}
+
+static int32_t jnative_release_shared(void* p) {
     if (__atomic_load_n(&jnative_share_live, __ATOMIC_ACQUIRE) == 0) return 1;
+    if (!jnative_class_shared(jn_obj_class(p))) return 1;
     uintptr_t addr = (uintptr_t)p;
     jn_mutex_lock(&jnative_share_lock);
     int32_t last_owner = 1;

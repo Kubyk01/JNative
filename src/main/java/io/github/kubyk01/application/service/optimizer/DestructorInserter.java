@@ -1643,7 +1643,8 @@ private void emitDestructionGuard(BasicBlock entry,
                                        Parameter thisParam,
                                        BasicBlock returnBlock,
                                        BasicBlock bodyFast,
-                                       BasicBlock bodySlow) {
+                                       BasicBlock bodySlow,
+                                       boolean object) {
         Function func = entry.getFunction();
         if (func == null) {
             throw new IllegalStateException(
@@ -1688,9 +1689,9 @@ private void emitDestructionGuard(BasicBlock entry,
         entry.addSuccessor(entryAfterNull);
 
         // Object.clone() leaves the copied children with several owners; only the last one destroys them.
+        String release = object ? "__jnative_release_owner_object" : "__jnative_release_owner";
         Instruction ownerCall = new Instruction(Opcode.STATIC_CALL);
-        ownerCall.addOperand(new Constant(
-            Type.reference("__jnative_release_owner"), "__jnative_release_owner"));
+        ownerCall.addOperand(new Constant(Type.reference(release), release));
         ownerCall.addOperand(thisParam);
         Temporary ownerResult = new Temporary(Type.INT);
         ownerCall.setResult(ownerResult);
@@ -1945,7 +1946,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, thisParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, thisParam, returnBlock, bodyFast, bodySlow, true);
 
         List<FieldNode> ownedFields = collectAllReferenceFields(classNode);
         for (FieldNode field : ownedFields) {
@@ -1980,9 +1981,10 @@ private void emitDestructionGuard(BasicBlock entry,
             emitFieldDestruction(bodyFast, fieldValue, fieldType);
         }
 
+        String selfFree = refCounts != null && refCounts.uncountedLayout(className)
+            ? "__jnative_free_plain" : "__jnative_free_fast";
         Instruction freeFast = new Instruction(Opcode.STATIC_CALL);
-        freeFast.addOperand(new Constant(
-            Type.reference("__jnative_free_fast"), "__jnative_free_fast"));
+        freeFast.addOperand(new Constant(Type.reference(selfFree), selfFree));
         freeFast.addOperand(thisParam);
         bodyFast.addInstruction(freeFast);
         bodyFast.setTerminator(new ReturnTerminator(null));
@@ -2117,7 +2119,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow, false);
 
         // ---- Fast path: loop over elements, destroy each, then __jnative_free_fast ----
         // body: len = arraylength(arr); store local[1] = 0; br loop_header
@@ -2312,7 +2314,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow, false);
 
         // Fast path — no shutdown checks, no claim bookkeeping.
         String fastCallee = releasing != null ? releasing : "__jnative_free_fast";

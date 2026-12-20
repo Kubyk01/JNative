@@ -435,6 +435,7 @@ public class DestructorSimplifier {
                     if (arg == thisParam) {
                         // Self free
                         if (!callee.equals("__jnative_free_fast")
+                            && !callee.equals("__jnative_free_plain")
                             && !callee.equals("__jnative_free")) {
                             return null;
                         }
@@ -445,6 +446,7 @@ public class DestructorSimplifier {
                         if (fieldName == null) return null;
 
                         if (callee.equals("__jnative_free_fast")
+                            || callee.equals("__jnative_free_plain")
                             || callee.equals("__jnative_free")) {
                             fieldNames.add(fieldName);
                         } else if (callee.startsWith("__destruct_")) {

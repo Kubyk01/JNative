@@ -1421,6 +1421,15 @@ final class RefCountPlanner {
         return cls;
     }
 
+    boolean uncountedLayout(String cls) {
+        Set<String> seen = new HashSet<>();
+        for (String c = cls; c != null; c = superOf(c)) {
+            ClassNode node = resolver.getClassNode(c);
+            if (node == null || node.isExternal() || !seen.add(c) || plan.isCounted(c)) return false;
+        }
+        return true;
+    }
+
     private String superOf(String cls) {
         ClassNode node = resolver.getClassNode(cls);
         if (node == null) return null;
@@ -2570,8 +2579,8 @@ final class RefCountPlanner {
                     }
                     if (mark && op == Opcode.NEW && !inst.getOperands().isEmpty()
                             && inst.getOperands().getFirst() instanceof Constant owner
-                            && owner.getValue() instanceof String name && plan.isCounted(name)
-                            && !plan.getCyclicClasses().contains(name)) mark = false;
+                            && owner.getValue() instanceof String name
+                            && (plan.isCounted(name) ? !plan.getCyclicClasses().contains(name) : uncountedLayout(name))) mark = false;
                     if (op == Opcode.NEW_ARRAY && inst.getResult().getType().isArray()) {
                         Type array = inst.getResult().getType();
                         Type element = array.getElementType();
