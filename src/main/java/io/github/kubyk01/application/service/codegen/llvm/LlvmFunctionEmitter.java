@@ -50,6 +50,13 @@ import static io.github.kubyk01.util.LlvmUtil.getElementSizeOfType;
 @RequiredArgsConstructor
 public class LlvmFunctionEmitter {
 
+    private static final String TBAA_ROOT = "!{!\"jnative tbaa\"}";
+    private static final String TBAA_LEN_TYPE = "!{!\"jnative array length\", " + TBAA_ROOT + ", i64 0}";
+    private static final String TBAA_ELEM_TYPE = "!{!\"jnative array element\", " + TBAA_ROOT + ", i64 0}";
+    private static final String TBAA_LEN = ", !tbaa !{" + TBAA_LEN_TYPE + ", " + TBAA_LEN_TYPE + ", i64 0}";
+    private static final String TBAA_ELEM = ", !tbaa !{" + TBAA_ELEM_TYPE + ", " + TBAA_ELEM_TYPE + ", i64 0}";
+
+
     private static final String LAZY_CLINIT_WRAPPER_PREFIX = "fn___lazy_clinit_run_";
     private static final String CLINIT_SUFFIX = "__clinit____V";
 
@@ -2673,7 +2680,7 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                         .append(" to i32*\n");
                 sb.append("  store i32 ").append(sizeRef).append(", i32* ")
-                        .append(lenPtrI32).append("\n");
+                        .append(lenPtrI32).append(TBAA_LEN).append("\n");
 
                 String esPtr = newAux("esptr");
                 sb.append("  ").append(esPtr)
@@ -2881,7 +2888,7 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                         .append(" to i32*\n");
                 sb.append("  ").append(resultName).append(" = load i32, i32* ")
-                        .append(lenPtrI32).append("\n");
+                        .append(lenPtrI32).append(TBAA_LEN).append("\n");
                 break;
             }
 
@@ -2932,7 +2939,7 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                         .append(" to ").append(llvmType).append("*\n");
                 sb.append("  ").append(resultName).append(" = load ").append(llvmType)
-                        .append(", ").append(llvmType).append("* ").append(ptrCast).append("\n");
+                        .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM).append("\n");
                 break;
             }
 
@@ -2979,7 +2986,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                             .append(" to ").append(llvmType).append("*\n");
                     sb.append("  store ").append(llvmType).append(" ").append(valConverted)
-                            .append(", ").append(llvmType).append("* ").append(ptrCast).append("\n");
+                            .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM).append("\n");
                 }
                 break;
             }
@@ -4821,7 +4828,7 @@ public class LlvmFunctionEmitter {
         sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                 .append(" to i32*\n");
         sb.append("  ").append(len).append(" = load i32, i32* ")
-                .append(lenPtrI32).append("\n");
+                .append(lenPtrI32).append(TBAA_LEN).append("\n");
         String chk1 = newAux("bnd_chk1");
         String chk2 = newAux("bnd_chk2");
         String ok = newAux("bnd_ok");

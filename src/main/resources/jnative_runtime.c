@@ -511,6 +511,8 @@ static void jn_ref_release(void* self, void* v);
 #define JN_OBJ_REFILL_BYTES ((size_t)64 << 10)
 #define JN_OBJ_FREE_BATCH   1024
 #define JN_OBJ_LOCAL_BYTES  ((size_t)16 << 20)
+#define JN_OBJ_LOCAL_TOTAL  ((size_t)32 << 20)
+#define JN_OBJ_LOCAL_STEP   ((size_t)256 << 10)
 #define JN_LARGE_HDR        16
 #define JN_LARGE_MAGIC      0x4a4e4c4152474521ULL
 #define JN_CHUNK_LARGE      0xFF
@@ -1562,11 +1564,25 @@ static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
 
 // Bound retained bytes per size class, including large, rarely reused cells.
 static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
-    size_t keep = JN_OBJ_LOCAL_BYTES / jn_obj_class_size(c);
+    size_t sz = jn_obj_class_size(c);
+    size_t keep = JN_OBJ_LOCAL_BYTES / sz;
     if (keep < 4) keep = 4;
     size_t batch = keep / 2 < JN_OBJ_FREE_BATCH ? keep / 2 : JN_OBJ_FREE_BATCH;
-    if (jn_obj_local_n[c] >= keep) jn_obj_publish(c, batch);
-    jn_obj_free_limit[c] = (uint32_t)keep;
+    size_t total = 0;
+    for (unsigned i = 0; i < JN_OBJ_CLASSES; i++) total += jn_obj_local_n[i] * jn_obj_class_size(i);
+    while (jn_obj_local_n[c] > 0 && (jn_obj_local_n[c] >= keep || total > JN_OBJ_LOCAL_TOTAL)) {
+        size_t before = jn_obj_local_n[c];
+        jn_obj_publish(c, batch);
+        size_t gone = before - jn_obj_local_n[c];
+        if (gone == 0) break;
+        total -= gone * sz;
+    }
+    size_t step = JN_OBJ_LOCAL_STEP / sz;
+    if (step < 16) step = 16;
+    size_t limit = jn_obj_local_n[c] + step;
+    if (limit > keep) limit = keep;
+    if (limit <= jn_obj_local_n[c]) limit = jn_obj_local_n[c] + 1;
+    jn_obj_free_limit[c] = (uint32_t)limit;
 }
 
 static inline void jn_obj_push_local(void* p, unsigned c) {
@@ -4141,18 +4157,26 @@ static void jn_idle_reconcile(void) {
 #endif
 }
 
-static inline void jn_safepoint(JnHoldThread* t) {
-    static __thread unsigned idle_budget;
+static __thread unsigned jn_idle_budget;
+
+static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t);
+
+static inline __attribute__((always_inline)) void jn_safepoint(JnHoldThread* t) {
     jn_safepoint_ack(t);
     if (jn_recon_active) return;
     // Coalesce idle scheduler polls only. Never defer an epoch handshake
     // or a full local batch, even in a tight loop on a single mutator.
-    if (idle_budget && jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) < JN_ZCT_BATCH
+    if (__builtin_expect(jn_idle_budget != 0, 1)
+        && jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) < JN_ZCT_BATCH
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED)) {
-        --idle_budget;
+        --jn_idle_budget;
         return;
     }
-    idle_budget = 0;
+    jn_safepoint_slow(t);
+}
+
+static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
+    jn_idle_budget = 0;
     if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) {
         // Producers help only under pressure. No second snapshot can be
         // published until all participants have left this one.
@@ -4164,7 +4188,7 @@ static inline void jn_safepoint(JnHoldThread* t) {
     }
     if (__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED) != 0
         || jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= JN_ZCT_BATCH) jn_recon_step(t);
-    else idle_budget = 15;
+    else jn_idle_budget = 15;
 }
 
 void* __jnative_block_begin(void) {
