@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import static io.github.kubyk01.util.LlvmUtil.canonicalCalleeKey;
 import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
-import static io.github.kubyk01.util.LlvmUtil.isAllocation;
+import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
 import static io.github.kubyk01.util.LlvmUtil.isLazyClinitWrapper;
 
 /**
@@ -130,7 +130,7 @@ public class InterproceduralEscape {
             if (func.getEntryBlock() == null) continue;
             for (BasicBlock block : func.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
-                    if (isAllocation(inst.getOpcode()) && inst.getResult() != null) {
+                    if (isPointsToAllocation(inst) && inst.getResult() != null) {
                         PointsToSet pts = aliasResult.getPointsTo(inst.getResult());
                         for (AllocationSite site : pts.getSites()) {
                             globalStatus.put(site, EscapeStatus.STACK);

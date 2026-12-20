@@ -15,6 +15,7 @@ import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.*;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -145,6 +146,7 @@ public class DestructorInserter {
         // Every insertion edits only the block of its destruction point, so
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
+        Set<DestructionPoint> regionPoints = applyRegions();
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> entry
             : lifetimeResult.getDestructionPoints().entrySet()) {
@@ -153,6 +155,7 @@ public class DestructorInserter {
 
             if (lifetimeResult.getShallowSites().contains(site)) {
                 for (DestructionPoint dp : entry.getValue()) {
+                    if (regionPoints.contains(dp)) continue;
                     byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
                         .add(new PendingDestructor(site, dp, null));
                 }
@@ -173,6 +176,7 @@ public class DestructorInserter {
                 continue;
             }
             for (DestructionPoint dp : entry.getValue()) {
+                if (regionPoints.contains(dp)) continue;
                 byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
                     .add(new PendingDestructor(site, dp, dtor));
             }
@@ -218,13 +222,16 @@ public class DestructorInserter {
         containerBorrows.compute();
         Set<String> ownedArrayFields = new HashSet<>();
         for (List<String> keys : containerBorrows.ownedArrayFields().values()) ownedArrayFields.addAll(keys);
-        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields);
+        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields, deathStores);
         createStorageReleases();
         instrumentContainerArrays();
         atomicSlots = new AtomicSlotArrays(module, resolver, aliasResult, escapeResult, reflectInfo, scheduler);
         atomicSlots.compute();
         instrumentAtomicSlots();
         int instrumented = instrumentFieldOverwrites(lifetimeResult.getLiveOut());
+        markFreshStores();
+        new UnsharedObjects(module, resolver, aliasResult, refCounts::countedSite, refCounts.containedSites(),
+            refCounts.plan(), scheduler).compute();
         if (instrumented > 0) {
             log.info("DestructorInserter: instrumented {} field-overwrite release(s)",
                 instrumented);
@@ -232,6 +239,81 @@ public class DestructorInserter {
 
         log.info("Destructor insertion: {} destructor(s) generated",
             generated);
+    }
+
+    private void markFreshStores() {
+        int marked = 0;
+        for (Function f : module.getFunctions()) {
+            BasicBlock entry = f.getEntryBlock();
+            if (entry == null || f.getParameters().isEmpty()) continue;
+            List<Instruction> insts = entry.getInstructions();
+            for (int i = 0; i < insts.size(); i++) {
+                Instruction x = insts.get(i);
+                if (x.getOpcode() != Opcode.PUT_FIELD || !x.isRcStore() || x.isRcWeak()) continue;
+                String key = LlvmUtil.extractFieldName(x);
+                int dot = key == null ? -1 : key.lastIndexOf('.');
+                if (dot <= 0) continue;
+                FieldNode field = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+                if (field == null || (field.getAccess() & Opcodes.ACC_VOLATILE) != 0) continue;
+                if (firstConstructorStore(f, entry, i, key)) {
+                    x.setRcFresh(true);
+                    marked++;
+                }
+            }
+        }
+        System.out.println("DestructorInserter: " + marked + " fresh constructor store(s)");
+    }
+
+    private Set<DestructionPoint> applyRegions() {
+        Set<DestructionPoint> handled = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (refCounts == null) return handled;
+        OwnedObjectFields.RegionPlan plan = refCounts.regionPlan();
+        if (plan.calls().isEmpty()) return handled;
+        for (Instruction x : plan.allocations()) x.setRegionAlloc(true);
+        Map<Value, Temporary> handles = new IdentityHashMap<>();
+        for (OwnedObjectFields.RegionCall rc : plan.calls()) {
+            Instruction call = rc.call();
+            BasicBlock block = null;
+            for (BasicBlock b : rc.function().getBlocks()) {
+                if (b.getInstructions().contains(call)) {
+                    block = b;
+                    break;
+                }
+            }
+            if (block == null) continue;
+            List<Instruction> insts = block.getInstructions();
+            int idx = insts.indexOf(call);
+            Instruction enter = runtimeCall(block, "__jnative_region_enter");
+            Temporary handle = new Temporary(Type.LONG);
+            enter.setResult(handle);
+            handle.setDefiningInstruction(enter);
+            insts.add(idx, enter);
+            insts.add(idx + 2, runtimeCall(block, "__jnative_region_leave", handle));
+            for (Value v : rc.aliases()) handles.put(v, handle);
+        }
+        Map<BasicBlock, Map<Instruction, Set<Temporary>>> placed = new IdentityHashMap<>();
+        Map<BasicBlock, Set<Temporary>> placedAtEnd = new IdentityHashMap<>();
+        for (Set<DestructionPoint> points : lifetimeResult.getDestructionPoints().values()) {
+            for (DestructionPoint dp : points) {
+                Temporary handle = handles.get(dp.getObjectRef());
+                if (handle == null) continue;
+                handled.add(dp);
+                BasicBlock block = dp.getBlock();
+                Instruction before = dp.getBeforeInstruction();
+                Set<Temporary> done = before == null
+                    ? placedAtEnd.computeIfAbsent(block, k -> Collections.newSetFromMap(new IdentityHashMap<>()))
+                    : placed.computeIfAbsent(block, k -> new IdentityHashMap<>())
+                        .computeIfAbsent(before, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
+                if (!done.add(handle)) continue;
+                List<Instruction> insts = block.getInstructions();
+                int index = before == null ? insts.size() : insts.indexOf(before);
+                if (index < 0) index = insts.size();
+                insts.add(index, runtimeCall(block, "__jnative_region_free", handle));
+            }
+        }
+        System.out.println("DestructorInserter: " + plan.calls().size() + " region call(s), "
+            + plan.allocations().size() + " region allocation site(s)");
+        return handled;
     }
 
     private record PendingDestructor(AllocationSite site, DestructionPoint point, Function dtor) {}
@@ -305,7 +387,7 @@ public class DestructorInserter {
             }
         }
 
-        buildInboundEdges();
+        inbound = new InboundEdges(aliasResult.getGraph(), AllocationSite.count());
         List<Function> functions = new ArrayList<>();
         for (Function func : new ArrayList<>(module.getFunctions())) {
             if (func.getEntryBlock() == null || func.getName().startsWith(ContainerArrayBorrows.STORAGE_PREFIX)) continue;
@@ -317,6 +399,7 @@ public class DestructorInserter {
                 func -> instrumentFieldOverwrites(func, liveOut))) {
             processed += count;
         }
+        inbound = null;
         return processed;
     }
 
@@ -325,7 +408,7 @@ public class DestructorInserter {
         Deque<BasicBlock> pending = new ArrayDeque<>(func.getBlocks());
         int processed = 0;
         while (!pending.isEmpty()) {
-            BasicBlock tail = instrumentOneBlock(pending.poll(), liveOut, splitId);
+            BasicBlock tail = instrumentOneBlock(func, pending.poll(), liveOut, splitId);
             if (tail != null) {
                 pending.add(tail);
             }
@@ -342,6 +425,7 @@ public class DestructorInserter {
      *         must enqueue the returned tail for further processing.
      */
     private BasicBlock instrumentOneBlock(
+        Function func,
         BasicBlock block,
         Map<BasicBlock, Set<AllocationSite>> liveOut,
         int[] splitId) {
@@ -355,7 +439,9 @@ public class DestructorInserter {
                 || deathStores.contains(inst)
                 || (containerBorrows != null && containerBorrows.instrumentedKey(inst) != null)
                 || !shouldInstrumentPutField(inst)
-                || !oldValueIsDead(inst, block, liveOut)) {
+                || (refCounts.ownedObjectField(inst) == null && !oldValueIsDead(inst, block, liveOut))
+                || (refCounts.ownedObjectField(inst) != null
+                    && firstConstructorStore(func, block, i, refCounts.ownedObjectField(inst)))) {
                 i++;
                 continue;
             }
@@ -391,8 +477,48 @@ public class DestructorInserter {
         return null;
     }
 
+    // A constructor's first write to its own field always replaces null.
+    private boolean firstConstructorStore(Function f, BasicBlock block, int index, String key) {
+        if (block != f.getEntryBlock() || f.getParameters().isEmpty()) return false;
+        Instruction store = block.getInstructions().get(index);
+        if (store.getOperands().getFirst() != f.getParameters().getFirst()) return false;
+        String cls = key.substring(0, key.lastIndexOf('.'));
+        ClassNode node = resolver.getClassNode(cls);
+        if (node == null || node.getMethods() == null) return false;
+        boolean constructor = false;
+        for (var m : node.getMethods()) {
+            if ("<init>".equals(m.getName())
+                    && f.getName().equals(LlvmRuntime.mangleMethod(cls, "<init>", m.getDescriptor()))) constructor = true;
+        }
+        if (!constructor) return false;
+        for (int k = 0; k < index; k++) {
+            Instruction x = block.getInstructions().get(k);
+            switch (x.getOpcode()) {
+                case PUT_FIELD -> {
+                    if (key.equals(LlvmUtil.extractFieldName(x)) || key.equals(containerBorrows.keyOf(x))
+                            || key.equals(refCounts.ownedObjectField(x))) return false;
+                }
+                case SPECIAL_CALL -> {
+                    if (!"java/lang/Object.<init>()V".equals(LlvmUtil.extractCalleeName(x))) return false;
+                }
+                case STATIC_CALL -> {
+                    if (!BoxedFieldUnboxer.isPureHelper(LlvmUtil.extractCalleeName(x))) return false;
+                }
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
+                    return false;
+                }
+                default -> { }
+            }
+        }
+        return true;
+    }
+
     private void createStorageReleases() {
-        Map<String, List<String>> owned = containerBorrows.ownedArrayFields();
+        Map<String, List<String>> owned = new HashMap<>();
+        containerBorrows.ownedArrayFields().forEach((cls, keys) -> owned.put(cls, new ArrayList<>(keys)));
+        for (String key : refCounts.ownedObjectFields()) {
+            owned.computeIfAbsent(key.substring(0, key.lastIndexOf('.')), k -> new ArrayList<>()).add(key);
+        }
         Set<String> instantiated = new HashSet<>();
         for (int id = 0, n = AllocationSite.count(); id < n; id++) {
             Type t = AllocationSite.byId(id).getType();
@@ -416,15 +542,16 @@ public class DestructorInserter {
                     if (coAllocatedFields.contains(key)) continue;
                     int dot = key.lastIndexOf('.');
                     FieldNode f = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
-                    if (f != null && f.getType() != null && f.getType().isArray()) fields.add(f);
+                    if (f != null && f.getType() != null && (f.getType().isArray()
+                            || refCounts.ownedObjectFields().contains(key))) fields.add(f);
                 }
                 ClassNode n = resolver.getClassNode(c);
                 c = n == null || n.getSuperName() == null || n.getSuperName().equals(c) ? null : n.getSuperName();
             }
             if (fields.isEmpty()) continue;
             Set<String> ownedKeys = new LinkedHashSet<>();
-            for (FieldNode f : fields) ownedKeys.add(f.getOwner() + "." + f.getName());
-            refCounts.plan().getOwnedArrayFields().put(cls, ownedKeys);
+            for (FieldNode f : fields) if (f.getType().isArray()) ownedKeys.add(f.getOwner() + "." + f.getName());
+            if (!ownedKeys.isEmpty()) refCounts.plan().getOwnedArrayFields().put(cls, ownedKeys);
             String name = ContainerArrayBorrows.STORAGE_PREFIX + cls.replace('/', '_').replace('.', '_');
             if (module.getFunction(name) != null) continue;
             Function func = new Function(name, Type.VOID);
@@ -449,13 +576,15 @@ public class DestructorInserter {
                 clear.addOperand(new Constant(Type.reference(key), key));
                 clear.addOperand(new Constant(Type.NULL, null));
                 body.addInstruction(clear);
-                body.addInstruction(runtimeCall(body, "__jnative_release_array_field", self, value));
+                body.addInstruction(f.getType().isArray()
+                    ? runtimeCall(body, "__jnative_release_array_field", self, value)
+                    : runtimeCall(body, "__jnative_destruct_dispatch", value));
             }
             body.setTerminator(new ReturnTerminator(null));
             module.addFunction(func);
             made++;
         }
-        System.out.println("DestructorInserter: " + made + " owned-array release function(s) generated");
+        System.out.println("DestructorInserter: " + made + " owned-field release function(s) generated");
     }
 
     private List<Function> instrumentableFunctions() {
@@ -481,7 +610,7 @@ public class DestructorInserter {
                     }
                     if (inst.getOpcode() != Opcode.PUT_FIELD || inst.getOperands().size() < 3 || deathStores.contains(inst)) continue;
                     String key = containerBorrows.instrumentedKey(inst);
-                    if (key == null) continue;
+                    if (key == null || firstConstructorStore(f, block, i, key)) continue;
                     Value base = inst.getOperands().get(0);
                     Value rhs = inst.getOperands().get(2);
                     Instruction getField = new Instruction(Opcode.GET_FIELD);
@@ -1281,100 +1410,53 @@ public class DestructorInserter {
         return ownsEverythingDestroyed(baseSites, fieldKey, fieldSites, liveOutSet);
     }
 
-    private static final int INBOUND_SHIFT = 28;
-    private static final long INBOUND_CHUNK = 1L << INBOUND_SHIFT;
-    private long[] inboundStart;
-    private int[][] inboundSrc;
+    private InboundEdges inbound;
 
-    private void buildInboundEdges() {
-        if (inboundStart != null) return;
-        PointsToGraph graph = aliasResult.getGraph();
-        int n = AllocationSite.count();
-        int unknownId = AllocationSite.UNKNOWN.getId();
-        int parts = Math.clamp(Runtime.getRuntime().availableProcessors(), 1, Math.max(1, n));
-        int chunkSize = (n + parts - 1) / parts;
-        List<int[]> ranges = new ArrayList<>();
-        for (int lo = 0; lo < n; lo += chunkSize) {
-            ranges.add(new int[]{lo, Math.min(n, lo + chunkSize)});
-        }
-        List<BitSet> managedParts = LlvmUtil.parallelMapOrdered(ranges, scheduler, range -> {
-            BitSet part = new BitSet();
-            for (int id = range[0]; id < range[1]; id++) {
-                if (id != unknownId && isManagedType(AllocationSite.byId(id).getType())) part.set(id);
-            }
-            return part;
-        });
-        BitSet destructible = new BitSet(n);
-        for (BitSet part : managedParts) destructible.or(part);
-        List<int[]> counts = LlvmUtil.parallelMapOrdered(ranges, scheduler, range -> {
-            int[] local = new int[n];
-            int[] mark = new int[n];
-            Arrays.fill(mark, -1);
-            for (int src = range[0]; src < range[1]; src++) {
+    // Expanding shared sets per source can produce billions of edges.
+    static final class InboundEdges {
+        private static final int SMALL = 8;
+        private final int[] offsets;
+        private final int[] sources;
+        private final IdentityHashMap<PointsToSet, List<Integer>> broad = new IdentityHashMap<>();
+
+        InboundEdges(PointsToGraph graph, int n) {
+            offsets = new int[n + 1];
+            for (int src = 0; src < n; src++) {
                 for (FieldCell cell : graph.fieldCells(src)) {
-                    PointsToSet pts = cell.get();
-                    for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
-                        int dst = pts.id(c);
-                        if (destructible.get(dst) && mark[dst] != src) {
-                            mark[dst] = src;
-                            local[dst]++;
-                        }
+                    PointsToSet set = cell.get();
+                    if (set.size() > SMALL) {
+                        broad.computeIfAbsent(set, ignored -> new ArrayList<>()).add(src);
+                    } else {
+                        for (long c = set.cursor(); set.has(c); c = set.next(c)) offsets[set.id(c)]++;
                     }
                 }
             }
-            return local;
-        });
-
-        long[] start = new long[n + 1];
-        for (int dst = 0; dst < n; dst++) {
-            long total = 0;
-            for (int[] local : counts) total += local[dst];
-            start[dst + 1] = start[dst] + total;
-        }
-        List<long[]> cursors = new ArrayList<>(counts.size());
-        for (int r = 0; r < counts.size(); r++) cursors.add(new long[n]);
-        for (int dst = 0; dst < n; dst++) {
-            long cursor = start[dst];
-            for (int r = 0; r < counts.size(); r++) {
-                cursors.get(r)[dst] = cursor;
-                cursor += counts.get(r)[dst];
-            }
-        }
-        counts.clear();
-
-        long total = start[n];
-        int[][] sources = new int[(int) ((total + INBOUND_CHUNK - 1) >>> INBOUND_SHIFT)][];
-        for (int k = 0; k < sources.length; k++) {
-            sources[k] = new int[(int) Math.min(INBOUND_CHUNK, total - ((long) k << INBOUND_SHIFT))];
-        }
-        List<Integer> indexes = new ArrayList<>(ranges.size());
-        for (int i = 0; i < ranges.size(); i++) indexes.add(i);
-        LlvmUtil.parallelMapOrdered(indexes, scheduler, index -> {
-            int[] range = ranges.get(index);
-            long[] cursor = cursors.get(index);
-            int[] mark = new int[n];
-            Arrays.fill(mark, -1);
-            for (int src = range[0]; src < range[1]; src++) {
+            int total = 0;
+            for (int i = 0; i < n; i++) offsets[i] = total = Math.addExact(total, offsets[i]);
+            offsets[n] = total;
+            sources = new int[total];
+            // Fill backwards so the end offsets become start offsets in place.
+            for (int src = 0; src < n; src++) {
                 for (FieldCell cell : graph.fieldCells(src)) {
-                    PointsToSet pts = cell.get();
-                    for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
-                        int dst = pts.id(c);
-                        if (!destructible.get(dst) || mark[dst] == src) continue;
-                        mark[dst] = src;
-                        long e = cursor[dst]++;
-                        sources[(int) (e >>> INBOUND_SHIFT)][(int) (e & (INBOUND_CHUNK - 1))] = src;
+                    PointsToSet set = cell.get();
+                    if (set.size() > SMALL) continue;
+                    for (long c = set.cursor(); set.has(c); c = set.next(c)) {
+                        sources[--offsets[set.id(c)]] = src;
                     }
                 }
             }
-            return null;
-        });
+        }
 
-        inboundSrc = sources;
-        inboundStart = start;
-    }
-
-    private int inboundSource(long e) {
-        return inboundSrc[(int) (e >>> INBOUND_SHIFT)][(int) (e & (INBOUND_CHUNK - 1))];
+        boolean allMatch(int dst, java.util.function.IntPredicate allowed) {
+            for (int i = offsets[dst]; i < offsets[dst + 1]; i++) {
+                if (!allowed.test(sources[i])) return false;
+            }
+            for (var entry : broad.entrySet()) {
+                if (!entry.getKey().containsId(dst)) continue;
+                for (int src : entry.getValue()) if (!allowed.test(src)) return false;
+            }
+            return true;
+        }
     }
 
     private boolean hasOnlyOwnerFieldEdge(PointsToGraph graph, int src, int dst, int ownerFieldId) {
@@ -1393,14 +1475,19 @@ public class DestructorInserter {
                                             Set<AllocationSite> liveOutSet) {
         PointsToGraph graph = aliasResult.getGraph();
         Set<Integer> destroyed = new HashSet<>();
+        Set<PointsToSet> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
         Deque<Integer> work = new ArrayDeque<>();
         for (long c = roots.cursor(); roots.has(c); c = roots.next(c)) {
             int id = roots.id(c);
             if (destroyed.add(id)) work.add(id);
         }
         while (!work.isEmpty()) {
-            for (FieldCell cell : graph.fieldCells(work.poll())) {
+            AllocationSite site = AllocationSite.byId(work.poll());
+            if (staticFieldSites.contains(site) || liveOutSet.contains(site)
+                    || refCounts.isCapturedSite(site)) return false;
+            for (FieldCell cell : graph.fieldCells(site.getId())) {
                 PointsToSet pts = cell.get();
+                if (pts.size() > InboundEdges.SMALL && !expanded.add(pts)) continue;
                 if (pts.containsUnknown()) return false;
                 for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                     int child = pts.id(c);
@@ -1411,21 +1498,11 @@ public class DestructorInserter {
             }
         }
 
-        buildInboundEdges();
         int ownerFieldId = graph.findFieldId(fieldKey);
         for (int id : destroyed) {
-            AllocationSite site = AllocationSite.byId(id);
-            if (staticFieldSites.contains(site) || liveOutSet.contains(site)
-                    || refCounts.isCapturedSite(site)) return false;
-            if (id + 1 >= inboundStart.length) return false;
-            for (long e = inboundStart[id]; e < inboundStart[id + 1]; e++) {
-                int src = inboundSource(e);
-                if (destroyed.contains(src)) continue;
-                if (baseSites.containsId(src)
-                        && roots.containsId(id)
-                        && hasOnlyOwnerFieldEdge(graph, src, id, ownerFieldId)) continue;
-                return false;
-            }
+            if (!inbound.allMatch(id, src -> destroyed.contains(src)
+                    || (baseSites.containsId(src) && roots.containsId(id)
+                        && hasOnlyOwnerFieldEdge(graph, src, id, ownerFieldId)))) return false;
         }
         return true;
     }
@@ -1652,7 +1729,8 @@ private void emitDestructionGuard(BasicBlock entry,
                                        Parameter thisParam,
                                        BasicBlock returnBlock,
                                        BasicBlock bodyFast,
-                                       BasicBlock bodySlow) {
+                                       BasicBlock bodySlow,
+                                       boolean object) {
         Function func = entry.getFunction();
         if (func == null) {
             throw new IllegalStateException(
@@ -1697,9 +1775,9 @@ private void emitDestructionGuard(BasicBlock entry,
         entry.addSuccessor(entryAfterNull);
 
         // Object.clone() leaves the copied children with several owners; only the last one destroys them.
+        String release = object ? "__jnative_release_owner_object" : "__jnative_release_owner";
         Instruction ownerCall = new Instruction(Opcode.STATIC_CALL);
-        ownerCall.addOperand(new Constant(
-            Type.reference("__jnative_release_owner"), "__jnative_release_owner"));
+        ownerCall.addOperand(new Constant(Type.reference(release), release));
         ownerCall.addOperand(thisParam);
         Temporary ownerResult = new Temporary(Type.INT);
         ownerCall.setResult(ownerResult);
@@ -1954,7 +2032,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, thisParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, thisParam, returnBlock, bodyFast, bodySlow, true);
 
         List<FieldNode> ownedFields = collectAllReferenceFields(classNode);
         for (FieldNode field : ownedFields) {
@@ -1976,6 +2054,7 @@ private void emitDestructionGuard(BasicBlock entry,
             if (fieldOwner == null || fieldOwner.isEmpty()) fieldOwner = className;
             String fullFieldName = fieldOwner + "." + field.getName();
             if (coAllocatedFields.contains(fullFieldName)) continue;
+            if (resolver.getField(fieldOwner, field.getName() + BoxedFieldUnboxer.FLAG_SUFFIX) != null) continue;
 
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(thisParam);
@@ -1989,9 +2068,10 @@ private void emitDestructionGuard(BasicBlock entry,
             emitFieldDestruction(bodyFast, fieldValue, fieldType);
         }
 
+        String selfFree = refCounts != null && refCounts.uncountedLayout(className)
+            ? "__jnative_free_plain" : "__jnative_free_fast";
         Instruction freeFast = new Instruction(Opcode.STATIC_CALL);
-        freeFast.addOperand(new Constant(
-            Type.reference("__jnative_free_fast"), "__jnative_free_fast"));
+        freeFast.addOperand(new Constant(Type.reference(selfFree), selfFree));
         freeFast.addOperand(thisParam);
         bodyFast.addInstruction(freeFast);
         bodyFast.setTerminator(new ReturnTerminator(null));
@@ -2007,6 +2087,7 @@ private void emitDestructionGuard(BasicBlock entry,
             if (fieldOwner == null || fieldOwner.isEmpty()) fieldOwner = className;
             String fullFieldName = fieldOwner + "." + field.getName();
             if (coAllocatedFields.contains(fullFieldName)) continue;
+            if (resolver.getField(fieldOwner, field.getName() + BoxedFieldUnboxer.FLAG_SUFFIX) != null) continue;
 
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(thisParam);
@@ -2126,7 +2207,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow, false);
 
         // ---- Fast path: loop over elements, destroy each, then __jnative_free_fast ----
         // body: len = arraylength(arr); store local[1] = 0; br loop_header
@@ -2321,7 +2402,7 @@ private void emitDestructionGuard(BasicBlock entry,
         func.setEntryBlock(entry);
         returnBlock.setTerminator(new ReturnTerminator(null));
 
-        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow);
+        emitDestructionGuard(entry, arrParam, returnBlock, bodyFast, bodySlow, false);
 
         // Fast path — no shutdown checks, no claim bookkeeping.
         String fastCallee = releasing != null ? releasing : "__jnative_free_fast";

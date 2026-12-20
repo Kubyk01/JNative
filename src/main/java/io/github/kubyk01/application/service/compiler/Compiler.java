@@ -41,6 +41,7 @@ public class Compiler implements CompilerPort {
     private static final String RUNTIME_SOURCE_RESOURCE_PATH = "jnative_runtime.c";
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
     private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
+    private static final String RUNTIME_DIR_RESOURCE_PATH = "jnative_runtime";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 
@@ -49,13 +50,14 @@ public class Compiler implements CompilerPort {
     private static final String PLATFORM_SOURCE_RESOURCE_PATH = PORTABILITY_DIR + "jnative_platform.c";
     private static final String DLFCN_HEADER_RESOURCE_PATH = PORTABILITY_DIR + "jnative_dlfcn_win32.h";
     private static final String PORTABILITY_HEADER_RESOURCE_PATH =
-            PORTABILITY_DIR + "jnative_portability.h";
+        PORTABILITY_DIR + "jnative_portability.h";
     private static final String PORTABILITY_POSIX_SOURCE_RESOURCE_PATH =
-            PORTABILITY_DIR + "jnative_portability_posix.c";
+        PORTABILITY_DIR + "jnative_portability_posix.c";
     private static final String PORTABILITY_WINDOWS_SOURCE_RESOURCE_PATH =
-            PORTABILITY_DIR + "jnative_portability_windows.c";
+        PORTABILITY_DIR + "jnative_portability_windows.c";
     private static final String NATIVE_BASE_PATH = "jnative/";
     private static final String BUILD_ROOT_NAME = "jnative_build_";
+    private static final String LTO_JOBS_PROPERTY = "jnative.ltoJobs";
     private static final String THIN_LTO_CACHE_DIR_PROPERTY = "jnative.thinLtoCacheDir";
     private static final String THIN_LTO_CACHE_POLICY_PROPERTY = "jnative.thinLtoCachePolicy";
     private static final String DEFAULT_THIN_LTO_CACHE_POLICY = "cache_size=25%";
@@ -64,45 +66,45 @@ public class Compiler implements CompilerPort {
     private static final int MAX_OPT_LEVEL = 3;
 
 
-   // Todo remove hard-coded ways
+    // Todo remove hard-coded ways
     private static final String[] MINGW_ROOT_CANDIDATES_POSIX = {
-            "/usr/x86_64-w64-mingw32",
-            "/usr/x86_64-w64-mingw32/sys-root/mingw",
-            "/usr/aarch64-w64-mingw32",
-            "/usr/aarch64-w64-mingw32/sys-root/mingw",
-            "/usr/i686-w64-mingw32",
-            "/usr/i686-w64-mingw32/sys-root/mingw",
-            "/mingw64",
-            "/mingw32",
+        "/usr/x86_64-w64-mingw32",
+        "/usr/x86_64-w64-mingw32/sys-root/mingw",
+        "/usr/aarch64-w64-mingw32",
+        "/usr/aarch64-w64-mingw32/sys-root/mingw",
+        "/usr/i686-w64-mingw32",
+        "/usr/i686-w64-mingw32/sys-root/mingw",
+        "/mingw64",
+        "/mingw32",
     };
 
     private static final String[] MINGW_ROOT_CANDIDATES_WINDOWS = {
-            "C:\\msys64\\mingw64",
-            "C:\\msys64\\ucrt64",
-            "C:\\msys64\\clang64",
-            "C:\\msys64\\mingw32",
-            "C:\\msys2\\mingw64",
-            "C:\\msys2\\ucrt64",
-            "C:\\msys2\\clang64",
-            "C:\\mingw64",
-            "C:\\mingw32",
-            "C:\\tools\\mingw64",
-            "C:\\tools\\msys64\\mingw64",
-            "C:\\tools\\msys64\\ucrt64",
-            "C:\\ProgramData\\chocolatey\\lib\\mingw\\tools\\install\\mingw64",
-            "C:\\ProgramData\\chocolatey\\lib\\mingw\\tools\\install\\mingw32",
-            "C:\\llvm-mingw",
-            "C:\\Program Files\\llvm-mingw",
-            "C:\\Program Files (x86)\\llvm-mingw",
+        "C:\\msys64\\mingw64",
+        "C:\\msys64\\ucrt64",
+        "C:\\msys64\\clang64",
+        "C:\\msys64\\mingw32",
+        "C:\\msys2\\mingw64",
+        "C:\\msys2\\ucrt64",
+        "C:\\msys2\\clang64",
+        "C:\\mingw64",
+        "C:\\mingw32",
+        "C:\\tools\\mingw64",
+        "C:\\tools\\msys64\\mingw64",
+        "C:\\tools\\msys64\\ucrt64",
+        "C:\\ProgramData\\chocolatey\\lib\\mingw\\tools\\install\\mingw64",
+        "C:\\ProgramData\\chocolatey\\lib\\mingw\\tools\\install\\mingw32",
+        "C:\\llvm-mingw",
+        "C:\\Program Files\\llvm-mingw",
+        "C:\\Program Files (x86)\\llvm-mingw",
     };
 
     private static final String[] GCC_RUNTIME_SEARCH_ROOTS = {
-            "/usr/lib/gcc/x86_64-w64-mingw32",
-            "/usr/lib/gcc/aarch64-w64-mingw32",
-            "/usr/lib/gcc/i686-w64-mingw32",
-            "/usr/x86_64-w64-mingw32/sys-root/mingw/lib/gcc/x86_64-w64-mingw32",
-            "/usr/aarch64-w64-mingw32/sys-root/mingw/lib/gcc/aarch64-w64-mingw32",
-            "/usr/i686-w64-mingw32/sys-root/mingw/lib/gcc/i686-w64-mingw32",
+        "/usr/lib/gcc/x86_64-w64-mingw32",
+        "/usr/lib/gcc/aarch64-w64-mingw32",
+        "/usr/lib/gcc/i686-w64-mingw32",
+        "/usr/x86_64-w64-mingw32/sys-root/mingw/lib/gcc/x86_64-w64-mingw32",
+        "/usr/aarch64-w64-mingw32/sys-root/mingw/lib/gcc/aarch64-w64-mingw32",
+        "/usr/i686-w64-mingw32/sys-root/mingw/lib/gcc/i686-w64-mingw32",
     };
 
     @Override
@@ -115,34 +117,36 @@ public class Compiler implements CompilerPort {
                                int optimizationLevel,
                                String ltoMode,
                                TargetPlatform targetPlatform)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
 
         final int effectiveCores = (cores <= 0) ? 1 : cores;
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
         final String ltoFlag = resolveLtoFlag(ltoMode);
+        validateProfileOptions();
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
+        final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
         final TargetPlatform target = (targetPlatform != null)
-                ? targetPlatform
-                : TargetPlatform.detectFromBuildHost();
+            ? targetPlatform
+            : TargetPlatform.detectFromBuildHost();
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
              RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(
-                     resolver.getInputPath(), resolver.getScannedJars(), workspace.path())) {
+                 resolver.getInputPath(), resolver.getScannedJars(), workspace.path())) {
             Path tempDir = workspace.path();
             String compiler = detectCompiler(target);
             Path thinLtoCacheDir = thinLtoEnabled
-                    ? resolveThinLtoCacheDir(compiler, target) : null;
+                ? resolveThinLtoCacheDir(compiler, target) : null;
             String thinLtoCachePolicy = thinLtoEnabled
-                    ? resolveThinLtoCachePolicy() : null;
+                ? resolveThinLtoCachePolicy() : null;
 
             MsvcToolchain msvcToolchain = null;
             String sysroot = null;
 
             if (target.isWindows()) {
                 boolean isMsvc = target.triple().toLowerCase(Locale.ROOT)
-                        .contains("-msvc");
+                    .contains("-msvc");
                 if (isMsvc) {
                     msvcToolchain = checkWindowsMsvcToolchain(target);
                 } else {
@@ -159,50 +163,51 @@ public class Compiler implements CompilerPort {
             // 1. Extract runtime, headers, JNI bridge.
             // ------------------------------------------------------------------
             Path runtimeSource = extractResource(
-                    RUNTIME_SOURCE_RESOURCE_PATH,
-                    tempDir.resolve(RUNTIME_SOURCE_RESOURCE_PATH));
+                RUNTIME_SOURCE_RESOURCE_PATH,
+                tempDir.resolve(RUNTIME_SOURCE_RESOURCE_PATH));
             extractResource(
-                    RUNTIME_HEADER_RESOURCE_PATH,
-                    tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
+                RUNTIME_HEADER_RESOURCE_PATH,
+                tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
             extractResource(
-                    LAYOUT_HEADER_RESOURCE_PATH,
-                    tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
+                LAYOUT_HEADER_RESOURCE_PATH,
+                tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
+            extractResourceDir(RUNTIME_DIR_RESOURCE_PATH, tempDir.resolve(RUNTIME_DIR_RESOURCE_PATH));
             Path jniBridgeSource = extractResource(
-                    JNI_BRIDGE_RESOURCE_PATH,
-                    tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
+                JNI_BRIDGE_RESOURCE_PATH,
+                tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
             Path embeddedRuntimeSource = extractResource(EMBEDDED_RUNTIME_RESOURCE_PATH,
-                    tempDir.resolve(EMBEDDED_RUNTIME_RESOURCE_PATH));
+                tempDir.resolve(EMBEDDED_RUNTIME_RESOURCE_PATH));
 
             Path portabilityDir = tempDir.resolve("jnative_portability");
             Files.createDirectories(portabilityDir);
 
             extractResource(
-                    PLATFORM_HEADER_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_platform.h"));
+                PLATFORM_HEADER_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_platform.h"));
             extractResource(
-                    DLFCN_HEADER_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_dlfcn_win32.h"));
+                DLFCN_HEADER_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_dlfcn_win32.h"));
             Path platformSource = extractResource(
-                    PLATFORM_SOURCE_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_platform.c"));
+                PLATFORM_SOURCE_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_platform.c"));
             extractResource(
-                    PORTABILITY_HEADER_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_portability.h"));
+                PORTABILITY_HEADER_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_portability.h"));
             Path portabilitySource;
             if (target.isWindows()) {
                 portabilitySource = extractResource(
-                        PORTABILITY_WINDOWS_SOURCE_RESOURCE_PATH,
-                        portabilityDir.resolve("jnative_portability_windows.c"));
+                    PORTABILITY_WINDOWS_SOURCE_RESOURCE_PATH,
+                    portabilityDir.resolve("jnative_portability_windows.c"));
             } else {
                 portabilitySource = extractResource(
-                        PORTABILITY_POSIX_SOURCE_RESOURCE_PATH,
-                        portabilityDir.resolve("jnative_portability_posix.c"));
+                    PORTABILITY_POSIX_SOURCE_RESOURCE_PATH,
+                    portabilityDir.resolve("jnative_portability_posix.c"));
             }
 
             // ------------------------------------------------------------------
             // 2. Extract per-class native sources.
             // ------------------------------------------------------------------
-            Set<String> classesToCompile = new HashSet<>(usedClasses);
+            Set<String> classesToCompile = new TreeSet<>(usedClasses);
             classesToCompile.addAll(collectReferencedNativeClasses(module, resolver));
             List<Path> extraSources = extractSystemNativeSources(classesToCompile, tempDir);
 
@@ -220,43 +225,46 @@ public class Compiler implements CompilerPort {
             tasks.add(new CompileTask(jniBridgeSource, cDir.resolve("jnative_jni_bridge.o"), SourceKind.C));
             tasks.add(new CompileTask(embeddedRuntimeSource, cDir.resolve("jnative_embedded_runtime.o"), SourceKind.C));
             List<Path> nativeLibs = resolveNativeLoadOrder(collectNativeLibraries(module,
-                    runtimeClasspath.entries(), target, tempDir.resolve("native-libraries")), target);
+                runtimeClasspath.entries(), target, tempDir.resolve("native-libraries")), target);
             RuntimeImageEmbedder.Sources runtimeImage = RuntimeImageEmbedder.embed(
-                    resolver.getRuntimeJavaHome(), runtimeClasspath.entries(), nativeLibs,
-                    tempDir, target, effectiveCores);
+                resolver.getRuntimeJavaHome(), runtimeClasspath.entries(), nativeLibs,
+                tempDir, target, effectiveCores);
             tasks.add(new CompileTask(runtimeImage.table(), cDir.resolve("jnative_runtime_files.o"), SourceKind.C));
             tasks.add(new CompileTask(runtimeImage.assembly(), cDir.resolve("jnative_runtime_image.o"), SourceKind.ASSEMBLY));
 
             for (Path src : extraSources) {
                 Path rel = tempDir.relativize(src);
                 Path objWithPath = cDir.resolve(
-                        rel.toString().replaceAll("\\.c$", ".o"));
+                    rel.toString().replaceAll("\\.c$", ".o"));
                 Files.createDirectories(objWithPath.getParent());
                 tasks.add(new CompileTask(src, objWithPath, SourceKind.C));
             }
 
             if (target.isWindows()) {
                 Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target, effectiveCores);
-                tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.C));
+                tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.SYMBOL_TABLE));
             }
 
             int irIndex = 0;
             for (Path ll : llPaths) {
                 String base = sanitizeForObjName(ll.getFileName().toString());
                 Path obj = tempDir.resolve("ir")
-                        .resolve(String.format("%05d_%s.o", irIndex++, base));
-                tasks.add(new CompileTask(ll, obj, SourceKind.IR));
+                    .resolve(String.format("%05d_%s.o", irIndex++, base));
+                tasks.add(new CompileTask(ll, obj, ll.getFileName().toString().equals("_ref_fixups.s")
+                    ? SourceKind.ASSEMBLY : SourceKind.IR));
             }
 
             // ------------------------------------------------------------------
             // 4. Compile.
             // ------------------------------------------------------------------
+            // The JVM only waits on clang/lld from here; collect so G1 returns the analysis heap to the OS.
+            System.gc();
             int threadCount = Math.min(effectiveCores, tasks.size());
             System.out.println("Compiling " + tasks.size() + " translation unit(s) using "
-                    + threadCount + " thread(s) (target " + target.triple() + ")...");
+                + threadCount + " thread(s) (target " + target.triple() + ")...");
 
             compileAll(compiler, tasks, tempDir, threadCount, effectiveOptLevel,
-                    ltoFlag, target, sysroot, msvcToolchain);
+                ltoFlag, target, sysroot, msvcToolchain);
 
             // ------------------------------------------------------------------
             // 5. Link.
@@ -281,7 +289,7 @@ public class Compiler implements CompilerPort {
             }
 
             final boolean msvcLinker = target.triple()
-                    .toLowerCase(Locale.ROOT).contains("-msvc");
+                .toLowerCase(Locale.ROOT).contains("-msvc");
 
             linkCmd.add("-g");
             linkCmd.addAll(extraFlags("JNATIVE_EXTRA_LDFLAGS"));
@@ -289,11 +297,11 @@ public class Compiler implements CompilerPort {
             if (msvcLinker) {
                 if (!isAvailable("lld-link")) {
                     throw new IllegalStateException(
-                            "Linking for target '" + target.triple() + "' requires the "
-                                    + "LLVM linker 'lld-link', but it was not found on PATH. "
-                                    + "MSVC link.exe cannot consume LLVM bitcode objects. "
-                                    + "Install LLVM with lld (e.g. `winget install LLVM.LLVM`) "
-                                    + "and make sure its bin directory is on PATH.");
+                        "Linking for target '" + target.triple() + "' requires the "
+                            + "LLVM linker 'lld-link', but it was not found on PATH. "
+                            + "MSVC link.exe cannot consume LLVM bitcode objects. "
+                            + "Install LLVM with lld (e.g. `winget install LLVM.LLVM`) "
+                            + "and make sure its bin directory is on PATH.");
                 }
                 linkCmd.add("-fuse-ld=lld");
                 // MSVC-mode lld-link reports a symbol made weak in several objects as duplicate
@@ -303,14 +311,14 @@ public class Compiler implements CompilerPort {
                 // Windows doesn't append .exe to a name that already has an extension (".lld").
                 if (!isAvailable(TargetPlatform.detectFromBuildHost().isWindows() ? "ld.lld.exe" : "ld.lld")) {
                     throw new IllegalStateException(
-                            "Linking for target '" + target.triple() + "' requires the "
-                                    + "LLVM linker 'ld.lld', but it was not found on PATH. "
-                                    + "GNU ld does not support ThinLTO options "
-                                    + "(both '--threads' and '--thinlto-jobs' are rejected). "
-                                    + "Install the 'lld' package for your distribution "
-                                    + "(e.g. `sudo apt install lld` on Debian/Ubuntu, "
-                                    + "`sudo dnf install lld` on Fedora, "
-                                    + "`sudo pacman -S lld` on Arch) and try again.");
+                        "Linking for target '" + target.triple() + "' requires the "
+                            + "LLVM linker 'ld.lld', but it was not found on PATH. "
+                            + "GNU ld does not support ThinLTO options "
+                            + "(both '--threads' and '--thinlto-jobs' are rejected). "
+                            + "Install the 'lld' package for your distribution "
+                            + "(e.g. `sudo apt install lld` on Debian/Ubuntu, "
+                            + "`sudo dnf install lld` on Fedora, "
+                            + "`sudo pacman -S lld` on Arch) and try again.");
                 }
 
                 // The MinGW-w64 GCC runtime library discovery and the
@@ -354,6 +362,7 @@ public class Compiler implements CompilerPort {
             } else if (!target.isDarwin()) {
                 linkCmd.add("-no-pie");
             }
+            appendRuntimeImageLayout(linkCmd, target, tempDir);
 
             List<String> objectLines = new ArrayList<>(tasks.size());
             for (CompileTask task : tasks) {
@@ -367,29 +376,33 @@ public class Compiler implements CompilerPort {
             linkCmd.add(exePath.toString());
 
             appendLinkerLibraries(linkCmd, target);
+            appendElfVisibility(linkCmd, target, tempDir);
 
             if (thinLtoEnabled) {
                 Files.createDirectories(thinLtoCacheDir);
                 appendThinLtoCacheOptions(linkCmd, msvcLinker, target,
-                        thinLtoCacheDir, thinLtoCachePolicy);
+                    thinLtoCacheDir, thinLtoCachePolicy);
             }
+            int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
             linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
-                effectiveCores, ltoFlag));
+                linkJobs, ltoFlag));
+            if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
             System.out.println("Linking for target " + target.triple() + " using "
-                    + effectiveCores + " worker(s) ("
-                    + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
-                    + ")...");
+                + linkJobs + " worker(s) ("
+                + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
+                + ")...");
             log.debug("Link command: {}", linkCmd);
             ProcessBuilder linkBuilder = new ProcessBuilder(linkCmd);
             linkBuilder.inheritIO();
             int exit = linkBuilder.start().waitFor();
             if (exit != 0) {
                 throw new RuntimeException("Linking failed with exit code " + exit
-                        + " (target: " + target.triple() + ")");
+                    + " (target: " + target.triple() + ")");
             }
             if (!Files.isRegularFile(exePath)) {
                 throw new IOException("Linker exited with 0 but did not create " + exePath);
             }
+            if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
 
         }
     }
@@ -486,25 +499,25 @@ public class Compiler implements CompilerPort {
 
             try (var stream = Files.list(rootPath)) {
                 stream.filter(Files::isDirectory)
-                        .filter(d -> d.getFileName().toString()
-                                .startsWith(triplePrefix))
-                        .filter(d -> Files.exists(d.resolve("libgcc.a")))
-                        .forEach(dirs::add);
+                    .filter(d -> d.getFileName().toString()
+                        .startsWith(triplePrefix))
+                    .filter(d -> Files.exists(d.resolve("libgcc.a")))
+                    .forEach(dirs::add);
             } catch (IOException ignored) { }
         }
 
         if (dirs.isEmpty()) {
             log.warn("Could not locate a MinGW-w64 GCC runtime library "
-                            + "directory containing libgcc.a for target '{}'. "
-                            + "If the link step later fails with "
-                            + "\"lld: error: unable to find library -lgcc\", install "
-                            + "the MinGW-w64 GCC cross-compiler "
-                            + "(e.g. `sudo apt install gcc-mingw-w64-x86-64` on "
-                            + "Debian/Ubuntu, `sudo dnf install mingw64-gcc` on Fedora).",
-                    target.triple());
+                    + "directory containing libgcc.a for target '{}'. "
+                    + "If the link step later fails with "
+                    + "\"lld: error: unable to find library -lgcc\", install "
+                    + "the MinGW-w64 GCC cross-compiler "
+                    + "(e.g. `sudo apt install gcc-mingw-w64-x86-64` on "
+                    + "Debian/Ubuntu, `sudo dnf install mingw64-gcc` on Fedora).",
+                target.triple());
         } else {
             log.debug("GCC runtime library director(ies) for target {}: {}",
-                    target.triple(), dirs);
+                target.triple(), dirs);
         }
 
         return new ArrayList<>(dirs);
@@ -513,10 +526,10 @@ public class Compiler implements CompilerPort {
     private static Path queryGccForLibgccPath(String gccName) {
         try {
             Process p = new ProcessBuilder(gccName, "-print-libgcc-file-name")
-                    .redirectErrorStream(true).start();
+                .redirectErrorStream(true).start();
             String output;
             try (var reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(p.getInputStream()))) {
+                new java.io.InputStreamReader(p.getInputStream()))) {
                 output = reader.readLine();
             }
             p.waitFor();
@@ -564,7 +577,7 @@ public class Compiler implements CompilerPort {
                 return shimDir;
             } catch (IOException copyError) {
                 log.warn("Could not create libgcc_eh.a fallback at {}: {}",
-                        shim, copyError.getMessage());
+                    shim, copyError.getMessage());
                 return null;
             }
         }
@@ -577,14 +590,14 @@ public class Compiler implements CompilerPort {
     private String detectCompiler(TargetPlatform target) {
         if (target.isWindows()) {
             boolean isMsvc = target.triple().toLowerCase(Locale.ROOT)
-                    .contains("-msvc");
+                .contains("-msvc");
 
             if (isMsvc) {
                 if (isAvailable("clang")) return "clang";
                 throw new IllegalStateException(
-                        "MSVC target requires clang on PATH. "
-                                + "Install LLVM for Windows (https://releases.llvm.org/) "
-                                + "or use --target=x86_64-w64-windows-gnu with MinGW-w64.");
+                    "MSVC target requires clang on PATH. "
+                        + "Install LLVM for Windows (https://releases.llvm.org/) "
+                        + "or use --target=x86_64-w64-windows-gnu with MinGW-w64.");
             }
 
             String wrapperName = "x86_64-w64-mingw32-clang";
@@ -607,14 +620,14 @@ public class Compiler implements CompilerPort {
                 return "clang";
             }
             throw new IllegalStateException(
-                    "GNU Windows target requires clang or x86_64-w64-mingw32-clang "
-                            + "on PATH. Install LLVM for Windows or MSYS2 with mingw-w64.");
+                "GNU Windows target requires clang or x86_64-w64-mingw32-clang "
+                    + "on PATH. Install LLVM for Windows or MSYS2 with mingw-w64.");
         }
 
         if (isAvailable("clang")) return "clang";
         if (isAvailable("gcc")) return "gcc";
         throw new IllegalStateException(
-                "Neither clang nor gcc is installed. At least one is required.");
+            "Neither clang nor gcc is installed. At least one is required.");
     }
 
     private static MsvcToolchain checkWindowsMsvcToolchain(TargetPlatform target) {
@@ -639,9 +652,9 @@ public class Compiler implements CompilerPort {
         }
 
         String installationPath = runCapture(vswhere,
-                "-latest", "-products", "*",
-                "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property", "installationPath");
+            "-latest", "-products", "*",
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property", "installationPath");
 
         if (installationPath == null || installationPath.isBlank()) {
             throw new IllegalStateException(
@@ -670,81 +683,81 @@ public class Compiler implements CompilerPort {
         File msvcDir = new File(vcToolsRoot, "VC\\Tools\\MSVC");
         if (!msvcDir.isDirectory()) {
             throw new IllegalStateException(
-                    "MSVC C++ toolchain directory not found under:\n  "
-                            + msvcDir + "\n\n"
-                            + "The C++ workload was probably installed partially. "
-                            + "Open Visual Studio Installer and add the "
-                            + "\"MSVC v143 - VS 2022 C++ x64/x86 build tools\" component.");
+                "MSVC C++ toolchain directory not found under:\n  "
+                    + msvcDir + "\n\n"
+                    + "The C++ workload was probably installed partially. "
+                    + "Open Visual Studio Installer and add the "
+                    + "\"MSVC v143 - VS 2022 C++ x64/x86 build tools\" component.");
         }
 
         File[] versions = msvcDir.listFiles(File::isDirectory);
         if (versions == null || versions.length == 0) {
             throw new IllegalStateException(
-                    "No MSVC versions found under:\n  " + msvcDir + "\n\n"
-                            + "Reinstall the C++ workload via Visual Studio Installer.");
+                "No MSVC versions found under:\n  " + msvcDir + "\n\n"
+                    + "Reinstall the C++ workload via Visual Studio Installer.");
         }
         Arrays.sort(versions, Comparator.comparing(File::getName).reversed());
         String vcToolsInclude = new File(versions[0], "include").getAbsolutePath();
         if (!new File(vcToolsInclude, "vcruntime.h").exists()) {
             throw new IllegalStateException(
-                    "MSVC toolchain at " + versions[0] + " has no vcruntime.h.\n"
-                            + "The installation is corrupted. Reinstall the C++ workload.");
+                "MSVC toolchain at " + versions[0] + " has no vcruntime.h.\n"
+                    + "The installation is corrupted. Reinstall the C++ workload.");
         }
 
         String programFilesX86 = System.getenv("ProgramFiles(x86)");
         if (programFilesX86 == null) programFilesX86 = "C:\\Program Files (x86)";
         File sdkIncludeRoot = new File(programFilesX86,
-                "Windows Kits\\10\\Include");
+            "Windows Kits\\10\\Include");
         if (!sdkIncludeRoot.isDirectory()) {
             throw new IllegalStateException(
-                    "Windows SDK not found at:\n  " + sdkIncludeRoot + "\n\n"
-                            + "Open Visual Studio Installer and install:\n"
-                            + "  Windows 10 SDK (or Windows 11 SDK)\n"
-                            + "under the \"Desktop development with C++\" workload.\n\n"
-                            + "Alternatively, use a self-contained GNU toolchain:\n"
-                            + "  --target=x86_64-w64-windows-gnu\n"
-                            + "  https://github.com/mstorsjo/llvm-mingw/releases");
+                "Windows SDK not found at:\n  " + sdkIncludeRoot + "\n\n"
+                    + "Open Visual Studio Installer and install:\n"
+                    + "  Windows 10 SDK (or Windows 11 SDK)\n"
+                    + "under the \"Desktop development with C++\" workload.\n\n"
+                    + "Alternatively, use a self-contained GNU toolchain:\n"
+                    + "  --target=x86_64-w64-windows-gnu\n"
+                    + "  https://github.com/mstorsjo/llvm-mingw/releases");
         }
 
         File[] sdkVersions = sdkIncludeRoot.listFiles(File::isDirectory);
         if (sdkVersions == null || sdkVersions.length == 0) {
             throw new IllegalStateException(
-                    "Windows SDK directory exists but contains no versions:\n  "
-                            + sdkIncludeRoot + "\n\n"
-                            + "Reinstall the Windows SDK via Visual Studio Installer.");
+                "Windows SDK directory exists but contains no versions:\n  "
+                    + sdkIncludeRoot + "\n\n"
+                    + "Reinstall the Windows SDK via Visual Studio Installer.");
         }
         Arrays.sort(sdkVersions, Comparator.comparing(File::getName).reversed());
         File sdkVersionDir = sdkVersions[0];
 
         File sdkRootDir = sdkIncludeRoot.getParentFile();
         if (sdkRootDir == null
-                || !sdkRootDir.isDirectory()
-                || !new File(sdkRootDir, "Include").isDirectory()
-                || !new File(sdkRootDir, "Lib").isDirectory()) {
+            || !sdkRootDir.isDirectory()
+            || !new File(sdkRootDir, "Include").isDirectory()
+            || !new File(sdkRootDir, "Lib").isDirectory()) {
             throw new IllegalStateException(
-                    "Cannot determine the Windows SDK root directory from:\n  "
-                            + sdkIncludeRoot + "\n\n"
-                            + "Expected layout:\n"
-                            + "  <SDK root>\\Include\\<version>\\ucrt\\stdlib.h\n"
-                            + "  <SDK root>\\Lib\\<version>\\ucrt\\x64\\ucrt.lib\n\n"
-                            + "Reinstall the Windows SDK via Visual Studio Installer.");
+                "Cannot determine the Windows SDK root directory from:\n  "
+                    + sdkIncludeRoot + "\n\n"
+                    + "Expected layout:\n"
+                    + "  <SDK root>\\Include\\<version>\\ucrt\\stdlib.h\n"
+                    + "  <SDK root>\\Lib\\<version>\\ucrt\\x64\\ucrt.lib\n\n"
+                    + "Reinstall the Windows SDK via Visual Studio Installer.");
         }
         if (!new File(sdkVersionDir, "ucrt\\stdlib.h").exists()) {
             throw new IllegalStateException(
-                    "Windows SDK version directory " + sdkVersionDir
-                            + " has no ucrt\\stdlib.h.\n"
-                            + "The installation is corrupted or incomplete. "
-                            + "Reinstall the Windows 10/11 SDK.");
+                "Windows SDK version directory " + sdkVersionDir
+                    + " has no ucrt\\stdlib.h.\n"
+                    + "The installation is corrupted or incomplete. "
+                    + "Reinstall the Windows 10/11 SDK.");
         }
 
         System.out.println("MSVC toolchain:");
         System.out.println("  VC tools : " + versions[0].getName()
-                + " (" + vcToolsInclude + ")");
+            + " (" + vcToolsInclude + ")");
         System.out.println("  Win SDK  : " + sdkVersionDir.getName()
-                + " (root: " + sdkRootDir.getAbsolutePath() + ")");
+            + " (root: " + sdkRootDir.getAbsolutePath() + ")");
 
         return new MsvcToolchain(versions[0].getAbsolutePath(),
-                sdkRootDir.getAbsolutePath());
+            sdkRootDir.getAbsolutePath());
     }
 
     private record MsvcToolchain(String vcToolsRoot, String windowsSdkRoot) {}
@@ -753,7 +766,7 @@ public class Compiler implements CompilerPort {
         String programFilesX86 = System.getenv("ProgramFiles(x86)");
         if (programFilesX86 == null) programFilesX86 = "C:\\Program Files (x86)";
         File vswhere = new File(programFilesX86,
-                "Microsoft Visual Studio\\Installer\\vswhere.exe");
+            "Microsoft Visual Studio\\Installer\\vswhere.exe");
         return vswhere.isFile() ? vswhere.getAbsolutePath() : null;
     }
 
@@ -765,8 +778,8 @@ public class Compiler implements CompilerPort {
             Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             String output;
             try (var reader = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(),
-                            StandardCharsets.UTF_8))) {
+                new InputStreamReader(p.getInputStream(),
+                    StandardCharsets.UTF_8))) {
                 output = reader.lines().collect(Collectors.joining("\n")).trim();
             }
             p.waitFor();
@@ -790,7 +803,7 @@ public class Compiler implements CompilerPort {
         command.add(compiler);
 
         boolean isMsvc = target.triple().toLowerCase(Locale.ROOT)
-                .contains("-msvc");
+            .contains("-msvc");
 
         if (!isMinGwWrapper(compiler)) {
             command.add("--target=" + target.triple());
@@ -817,9 +830,9 @@ public class Compiler implements CompilerPort {
 
             String output;
             try (var reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(
-                            process.getInputStream(),
-                            java.nio.charset.StandardCharsets.UTF_8))) {
+                new java.io.InputStreamReader(
+                    process.getInputStream(),
+                    java.nio.charset.StandardCharsets.UTF_8))) {
                 output = reader.lines().collect(Collectors.joining("\n"));
             }
 
@@ -831,32 +844,32 @@ public class Compiler implements CompilerPort {
             String lower = output.toLowerCase(Locale.ROOT);
             if (lower.contains("stdlib.h") && lower.contains("not found")) {
                 String advice = isMsvc
-                        ? msvcToolchainAdvice()
-                        : gnuToolchainAdvice();
+                    ? msvcToolchainAdvice()
+                    : gnuToolchainAdvice();
                 throw new IllegalStateException(
-                        "C toolchain for target '" + target.triple()
-                                + "' cannot find standard C headers.\n"
-                                + "The compiler '" + compiler + "' reported:\n"
-                                + "  fatal error: 'stdlib.h' file not found\n\n"
-                                + advice
-                                + "\n\nAlternatively, switch to a different "
-                                + "toolchain, e.g.:\n"
-                                + "  --target=x86_64-w64-windows-gnu   (MinGW-w64)\n"
-                                + "  --target=x86_64-pc-windows-msvc   (MSVC SDK)\n"
-                                + "\nFull compiler output:\n" + output);
+                    "C toolchain for target '" + target.triple()
+                        + "' cannot find standard C headers.\n"
+                        + "The compiler '" + compiler + "' reported:\n"
+                        + "  fatal error: 'stdlib.h' file not found\n\n"
+                        + advice
+                        + "\n\nAlternatively, switch to a different "
+                        + "toolchain, e.g.:\n"
+                        + "  --target=x86_64-w64-windows-gnu   (MinGW-w64)\n"
+                        + "  --target=x86_64-pc-windows-msvc   (MSVC SDK)\n"
+                        + "\nFull compiler output:\n" + output);
             }
 
             throw new IllegalStateException(
-                    "C toolchain check failed for target '" + target.triple()
-                            + "' with exit code " + exitCode + ":\n" + output);
+                "C toolchain check failed for target '" + target.triple()
+                    + "' with exit code " + exitCode + ":\n" + output);
 
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
             throw new IllegalStateException(
-                    "Failed to run C toolchain check for target '"
-                            + target.triple() + "': " + e.getMessage(), e);
+                "Failed to run C toolchain check for target '"
+                    + target.triple() + "': " + e.getMessage(), e);
         }
     }
 
@@ -899,14 +912,14 @@ public class Compiler implements CompilerPort {
 
     private static boolean isMinGwWrapper(String compiler) {
         return compiler.startsWith("x86_64-w64-mingw32-")
-                || compiler.startsWith("aarch64-w64-mingw32-")
-                || compiler.startsWith("i686-w64-mingw32-");
+            || compiler.startsWith("aarch64-w64-mingw32-")
+            || compiler.startsWith("i686-w64-mingw32-");
     }
 
     private boolean isAvailable(String compiler) {
         try {
             Process p = new ProcessBuilder(compiler, "--version")
-                    .redirectErrorStream(true).start();
+                .redirectErrorStream(true).start();
             return p.waitFor() == 0;
         } catch (IOException e) {
             return false;
@@ -931,23 +944,23 @@ public class Compiler implements CompilerPort {
         String sysroot = findMinGWSysroot();
         if (sysroot == null) {
             throw new IllegalStateException(
-                    "MinGW-w64 installation not found for GNU target '"
-                            + target.triple() + "'.\n"
-                            + "Install one of:\n"
-                            + "  - MSYS2 (https://www.msys2.org/) with package\n"
-                            + "      mingw-w64-x86_64-gcc   (64-bit)\n"
-                            + "      mingw-w64-i686-gcc     (32-bit)\n"
-                            + "    default install path: C:\\msys64\\mingw64\n"
-                            + "  - llvm-mingw (https://github.com/mstorsjo/llvm-mingw)\n"
-                            + "  - Chocolatey: choco install mingw\n"
-                            + "  - Or set the MINGW_SYSROOT environment variable to\n"
-                            + "    the root of an existing MinGW-w64 installation\n"
-                            + "    (the directory that contains include\\stdlib.h).\n"
-                            + "Searched:\n"
-                            + "  env MINGW_SYSROOT, MSYSTEM_PREFIX, MINGW_PREFIX\n"
-                            + "  `where gcc` / `where x86_64-w64-mingw32-gcc`\n"
-                            + "  gcc --print-sysroot\n"
-                            + String.join("\n  ", MINGW_ROOT_CANDIDATES_WINDOWS));
+                "MinGW-w64 installation not found for GNU target '"
+                    + target.triple() + "'.\n"
+                    + "Install one of:\n"
+                    + "  - MSYS2 (https://www.msys2.org/) with package\n"
+                    + "      mingw-w64-x86_64-gcc   (64-bit)\n"
+                    + "      mingw-w64-i686-gcc     (32-bit)\n"
+                    + "    default install path: C:\\msys64\\mingw64\n"
+                    + "  - llvm-mingw (https://github.com/mstorsjo/llvm-mingw)\n"
+                    + "  - Chocolatey: choco install mingw\n"
+                    + "  - Or set the MINGW_SYSROOT environment variable to\n"
+                    + "    the root of an existing MinGW-w64 installation\n"
+                    + "    (the directory that contains include\\stdlib.h).\n"
+                    + "Searched:\n"
+                    + "  env MINGW_SYSROOT, MSYSTEM_PREFIX, MINGW_PREFIX\n"
+                    + "  `where gcc` / `where x86_64-w64-mingw32-gcc`\n"
+                    + "  gcc --print-sysroot\n"
+                    + String.join("\n  ", MINGW_ROOT_CANDIDATES_WINDOWS));
         }
         return sysroot;
     }
@@ -958,7 +971,7 @@ public class Compiler implements CompilerPort {
      * one is downloaded once (see LinuxSysroot), like mingw-w64 serves Windows targets.
      */
     private static String resolveUnixSysroot(TargetPlatform target)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
         String env = System.getenv("JNATIVE_SYSROOT");
         if (env != null && !env.isBlank()) {
             if (!Files.isDirectory(Paths.get(env))) {
@@ -969,7 +982,7 @@ public class Compiler implements CompilerPort {
         if (!target.isCrossOs()) return null;
         if (target.isDarwin()) {
             throw new IllegalStateException("Cross-compiling to '" + target.triple()
-                    + "' needs a macOS SDK; set JNATIVE_SYSROOT to its path.");
+                + "' needs a macOS SDK; set JNATIVE_SYSROOT to its path.");
         }
         return LinuxSysroot.ensure(target);
     }
@@ -981,21 +994,21 @@ public class Compiler implements CompilerPort {
             if (val != null && !val.isBlank()) {
                 String trimmed = val.trim();
                 if (!trimmed.equalsIgnoreCase("NONE")
-                        && !trimmed.equalsIgnoreCase("SKIP")
-                        && hasStdlibHeader(trimmed)) {
+                    && !trimmed.equalsIgnoreCase("SKIP")
+                    && hasStdlibHeader(trimmed)) {
                     return trimmed;
                 }
             }
         }
 
         boolean isWindowsHost = System.getProperty("os.name", "")
-                .toLowerCase(Locale.ROOT).contains("win");
+            .toLowerCase(Locale.ROOT).contains("win");
 
         String[] gccNames = isWindowsHost
-                ? new String[]{ "x86_64-w64-mingw32-gcc.exe",
-                                "x86_64-w64-mingw32-gcc",
-                                "gcc.exe", "gcc" }
-                : new String[]{ "x86_64-w64-mingw32-gcc", "gcc" };
+            ? new String[]{ "x86_64-w64-mingw32-gcc.exe",
+            "x86_64-w64-mingw32-gcc",
+            "gcc.exe", "gcc" }
+            : new String[]{ "x86_64-w64-mingw32-gcc", "gcc" };
 
         for (String gccName : gccNames) {
             String gccPath = findExecutable(gccName);
@@ -1020,8 +1033,8 @@ public class Compiler implements CompilerPort {
         }
 
         String[] candidates = isWindowsHost
-                ? MINGW_ROOT_CANDIDATES_WINDOWS
-                : MINGW_ROOT_CANDIDATES_POSIX;
+            ? MINGW_ROOT_CANDIDATES_WINDOWS
+            : MINGW_ROOT_CANDIDATES_POSIX;
         for (String candidate : candidates) {
             if (hasStdlibHeader(candidate)) {
                 return candidate;
@@ -1039,7 +1052,7 @@ public class Compiler implements CompilerPort {
                     for (Path sub : jnLoop12) {
                         if (!Files.isDirectory(sub)) continue;
                         for (String triple : new String[]{
-                                "mingw64", "mingw32", "x86_64-w64-mingw32" }) {
+                            "mingw64", "mingw32", "x86_64-w64-mingw32" }) {
                             Path candidate = sub.resolve(triple);
                             if (hasStdlibHeader(candidate.toString())) {
                                 return candidate.toString();
@@ -1065,10 +1078,10 @@ public class Compiler implements CompilerPort {
         String pathEnv = System.getenv("PATH");
         if (pathEnv == null) return null;
         boolean isWindows = System.getProperty("os.name", "")
-                .toLowerCase(Locale.ROOT).contains("win");
+            .toLowerCase(Locale.ROOT).contains("win");
         String[] exts = isWindows
-                ? new String[]{ "", ".exe", ".bat", ".cmd" }
-                : new String[]{ "" };
+            ? new String[]{ "", ".exe", ".bat", ".cmd" }
+            : new String[]{ "" };
         for (String dir : pathEnv.split(File.pathSeparator)) {
             if (dir.isEmpty()) continue;
             for (String ext : exts) {
@@ -1084,10 +1097,10 @@ public class Compiler implements CompilerPort {
     private static String queryGccSysroot(String gccPath) {
         try {
             Process p = new ProcessBuilder(gccPath, "--print-sysroot")
-                    .redirectErrorStream(false).start();
+                .redirectErrorStream(false).start();
             String output;
             try (var reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(p.getInputStream()))) {
+                new java.io.InputStreamReader(p.getInputStream()))) {
                 output = reader.readLine();
             }
             p.waitFor();
@@ -1165,48 +1178,64 @@ public class Compiler implements CompilerPort {
         return Math.max(MIN_OPT_LEVEL, Math.min(level, MAX_OPT_LEVEL));
     }
 
+    private static Path profilePath(String key) {
+        String path = System.getProperty(key);
+        return path == null || path.isBlank() ? null : Path.of(path).toAbsolutePath().normalize();
+    }
+
+    private static void validateProfileOptions() throws IOException {
+        Path generate = profilePath("jnative.pgoGenerate");
+        Path use = profilePath("jnative.pgoUse");
+        if (generate != null && use != null)
+            throw new IllegalArgumentException("Select only one of jnative.pgoGenerate and jnative.pgoUse");
+        if (generate != null) Files.createDirectories(generate);
+        if (use != null && (!Files.isRegularFile(use) || !Files.isReadable(use) || Files.size(use) == 0))
+            throw new IOException("Missing or unreadable merged LLVM profile " + use);
+    }
+
     private static String resolveLtoFlag(String ltoMode) {
-        if (ltoMode == null || ltoMode.isBlank()) return "-fno-lto";
+        if (ltoMode == null || ltoMode.isBlank()) return "-flto=thin";
+        if ("none".equalsIgnoreCase(ltoMode)) return "-fno-lto";
         return ltoMode.startsWith("-") ? ltoMode : "-flto=" + ltoMode;
     }
 
     public static Path thinLtoCacheRoot() {
         String configuredPath = System.getProperty(THIN_LTO_CACHE_DIR_PROPERTY);
         Path generatedOutput = Paths.get("target", "generated-jnative")
-                .toAbsolutePath().normalize();
+            .toAbsolutePath().normalize();
         Path root = configuredPath == null || configuredPath.isBlank()
-                ? generatedOutput.resolve(".jnative-thinlto-cache")
-                : Paths.get(configuredPath.trim()).toAbsolutePath().normalize();
+            ? generatedOutput.resolve(".jnative-thinlto-cache")
+            : Paths.get(configuredPath.trim()).toAbsolutePath().normalize();
         if (root.equals(generatedOutput)
-                || root.startsWith(generatedOutput.resolve(".temp"))) {
+            || root.startsWith(generatedOutput.resolve(".temp"))) {
             throw new IllegalArgumentException(THIN_LTO_CACHE_DIR_PROPERTY
-                    + " must not point to the generated-output directory itself or its temporary workspace");
+                + " must not point to the generated-output directory itself or its temporary workspace");
         }
         return root;
     }
 
     private static Path resolveThinLtoCacheDir(String compiler, TargetPlatform target)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
         return thinLtoCacheRoot()
-                .resolve(cachePathSegment(target.triple()))
-                .resolve(compilerCacheIdentity(compiler));
+            .resolve(cachePathSegment(target.triple()))
+            .resolve(compilerCacheIdentity(compiler));
     }
 
     private static String resolveThinLtoCachePolicy() {
         String policy = System.getProperty(THIN_LTO_CACHE_POLICY_PROPERTY,
-                DEFAULT_THIN_LTO_CACHE_POLICY).trim();
+            DEFAULT_THIN_LTO_CACHE_POLICY).trim();
         if (policy.isEmpty()) {
             throw new IllegalArgumentException(THIN_LTO_CACHE_POLICY_PROPERTY
-                    + " must contain a valid LLD ThinLTO cache policy");
+                + " must contain a valid LLD ThinLTO cache policy");
         }
         return policy;
     }
 
     private static String compilerCacheIdentity(String compiler)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
         Process process = new ProcessBuilder(compiler, "--version")
-                .redirectErrorStream(true)
-                .start();
+            .redirectErrorStream(true)
+            .start();
         String version;
         try (InputStream input = process.getInputStream()) {
             version = new String(input.readAllBytes(), StandardCharsets.UTF_8);
@@ -1214,7 +1243,7 @@ public class Compiler implements CompilerPort {
         int exit = process.waitFor();
         if (exit != 0 || version.isBlank()) {
             throw new IOException("Could not determine compiler identity for ThinLTO cache: "
-                    + compiler);
+                + compiler);
         }
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -1232,10 +1261,10 @@ public class Compiler implements CompilerPort {
     }
 
     private static void appendThinLtoCacheOptions(List<String> command,
-                                                   boolean msvcLinker,
-                                                   TargetPlatform target,
-                                                   Path cacheDir,
-                                                   String cachePolicy) {
+                                                  boolean msvcLinker,
+                                                  TargetPlatform target,
+                                                  Path cacheDir,
+                                                  String cachePolicy) {
         String cachePath = cacheDir.toString().replace('\\', '/');
         if (msvcLinker) {
             appendLinkerArgument(command, "/lldltocache:" + cachePath);
@@ -1250,25 +1279,102 @@ public class Compiler implements CompilerPort {
         }
     }
 
+    static void appendElfVisibility(List<String> command, TargetPlatform target, Path tempDir)
+        throws IOException {
+        if (!target.triple().toLowerCase(Locale.ROOT).contains("-linux")
+            || Boolean.getBoolean("jnative.exportAllSymbols")) return;
+
+        // Keep -rdynamic for dladdr, JNI, user libraries and the runtime's
+        // name-based lookups. Localize only generated data reached by direct
+        // relocations. In particular, gv_, vtable_, __type_info_ and all
+        // executable symbols must remain available by name. RC metadata is
+        // found through __jnative_rc_index instead.
+        Path map = tempDir.resolve("jnative-visibility.map");
+        Files.writeString(map, """
+                {
+                  local:
+                    .str.*;
+                    jstr_*;
+                    strbytes_*;
+                    refmethod_*;
+                    refmethods_*;
+                    reffield_*;
+                    reffields_*;
+                    refctor_*;
+                    refctors_*;
+                    refifaces_*;
+                    refclass_*;
+                    ifacemap_*;
+                    itable_*;
+                    __jnative_annot_b_*;
+                    __jnative_res_path_*;
+                    __jnative_res_data_*;
+                    __jnative_rcoff_*;
+                    __jnative_rcfields_*;
+                    __jnative_rcweak_*;
+                    __jnative_rcacyclic_*;
+                    __jnative_rcarray_*;
+                    __jnative_arb_*;
+                    __jnative_arbarray_*;
+                    __jnative_arbslot_*;
+                };
+                """, StandardCharsets.UTF_8);
+        appendLinkerArgument(command, "--version-script=" + map.toAbsolutePath());
+    }
+
+    static void appendRuntimeImageLayout(List<String> command, TargetPlatform target, Path tempDir)
+        throws IOException {
+        String triple = target.triple().toLowerCase(Locale.ROOT);
+        if (!(triple.startsWith("x86_64-") || triple.startsWith("amd64-"))
+            || !triple.contains("-linux")) return;
+
+        // The small code model and crtbegin.o use signed 32-bit addresses for
+        // globals. Keep the payload out of .rodata so its size doesn't push
+        // .data and .bss out of range. Only the image base needs to be near.
+        Path script = tempDir.resolve("jnative_runtime_image.ld");
+        Files.writeString(script, """
+                SECTIONS {
+                    .jnative_image : { *(.rodata.jnative_runtime) }
+                }
+                INSERT AFTER .bss;
+                """, StandardCharsets.UTF_8);
+        appendLinkerArgument(command, "-T");
+        appendLinkerArgument(command, script.toAbsolutePath().toString());
+    }
+
     private static void appendLinkerArgument(List<String> command, String argument) {
         command.add("-Xlinker");
         command.add(argument);
     }
 
-    private static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
-                                                        int jobs, String ltoFlag) {
+    static Integer configuredLtoJobs(String value) {
+        if (value == null) return null;
+        try {
+            int jobs = Integer.parseInt(value.trim());
+            if (jobs > 0) return jobs;
+        } catch (NumberFormatException ignored) {
+            // Report the property name for malformed and out-of-range values alike.
+        }
+        throw new IllegalArgumentException(LTO_JOBS_PROPERTY + " must be a positive integer");
+    }
+
+    static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
+                                                int jobs, String ltoFlag) {
         List<String> flags = new ArrayList<>();
         flags.add(ltoFlag);
         flags.add("-O" + optimizationLevel);
         flags.add(msvc ? "-Wl,/threads:" + jobs : "-Wl,--threads=" + jobs);
+        // /OPT:REF enables identical COMDAT folding in lld-link. The runtime
+        // maps return addresses to Java owners for Reflection.getCallerClass().
+        if (msvc) flags.add("-Wl,/opt:noicf");
         if (!"-fno-lto".equals(ltoFlag)) {
             if (msvc) {
                 flags.add("-Wl,/opt:lldltojobs=" + jobs);
                 flags.add("-Wl,/opt:lldlto=" + optimizationLevel);
             } else {
                 flags.add(ltoFlag.contains("thin")
-                        ? "-Wl,--thinlto-jobs=" + jobs
-                        : "-Wl,--lto-jobs=" + jobs);
+                    ? "-Wl,--thinlto-jobs=" + jobs
+                    : "-Wl,--lto-jobs=" + jobs);
                 flags.add("-Wl,--lto-O" + optimizationLevel);
             }
         }
@@ -1279,7 +1385,7 @@ public class Compiler implements CompilerPort {
     //  Per-unit compile
     // =====================================================================
 
-    private enum SourceKind { C, IR, ASSEMBLY }
+    private enum SourceKind { C, SYMBOL_TABLE, IR, ASSEMBLY }
 
     private static final class CompileTask {
         private final Path src;
@@ -1294,7 +1400,7 @@ public class Compiler implements CompilerPort {
                             Path includeDir, int threadCount,
                             int optimizationLevel, String ltoFlag, TargetPlatform target,
                             String sysroot, MsvcToolchain msvcToolchain)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
 
         List<CompileTask> scheduledTasks = new ArrayList<>(tasks);
         Map<Path, Long> sourceSizes = new HashMap<>();
@@ -1302,12 +1408,12 @@ public class Compiler implements CompilerPort {
             sourceSizes.put(task.src, Files.size(task.src));
         }
         scheduledTasks.sort(Comparator.comparingLong(
-                (CompileTask task) -> sourceSizes.get(task.src)).reversed());
+            (CompileTask task) -> sourceSizes.get(task.src)).reversed());
 
         if (threadCount <= 1 || tasks.size() <= 1) {
             for (CompileTask task : scheduledTasks) {
                 compileOne(compiler, task, includeDir, optimizationLevel,
-                        ltoFlag, target, sysroot, msvcToolchain);
+                    ltoFlag, target, sysroot, msvcToolchain);
             }
             return;
         }
@@ -1328,8 +1434,8 @@ public class Compiler implements CompilerPort {
                 while ((idx = nextTask.getAndIncrement()) < scheduledTasks.size()) {
                     try {
                         compileOne(compiler, scheduledTasks.get(idx), includeDir,
-                                optimizationLevel, ltoFlag, target, sysroot,
-                                msvcToolchain);
+                            optimizationLevel, ltoFlag, target, sysroot,
+                            msvcToolchain);
                     } catch (Throwable t) {
                         failures.add(t);
                     }
@@ -1355,16 +1461,27 @@ public class Compiler implements CompilerPort {
         if (!failures.isEmpty()) {
             Throwable first = failures.getFirst();
             throw new RuntimeException(
-                    "Compilation failed for " + failures.size()
-                            + " translation unit(s); first failure: " + first.getMessage(),
-                    first);
+                "Compilation failed for " + failures.size()
+                    + " translation unit(s); first failure: " + first.getMessage(),
+                first);
         }
+    }
+
+    // Keep large address tables out of the combined ThinLTO index. Their
+    // relocations still reference the optimized functions in the final link.
+    static String unitLtoFlag(String requested, String fileName, boolean symbolTable) {
+        if ("-flto=thin".equals(requested) && (symbolTable
+            || fileName.equals("_resources.ll") || fileName.equals("jnative_runtime_files.c")
+            || (fileName.startsWith("_globals") && fileName.endsWith(LlvmUtil.DATA_IR_SUFFIX)))) {
+            return "-fno-lto";
+        }
+        return requested;
     }
 
     private void compileOne(String compiler, CompileTask task, Path includeDir,
                             int optimizationLevel, String ltoFlag, TargetPlatform target,
                             String sysroot, MsvcToolchain msvcToolchain)
-            throws IOException, InterruptedException {
+        throws IOException, InterruptedException {
 
         Path parent = task.obj.getParent();
         if (parent != null) Files.createDirectories(parent);
@@ -1373,7 +1490,7 @@ public class Compiler implements CompilerPort {
             List<String> command = new ArrayList<>(List.of(compiler, "-c", "-x", "assembler"));
             if (!isMinGwWrapper(compiler)) command.add("--target=" + target.triple());
             command.addAll(List.of(task.src.toString(), "-o", task.obj.toString()));
-            runCompileCommand(command, task, target);
+            runCompileCommand(new ProcessBuilder(command), task, target);
             return;
         }
 
@@ -1383,24 +1500,36 @@ public class Compiler implements CompilerPort {
         command.add("-x");
         command.add(task.kind == SourceKind.IR ? "ir" : "c");
         command.add("-O" + optimizationLevel);
-        command.add(ltoFlag);
+        command.add(unitLtoFlag(ltoFlag, task.src.getFileName().toString(), task.kind == SourceKind.SYMBOL_TABLE));
+        if (task.kind == SourceKind.C || (task.kind == SourceKind.IR
+            && !task.src.getFileName().toString().endsWith(LlvmUtil.DATA_IR_SUFFIX))) {
+            Path generate = profilePath("jnative.pgoGenerate");
+            Path use = profilePath("jnative.pgoUse");
+            if (generate != null) command.add("-fprofile-generate=" + generate);
+            if (use != null) command.add("-fprofile-use=" + use);
+        }
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
 
+        List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
+        // User flags and cross toolchains may resolve paths relative to the caller.
+        boolean localSource = task.kind == SourceKind.C && "-flto=thin".equals(ltoFlag)
+            && extraCFlags.isEmpty() && sysroot == null && msvcToolchain == null
+            && !isMinGwWrapper(compiler);
+        Path headers = localSource ? Path.of(".") : includeDir;
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
         } else {
-            command.addAll(extraFlags("JNATIVE_EXTRA_CFLAGS"));
-            command.add("-I" + includeDir.toString());
-            Path portability = includeDir.resolve("jnative_portability");
-            if (Files.isDirectory(portability)) {
-                command.add("-I" + portability);
+            command.addAll(extraCFlags);
+            command.add("-I" + headers);
+            if (Files.isDirectory(includeDir.resolve("jnative_portability"))) {
+                command.add("-I" + headers.resolve("jnative_portability"));
             }
         }
 
         if (target.isWindows()) {
             boolean isMsvc = target.triple().toLowerCase(Locale.ROOT)
-                    .contains("-msvc");
+                .contains("-msvc");
 
             if (isMsvc) {
                 if (msvcToolchain != null) {
@@ -1435,22 +1564,33 @@ public class Compiler implements CompilerPort {
             if (sysroot != null) command.add("--sysroot=" + sysroot);
         }
 
-        command.add(task.src.toString());
-        command.add("-o");
-        command.add(task.obj.toString());
-
-        runCompileCommand(command, task, target);
+        runCompileCommand(compileProcess(command, task.src, task.obj, localSource ? includeDir : null),
+            task, target);
     }
 
-    private void runCompileCommand(List<String> command, CompileTask task, TargetPlatform target)
-            throws IOException, InterruptedException {
-        ProcessBuilder pb = new ProcessBuilder(command);
+    static ProcessBuilder compileProcess(List<String> command, Path source, Path object, Path workspace) {
+        // Clang records the input argument verbatim in LLVM source_filename,
+        // even with -ffile-prefix-map. Keep both that and DWARF independent
+        // of the random workspace, without sharing files between builds.
+        if (workspace != null) {
+            command.add("-fdebug-compilation-dir=.");
+            source = workspace.relativize(source);
+            object = object.toAbsolutePath();
+        }
+        command.addAll(List.of(source.toString(), "-o", object.toString()));
+        ProcessBuilder process = new ProcessBuilder(command);
+        if (workspace != null) process.directory(workspace.toFile());
+        return process;
+    }
+
+    private void runCompileCommand(ProcessBuilder pb, CompileTask task, TargetPlatform target)
+        throws IOException, InterruptedException {
         pb.inheritIO();
         int exit = pb.start().waitFor();
         if (exit != 0) {
             throw new RuntimeException(
-                    "Compilation of " + task.src + " failed with exit code " + exit
-                            + " (target: " + target.triple() + ")");
+                "Compilation of " + task.src + " failed with exit code " + exit
+                    + " (target: " + target.triple() + ")");
         }
         if (!Files.isRegularFile(task.obj)) {
             throw new IOException("Compiler exited with 0 but did not create " + task.obj);
@@ -1463,8 +1603,8 @@ public class Compiler implements CompilerPort {
 
     private String findNativeResourcePath(String className) {
         String base = className.startsWith("java/")
-                ? NATIVE_BASE_PATH + className.substring("java/".length())
-                : NATIVE_BASE_PATH + className;
+            ? NATIVE_BASE_PATH + className.substring("java/".length())
+            : NATIVE_BASE_PATH + className;
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
         for (String suffix : new String[]{".c", "Support.c"}) {
             String path = base + suffix;
@@ -1482,10 +1622,10 @@ public class Compiler implements CompilerPort {
 
     private Path extractResource(String resourcePath, Path destination) throws IOException {
         try (InputStream in = Thread.currentThread().getContextClassLoader()
-                .getResourceAsStream(resourcePath)) {
+            .getResourceAsStream(resourcePath)) {
             if (in == null) {
                 throw new IOException(
-                        "Required resource not found on classpath: " + resourcePath);
+                    "Required resource not found on classpath: " + resourcePath);
             }
             if (destination.getParent() != null) {
                 Files.createDirectories(destination.getParent());
@@ -1495,8 +1635,44 @@ public class Compiler implements CompilerPort {
         return destination;
     }
 
+    private void extractResourceDir(String resourceDir, Path destination) throws IOException {
+        java.net.URL url = Thread.currentThread().getContextClassLoader().getResource(resourceDir);
+        if (url == null) throw new IOException("Required resource not found on classpath: " + resourceDir);
+        java.net.URI uri;
+        try {
+            uri = url.toURI();
+        } catch (java.net.URISyntaxException e) {
+            throw new IOException("Bad resource URI: " + url, e);
+        }
+        java.nio.file.FileSystem jar = null;
+        if ("jar".equals(uri.getScheme())) {
+            try {
+                jar = java.nio.file.FileSystems.newFileSystem(uri, Map.of());
+            } catch (java.nio.file.FileSystemAlreadyExistsException e) {
+                jar = null;
+            }
+        }
+        try {
+            Path root = "jar".equals(uri.getScheme())
+                ? (jar != null ? jar : java.nio.file.FileSystems.getFileSystem(uri)).getPath(resourceDir)
+                : Path.of(uri);
+            List<Path> files;
+            try (var walk = Files.walk(root)) {
+                files = walk.filter(Files::isRegularFile).toList();
+            }
+            if (files.isEmpty()) throw new IOException("Resource directory is empty: " + resourceDir);
+            for (Path file : files) {
+                Path target = destination.resolve(root.relativize(file).toString());
+                Files.createDirectories(target.getParent());
+                Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            if (jar != null) jar.close();
+        }
+    }
+
     private List<Path> extractSystemNativeSources(Set<String> usedClasses, Path tempDir)
-            throws IOException {
+        throws IOException {
         List<Path> extracted = new ArrayList<>();
         Set<String> seenResources = new HashSet<>();
         Set<String> seenSymbols = new HashSet<>();
@@ -1506,9 +1682,9 @@ public class Compiler implements CompilerPort {
             String resourcePath = findNativeResourcePath(cls);
             if (resourcePath == null || !seenResources.add(resourcePath)) continue;
             Path targetPath = tempDir.resolve(
-                    cls.replace('/', File.separatorChar) + ".c");
+                cls.replace('/', File.separatorChar) + ".c");
             try (InputStream in = Thread.currentThread().getContextClassLoader()
-                    .getResourceAsStream(resourcePath)) {
+                .getResourceAsStream(resourcePath)) {
                 if (in == null) continue;
                 if (targetPath.getParent() != null) {
                     Files.createDirectories(targetPath.getParent());
@@ -1527,7 +1703,7 @@ public class Compiler implements CompilerPort {
     }
 
     private static final Pattern NATIVE_SYMBOL_REFERENCE =
-            Pattern.compile("__jnative_fn_([A-Za-z0-9_]+)");
+        Pattern.compile("__jnative_fn_([A-Za-z0-9_]+)");
 
     private String findNativeOwnerOfSymbol(String mangled) {
         int sep = mangled.indexOf("__");
@@ -1573,6 +1749,8 @@ public class Compiler implements CompilerPort {
                                                 TargetPlatform target,
                                                 int workers) throws IOException {
         Set<String> exports = new TreeSet<>();
+        if (llPaths.stream().anyMatch(path -> path.getFileName().toString().equals("_ref_fixups.s")))
+            exports.add("__jnative_ref_rvas");
 
         // ------------------------------------------------------------------
         // 1. Defined functions in the module. A Function with an entry block
@@ -1621,7 +1799,7 @@ public class Compiler implements CompilerPort {
                         if (eq <= 0) return;
                         String rhs = line.substring(eq + 3).trim();
                         if (rhs.startsWith("external ") || rhs.startsWith("extern_weak ")
-                                || rhs.startsWith("declare ")) return;
+                            || rhs.startsWith("declare ")) return;
                         part.add(line.substring(1, eq).trim().replace("\"", ""));
                     });
                 } catch (IOException e) {
@@ -1649,6 +1827,8 @@ public class Compiler implements CompilerPort {
                 || g.startsWith("__jnative_rcacyclic_")
                 || g.equals("__jnative_ref_fixups")
                 || g.equals("__jnative_ref_fixups_count")
+                || g.equals("__jnative_rc_index")
+                || g.equals("__jnative_rc_index_mask")
                 || g.startsWith("__jnative_arb_")
                 || g.startsWith("__jnative_arbarray_")
                 || g.startsWith("__jnative_arbslot_")
@@ -1673,7 +1853,7 @@ public class Compiler implements CompilerPort {
             } else if (f.startsWith("__jnative_storage_")) {
                 exports.add(f);
             } else if (f.startsWith("fn_")
-                    && (f.endsWith("__clinit____V") || f.endsWith("__init____V"))) {
+                && (f.endsWith("__clinit____V") || f.endsWith("__init____V"))) {
                 exports.add(f);
             }
         }
@@ -1721,31 +1901,65 @@ public class Compiler implements CompilerPort {
             """
                 #include <stdlib.h>
                 #include <string.h>
-                typedef struct { const char* n; const void* a; } JnSelfSym;
+                #include <stdint.h>
                 """);
         int i = 0;
         for (String sym : exports) {
             sb.append(definedFunctions.contains(sym) ? "extern void s" + i + "(void)" : "extern char s" + i)
-              .append(" __asm__(\"").append(prefix).append(sym).append("\");\n");
+                .append(" __asm__(\"").append(prefix).append(sym).append("\");\n");
             i++;
         }
-        sb.append("static const JnSelfSym jn_self_syms[] = {\n");
-        i = 0;
-        for (String sym : exports) {
-            sb.append("    {\"").append(sym).append("\", (const void*)&s").append(i++).append("},\n");
-        }
-        sb.append("    {0, 0}\n};\n")
-          .append("static int jn_self_cmp(const void* k, const void* e) {\n")
-          .append("    return strcmp((const char*)k, ((const JnSelfSym*)e)->n);\n}\n")
-          .append("void* __jnative_self_symbol(const char* name) {\n")
-          .append("    const JnSelfSym* s = (const JnSelfSym*)bsearch(name, jn_self_syms, ")
-          .append(exports.size()).append(", sizeof(JnSelfSym), jn_self_cmp);\n")
-          .append("    return s ? (void*)s->a : NULL;\n}\n");
+        appendSelfLookup(sb, new ArrayList<>(exports));
 
         Path src = tempDir.resolve("jnative_self_symbols.c");
         Files.writeString(src, sb.toString());
         System.out.println("Windows self-symbol table: " + exports.size() + " symbol(s)");
         return src;
+    }
+
+    // One shared prefix per sorted block. Offsets into the byte pool avoid
+    // an absolute pointer (and a PE relocation) for each symbol name.
+    static void appendSelfLookup(StringBuilder sb, List<String> names) {
+        final int block = 16;
+        StringBuilder offsets = new StringBuilder();
+        StringBuilder prefixes = new StringBuilder();
+        sb.append("static const char pool[] =\n");
+        int pos = 0;
+        for (int first = 0; first < names.size(); first += block) {
+            int end = Math.min(first + block, names.size());
+            String a = names.get(first), b = names.get(end - 1);
+            int n = 0;
+            while (n < a.length() && n < b.length() && a.charAt(n) == b.charAt(n)) n++;
+            prefixes.append(pos).append(",\n");
+            sb.append('"').append(a, 0, n).append("\\000\"\n");
+            pos = Math.addExact(pos, n + 1);
+            for (int k = first; k < end; k++) {
+                String name = names.get(k);
+                offsets.append(pos).append(",\n");
+                sb.append('"').append(name, n, name.length()).append("\\000\"\n");
+                pos = Math.addExact(pos, name.length() - n + 1);
+            }
+        }
+        sb.append("\"\";\nstatic const uint32_t prefixes[] = {\n").append(prefixes)
+            .append("0};\nstatic const uint32_t offsets[] = {\n").append(offsets)
+            .append("0};\nstatic const void* const addresses[] = {\n");
+        for (int k = 0; k < names.size(); k++) sb.append("(const void*)&s").append(k).append(",\n");
+        sb.append("0};\n").append("""
+            void* __jnative_self_symbol(const char* name) {
+                size_t lo = 0, hi = %d;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    const char* prefix = pool + prefixes[mid / %d];
+                    size_t n = strlen(prefix);
+                    int cmp = strncmp(name, prefix, n);
+                    if (!cmp) cmp = strcmp(name + n, pool + offsets[mid]);
+                    if (!cmp) return (void*)addresses[mid];
+                    if (cmp < 0) hi = mid;
+                    else lo = mid + 1;
+                }
+                return NULL;
+            }
+            """.formatted(names.size(), block));
     }
 
     /**
@@ -1859,7 +2073,7 @@ public class Compiler implements CompilerPort {
     private static void appendLinkerLibraries(List<String> linkCmd,
                                               TargetPlatform target) {
         if (target.isWindows()
-                && target.triple().toLowerCase(Locale.ROOT).contains("-msvc")) {
+            && target.triple().toLowerCase(Locale.ROOT).contains("-msvc")) {
             linkCmd.add("-Wl,/subsystem:console");
             linkCmd.add("-Wl,/opt:ref");
             linkCmd.add("-ldbghelp");
@@ -1908,11 +2122,11 @@ public class Compiler implements CompilerPort {
     public List<Path> collectNativeLibraries(Module module,
                                              DependencyResolver resolver,
                                              TargetPlatform target)
-            throws IOException {
+        throws IOException {
         BuildWorkspace workspace = BuildWorkspace.create(Runtime.getRuntime().availableProcessors());
         try {
             List<Path> nativeLibraries = collectNativeLibraries(
-                    module, resolver.getScannedJars(), target, workspace.path());
+                module, resolver.getScannedJars(), target, workspace.path());
             if (nativeLibraries.isEmpty()) {
                 workspace.close();
                 return nativeLibraries;
@@ -1963,7 +2177,7 @@ public class Compiler implements CompilerPort {
                 String base = n.substring(n.lastIndexOf('/') + 1);
                 String lower = base.toLowerCase(Locale.ROOT);
                 if (e.isDirectory() || !(lower.endsWith(suffix)
-                        || suffix.equals(".so") && lower.matches(".*\\.so(?:\\.[0-9]+)+"))) continue;
+                    || suffix.equals(".so") && lower.matches(".*\\.so(?:\\.[0-9]+)+"))) continue;
                 if (!matchesTargetArch(n, target)) continue;
                 if (!matchesTargetOs(n, target)) continue;
                 Path dest = extractDir.resolve(base);
@@ -1986,25 +2200,25 @@ public class Compiler implements CompilerPort {
     }
 
     private static final Map<String, List<String>> ARCH_ALIASES = Map.of(
-            "x86_64", List.of("x86_64", "amd64", "x64"),
-            "aarch64", List.of("aarch64", "arm64", "aarch_64"),
-            "i686", List.of("i686", "i386", "x86", "x86_32"),
-            "arm", List.of("arm", "armv7", "armhf", "arm32"),
-            "ppc64le", List.of("ppc64le"),
-            "s390x", List.of("s390x"),
-            "riscv64", List.of("riscv64"),
-            "loongarch64", List.of("loongarch64"));
+        "x86_64", List.of("x86_64", "amd64", "x64"),
+        "aarch64", List.of("aarch64", "arm64", "aarch_64"),
+        "i686", List.of("i686", "i386", "x86", "x86_32"),
+        "arm", List.of("arm", "armv7", "armhf", "arm32"),
+        "ppc64le", List.of("ppc64le"),
+        "s390x", List.of("s390x"),
+        "riscv64", List.of("riscv64"),
+        "loongarch64", List.of("loongarch64"));
 
     private static final Map<String, List<String>> OS_ALIASES = Map.of(
-            "linux", List.of("linux"),
-            "android", List.of("android"),
-            "darwin", List.of("darwin", "mac", "macos", "macosx", "osx"),
-            "windows", List.of("windows", "win", "win32", "win64", "mingw"),
-            "freebsd", List.of("freebsd"),
-            "openbsd", List.of("openbsd"),
-            "netbsd", List.of("netbsd"),
-            "sunos", List.of("sunos", "solaris"),
-            "aix", List.of("aix"));
+        "linux", List.of("linux"),
+        "android", List.of("android"),
+        "darwin", List.of("darwin", "mac", "macos", "macosx", "osx"),
+        "windows", List.of("windows", "win", "win32", "win64", "mingw"),
+        "freebsd", List.of("freebsd"),
+        "openbsd", List.of("openbsd"),
+        "netbsd", List.of("netbsd"),
+        "sunos", List.of("sunos", "solaris"),
+        "aix", List.of("aix"));
 
     private static String targetOs(TargetPlatform target) {
         String t = target.triple().toLowerCase(Locale.ROOT);
@@ -2050,15 +2264,15 @@ public class Compiler implements CompilerPort {
     private record ElfArch(int elfClass, int elfData, int machine) {}
 
     private static final Map<String, ElfArch> ELF_ARCHES = Map.of(
-            "x86_64", new ElfArch(2, 1, 62),
-            "aarch64", new ElfArch(2, 1, 183),
-            "i686", new ElfArch(1, 1, 3),
-            "arm", new ElfArch(1, 1, 40),
-            "ppc64le", new ElfArch(2, 1, 21),
-            "ppc64", new ElfArch(2, 2, 21),
-            "s390x", new ElfArch(2, 2, 22),
-            "riscv64", new ElfArch(2, 1, 243),
-            "loongarch64", new ElfArch(2, 1, 258));
+        "x86_64", new ElfArch(2, 1, 62),
+        "aarch64", new ElfArch(2, 1, 183),
+        "i686", new ElfArch(1, 1, 3),
+        "arm", new ElfArch(1, 1, 40),
+        "ppc64le", new ElfArch(2, 1, 21),
+        "ppc64", new ElfArch(2, 2, 21),
+        "s390x", new ElfArch(2, 2, 22),
+        "riscv64", new ElfArch(2, 1, 243),
+        "loongarch64", new ElfArch(2, 1, 258));
 
     private static String targetArch(TargetPlatform target) {
         String arch = target.triple().split("-")[0].toLowerCase(Locale.ROOT);
@@ -2079,14 +2293,14 @@ public class Compiler implements CompilerPort {
         int elfData = bytes[5] & 0xff;
         int osAbi = bytes[7] & 0xff;
         int machine = elfData == 2
-                ? ((bytes[18] & 0xff) << 8) | (bytes[19] & 0xff)
-                : ((bytes[19] & 0xff) << 8) | (bytes[18] & 0xff);
+            ? ((bytes[18] & 0xff) << 8) | (bytes[19] & 0xff)
+            : ((bytes[19] & 0xff) << 8) | (bytes[18] & 0xff);
 
         ElfArch expected = ELF_ARCHES.get(targetArch(target));
         if (expected != null
-                && (elfClass != expected.elfClass()
-                || elfData != expected.elfData()
-                || machine != expected.machine())) {
+            && (elfClass != expected.elfClass()
+            || elfData != expected.elfData()
+            || machine != expected.machine())) {
             return false;
         }
 
@@ -2148,8 +2362,8 @@ public class Compiler implements CompilerPort {
         Set<String> needed;
         try {
             needed = target.isWindows()
-                    ? PeSymbolReader.readImportedLibraries(lib)
-                    : ElfSymbolReader.readNeededLibraries(lib);
+                ? PeSymbolReader.readImportedLibraries(lib)
+                : ElfSymbolReader.readNeededLibraries(lib);
         } catch (IOException e) {
             log.warn("Could not read dependencies of {}: {}", lib, e.getMessage());
             needed = Set.of();
@@ -2171,8 +2385,8 @@ public class Compiler implements CompilerPort {
             if (target.isWindows()) {
                 try (var stream = Files.list(dir)) {
                     Path match = stream
-                            .filter(p -> p.getFileName().toString().equalsIgnoreCase(soname))
-                            .findFirst().orElse(null);
+                        .filter(p -> p.getFileName().toString().equalsIgnoreCase(soname))
+                        .findFirst().orElse(null);
                     if (match != null) return match;
                 } catch (IOException ignored) {
                 }
@@ -2197,7 +2411,7 @@ public class Compiler implements CompilerPort {
             for (MethodNode mn : jnLoop40) {
                 if (!mn.isNative()) continue;
                 String nativeName = "__jnative_" + LlvmRuntime.mangleMethod(
-                        cls, mn.getName(), mn.getDescriptor());
+                    cls, mn.getName(), mn.getDescriptor());
                 if (module.getFunction(nativeName) != null) {
                     result.add(cls);
                     break;
@@ -2212,7 +2426,7 @@ public class Compiler implements CompilerPort {
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+                || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
                 sb.append(c);
             } else {
                 sb.append('_');

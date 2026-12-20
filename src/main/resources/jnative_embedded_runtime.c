@@ -5,10 +5,23 @@
 #include <errno.h>
 #include <limits.h>
 #include <wchar.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static jn_once_t runtime_once = JN_ONCE_INIT;
 static char* runtime_home;
 static uint64_t runtime_files_written;
+
+#define RUNTIME_DEFERRED "lib/modules"
+static int runtime_deferred_pending;
+static uint64_t runtime_deferred_index;
+#if !defined(_WIN32)
+static dev_t runtime_deferred_dev;
+static ino_t runtime_deferred_ino;
+static jn_mutex_t runtime_deferred_lock = JN_MUTEX_INITIALIZER;
+#endif
 
 #if defined(_WIN32)
 static wchar_t* runtime_wide_path(const char* path) {
@@ -233,6 +246,73 @@ static JN_NORETURN void runtime_failure(const char* path) {
     exit(EXIT_FAILURE);
 }
 
+static int write_runtime_data(int fd, const unsigned char* data, uint64_t remaining) {
+    while (remaining > 0) {
+        unsigned int chunk = remaining > INT_MAX ? INT_MAX : (unsigned int)remaining;
+        ssize_t written = write(fd, data, chunk);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            if (written == 0) errno = EIO;
+            return -1;
+        }
+        data += written;
+        remaining -= (uint64_t)written;
+    }
+    return 0;
+}
+
+#if !defined(_WIN32)
+static int defer_runtime_file(int fd, uint64_t index, uint64_t size) {
+    struct stat info;
+    if (ftruncate(fd, (off_t)size) != 0 || fstat(fd, &info) != 0) return -1;
+    runtime_deferred_dev = info.st_dev;
+    runtime_deferred_ino = info.st_ino;
+    runtime_deferred_index = index;
+    __atomic_store_n(&runtime_deferred_pending, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void materialize_deferred(void) {
+    jn_mutex_lock(&runtime_deferred_lock);
+    if (__atomic_load_n(&runtime_deferred_pending, __ATOMIC_ACQUIRE)) {
+        const JNativeRuntimeFile* file = &jnative_runtime_files[runtime_deferred_index];
+        char* path = runtime_file_path(file->path);
+        if (path == NULL) runtime_failure(file->path);
+        int fd = jn_open_utf8(path, O_WRONLY, 0600);
+        if (fd < 0 || write_runtime_data(fd, jnative_runtime_data + (size_t)file->offset, file->size) != 0) {
+            int error = errno;
+            if (fd >= 0) close(fd);
+            errno = error;
+            runtime_failure(path);
+        }
+        if (close(fd) != 0) runtime_failure(path);
+        free(path);
+        __atomic_store_n(&runtime_deferred_pending, 0, __ATOMIC_RELEASE);
+    }
+    jn_mutex_unlock(&runtime_deferred_lock);
+}
+#endif
+
+void __jnative_runtime_materialize_at(int dir_fd, const char* path) {
+#if defined(_WIN32)
+    (void)dir_fd;
+    (void)path;
+#else
+    if (path == NULL || !__atomic_load_n(&runtime_deferred_pending, __ATOMIC_ACQUIRE)) return;
+    struct stat info;
+    if (fstatat(dir_fd, path, &info, 0) != 0) return;
+    if (info.st_dev == runtime_deferred_dev && info.st_ino == runtime_deferred_ino) materialize_deferred();
+#endif
+}
+
+void __jnative_runtime_materialize(const char* path) {
+#if defined(_WIN32)
+    (void)path;
+#else
+    __jnative_runtime_materialize_at(AT_FDCWD, path);
+#endif
+}
+
 static void initialize_runtime_directory(void) {
     runtime_home = create_runtime_directory();
     if (runtime_home == NULL) runtime_failure("directory");
@@ -260,24 +340,35 @@ static void initialize_runtime_directory(void) {
 #endif
         int fd = jn_open_utf8(path, flags, 0600);
         if (fd < 0) runtime_failure(path);
-        const unsigned char* data = jnative_runtime_data + (size_t)file->offset;
-        uint64_t remaining = file->size;
-        while (remaining > 0) {
-            unsigned int chunk = remaining > INT_MAX ? INT_MAX : (unsigned int)remaining;
-            ssize_t written = write(fd, data, chunk);
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) {
-                int error = written == 0 ? EIO : errno;
-                close(fd);
-                errno = error;
-                runtime_failure(path);
-            }
-            data += written;
-            remaining -= (uint64_t)written;
+        int failed;
+#if !defined(_WIN32)
+        if (strcmp(file->path, RUNTIME_DEFERRED) == 0) failed = defer_runtime_file(fd, i, file->size);
+        else
+#endif
+        failed = write_runtime_data(fd, jnative_runtime_data + (size_t)file->offset, file->size);
+        if (failed != 0) {
+            int error = errno;
+            close(fd);
+            errno = error;
+            runtime_failure(path);
         }
         if (close(fd) != 0) runtime_failure(path);
         free(path);
     }
+#if defined(__linux__)
+    // Drop only whole pages of the read-only, file-backed payload. Later
+    // resource lookups can still fault them in from the executable.
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+        uintptr_t base = (uintptr_t)jnative_runtime_data;
+        size_t skip = ((size_t)page - base % page) % page;
+        if (jnative_runtime_data_size > skip) {
+            size_t bytes = (size_t)jnative_runtime_data_size - skip;
+            bytes -= bytes % page;
+            if (bytes) (void)madvise((void*)(base + skip), bytes, MADV_DONTNEED);
+        }
+    }
+#endif
 }
 
 const char* __jnative_runtime_java_home(void) {

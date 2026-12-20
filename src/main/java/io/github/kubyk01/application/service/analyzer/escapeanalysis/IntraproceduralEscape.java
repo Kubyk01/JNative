@@ -18,7 +18,7 @@ import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldOwnerAndName;
 import static io.github.kubyk01.util.LlvmUtil.getCallArguments;
-import static io.github.kubyk01.util.LlvmUtil.isAllocation;
+import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
 import static io.github.kubyk01.util.LlvmUtil.lambdaCaptures;
 
 /**
@@ -166,7 +166,7 @@ public class IntraproceduralEscape {
         // ------------------------------------------------------------------
         for (BasicBlock block : function.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
-                if (isAllocation(inst.getOpcode()) && inst.getResult() != null) {
+                if (isPointsToAllocation(inst) && inst.getResult() != null) {
                     PointsToSet pts = aliasResult.getPointsTo(inst.getResult());
                     for (AllocationSite site : pts.getSites()) {
                         EscapeStatus seed = seedStatus.getOrDefault(
@@ -339,7 +339,7 @@ public class IntraproceduralEscape {
         if (inst.getOperands().size() < 2) return;
         Value array = inst.getOperands().getFirst();
         Value result = inst.getResult();
-        if (result == null) return;
+        if (result == null || (result.getType() != null && result.getType().isPrimitive())) return;
 
         EscapeStatus arrayEsc = valueEscapeStatus(array);
         PointsToSet arrayPts  = aliasResult.getPointsTo(array);
@@ -363,7 +363,7 @@ public class IntraproceduralEscape {
         if (inst.getOperands().size() < 3) return;
         Value array = inst.getOperands().get(0);
         Value value = inst.getOperands().get(2);
-        if (value == null) return;
+        if (value == null || (value.getType() != null && value.getType().isPrimitive())) return;
 
         EscapeStatus arrayEsc = valueEscapeStatus(array);
         EscapeStatus valuePromoted = maxEscape(arrayEsc, storeFloor(array));
@@ -406,7 +406,10 @@ public class IntraproceduralEscape {
 
     private void processCall(Instruction callInst) {
         String calleeName = extractCalleeName(callInst);
-        if (calleeName == null) return;
+        if (calleeName == null) {
+            markAllArgumentsEscaped(callInst);
+            return;
+        }
 
         if (calleeName.startsWith("java/util/concurrent/ExecutorService.submit")
                 || calleeName.startsWith("java/util/concurrent/ForkJoinPool.submit")
@@ -424,7 +427,9 @@ public class IntraproceduralEscape {
         String calleeKey = canonicalCalleeKey(calleeName);
         EscapeSummary summary = summaries.get(calleeKey);
         Opcode op = callInst.getOpcode();
-        if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
+        if (callInst.getExactCallee() != null) {
+            summary = summaries.getOrDefault(canonicalCalleeKey(callInst.getExactCallee()), UNKNOWN_CALL);
+        } else if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
             summary = dispatch.computeIfAbsent(calleeName, name -> dispatchSummary(name, calleeKey));
         }
         if (summary == null) {

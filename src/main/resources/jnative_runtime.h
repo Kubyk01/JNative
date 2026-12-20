@@ -755,14 +755,17 @@ typedef struct JNativeLazyClinitEntryC {
 extern JNativeLazyClinitEntry jnative_lazy_clinit_map[]      JNATIVE_WEAK;
 extern const int64_t          jnative_lazy_clinit_map_size   JNATIVE_WEAK;
 
+/** Original row of the generated function and StackWalker tables, or -1. */
+extern int64_t __jnative_function_row(uintptr_t pc);
+
 /**
  * Resolves `pc` to the symbol and owning class of the function that
  * contains it. Returns 1 when the address is covered by the emitted
  * function index, 0 otherwise (the caller is expected to fall back to
  * dladdr, which it will rarely need to do).
  *
- * The implementation builds a sorted-by-address copy of the emitted
- * table on first use, then answers queries with a binary search.
+ * The first lookup builds a compact address-to-row index. A page lookup
+ * narrows the search, with a binary search fallback.
  */
 extern int __jnative_function_at_address(uintptr_t pc,
                                          const char** out_symbol,
@@ -801,6 +804,8 @@ extern const char* __jnative_runtime_java_home(void);
 extern char* __jnative_runtime_path(const char* name);
 extern char* __jnative_runtime_class_path(void);
 extern const unsigned char* __jnative_runtime_file_data(const char* path, uint64_t* size);
+extern void __jnative_runtime_materialize(const char* path);
+extern void __jnative_runtime_materialize_at(int dir_fd, const char* path);
 
 /* ========================================================================
  *  Runtime functions (defined in jnative_runtime.c)
@@ -940,6 +945,7 @@ extern void __jnative_monitor_notify(void* obj, int all);
  */
 extern void __jnative_free(void* p);
 extern void __jnative_free_fast(void* p);
+extern void __jnative_free_plain(void* p);
 
 /* ============================================================================
  *  Virtual destructor dispatch.
@@ -1052,9 +1058,22 @@ extern int  __jnative_dtor_enter(void* this_obj);
 extern void __jnative_dtor_unclaim(void* this_obj);
 extern void __jnative_free(void* p);
 extern void __jnative_free_fast(void* p);
+extern void __jnative_free_plain(void* p);
 extern void    __jnative_share(void* p);
 extern int32_t __jnative_release_owner(void* p);
+extern int32_t __jnative_release_owner_object(void* p);
+extern int64_t __jnative_region_enter(void);
+extern void    __jnative_region_leave(int64_t h);
+extern void    __jnative_region_free(int64_t h);
+extern void*   __jnative_region_alloc(size_t size);
+extern void    __jnative_main_exit(void);
+extern void    __jnative_rc_store_fresh(void* slot, void* value, void* self);
+extern void    __jnative_require_box_flag(int32_t flag);
+extern int32_t __jnative_nonnull_flag(void* p);
 extern void    __jnative_free_owned(void* p);
+extern void    __jnative_free_unshared(void* p);
+extern void    __jnative_free_unshared_object(void* p);
+extern void    __jnative_free_unshared_array(void* p);
 extern void    __jnative_free_container(void* p);
 extern void    __jnative_free_container_storage(void* p);
 extern void    __jnative_rc_inc(void* p);
@@ -1062,12 +1081,15 @@ extern void    __jnative_rc_pin(void* p);
 extern void    __jnative_rc_capture(void* closure, void* value);
 extern void    __jnative_rc_dec(void* p);
 extern void    __jnative_rc_hold(void** hold, void* object);
+extern void**  __jnative_rc_forward_enter(void);
+extern void    __jnative_rc_forward(void** frame, void* ret);
 extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
 extern void    __jnative_rc_drop(void* p);
 extern void    __jnative_rc_temp_dead(void* p);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
+extern void    __jnative_rc_return_born(void** holds, void* ret);
 extern int32_t __jnative_rc_native_enter(void);
 extern void    __jnative_referent_store(void* ref, void* value);
 extern int32_t __jnative_referent_is_soft(void* ref);
@@ -1552,7 +1574,7 @@ static inline void* jnative_string(const char* s)
  * jnative_class_by_name lookup entirely for callers that know the class
  * (String's backing [B, the fixed klass of a lambda, ...).
  */
-static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
+static inline void* jnative_array_alloc_raw(ReflectionClass* cls,
                                            int32_t length,
                                            int32_t elem_size,
                                            int prefixed)
@@ -1568,6 +1590,13 @@ static inline void* jnative_array_alloc_ex(ReflectionClass* cls,
     *(int32_t*)((char*)arr + JAVA_ARR_LENGTH_OFFSET)         = length;
     *(int32_t*)((char*)arr + JAVA_ARR_ELEM_SIZE_OFFSET)      =
         elem_size | (prefixed ? JAVA_ARR_FLAG_PREFIXED : 0);
+    return arr;
+}
+
+static inline void* jnative_array_alloc_ex(ReflectionClass* cls, int32_t length,
+                                           int32_t elem_size, int prefixed) {
+    void* arr = jnative_array_alloc_raw(cls, length, elem_size, prefixed);
+    if (!arr) return NULL;
     __jnative_array_born(arr);
     __jnative_native_born(arr);
     return arr;
@@ -1654,7 +1683,7 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
     if (len != 4 && len != 16) return NULL;
 
     ReflectionClass* cls = jnative_class_by_name(len == 4 ? "java/net/Inet4Address" : "java/net/Inet6Address");
-    int o_holder = jnative_field_offset(cls, "holder");
+    int o_holder = jnative_field_offset_in(cls, "holder");
     if (o_holder < 0) return NULL;
 
     void* holder = jnative_alloc_object(h_cls);

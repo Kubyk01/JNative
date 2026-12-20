@@ -41,6 +41,7 @@ static void* map_image(const char* path, int64_t* size) {
     *size = length_bytes.QuadPart;
     return address;
 #else
+    __jnative_runtime_materialize(path);
     int file = open(path, O_RDONLY);
     if (file < 0) return NULL;
     struct stat info;

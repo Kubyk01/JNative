@@ -10,6 +10,7 @@
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <iphlpapi.h>
+#  include <ipifcons.h>
 #  include <windows.h>
 #  include <winnls.h>
 #  include <io.h>
@@ -80,7 +81,6 @@ static void set_all_empty(void) {
     ni_set_static(&gv_java_net_NetworkInterface_childs_0, jnative_empty_ref_array());
 }
 
-#if !defined(_WIN32)
 static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     if (sa->sa_family == AF_INET) {
         return jnative_make_inet_address((const uint8_t*)&((struct sockaddr_in*)sa)->sin_addr, 4, NULL);
@@ -88,9 +88,14 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     struct sockaddr_in6* sin6 = (struct sockaddr_in6*)sa;
     void* ia = jnative_make_inet_address(sin6->sin6_addr.s6_addr, 16, NULL);
     if (!ia || sin6->sin6_scope_id == 0) return ia;
+    if (JN_OFF(Inet6Address_holder6) < 0 || JN_OFF(Inet6AddressHolder_scope_id) < 0
+            || JN_OFF(Inet6AddressHolder_scope_id_set) < 0) return ia;
     void* holder6 = JN_FIELD_REF(ia, JN_OFF(Inet6Address_holder6));
+    if (!holder6) return ia;
     *(int32_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id)) = (int32_t)sin6->sin6_scope_id;
     *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id_set)) = 1;
+    if (JN_OFF(Inet6AddressHolder_scope_ifname) < 0 || JN_OFF(Inet6AddressHolder_scope_ifname_set) < 0)
+        return ia;
     void* old_sif = JN_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname));
     __jnative_ref_acquire_at(holder6, (char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), iface);
     JN_SET_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname), iface);
@@ -99,9 +104,57 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     return ia;
 }
 
-static void* collect_iface_addrs(const char* name, void* iface) {
-    struct ifaddrs* ifaddr = NULL;
-    if (getifaddrs(&ifaddr) != 0) return jnative_empty_ref_array();
+#if defined(_WIN32)
+static int ni_valid_unicast(PIP_ADAPTER_UNICAST_ADDRESS a) {
+    struct sockaddr* sa = a->Address.lpSockaddr;
+    if (!sa || a->DadState == IpDadStateDuplicate || a->DadState == IpDadStateInvalid
+            || a->DadState == IpDadStateTentative) return 0;
+    return (sa->sa_family == AF_INET && a->Address.iSockaddrLength >= (int)sizeof(struct sockaddr_in))
+        || (sa->sa_family == AF_INET6 && a->Address.iSockaddrLength >= (int)sizeof(struct sockaddr_in6));
+}
+
+static PIP_ADAPTER_ADDRESSES ni_snapshot(void) {
+    ULONG size = 15000;
+    PIP_ADAPTER_ADDRESSES list = NULL;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        list = malloc(size);
+        if (!list) break;
+        ULONG status = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST |
+            GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, list, &size);
+        if (status == NO_ERROR) break;
+        free(list);
+        list = NULL;
+        if (status != ERROR_BUFFER_OVERFLOW) break;
+    }
+    return list;
+}
+
+static void* collect_iface_addrs(int32_t index, void* iface, PIP_ADAPTER_ADDRESSES list) {
+    void* arr = NULL;
+    for (PIP_ADAPTER_ADDRESSES p = list; p; p = p->Next) {
+        if ((int32_t)(p->IfIndex ? p->IfIndex : p->Ipv6IfIndex) != index) continue;
+        int n = 0;
+        for (PIP_ADAPTER_UNICAST_ADDRESS a = p->FirstUnicastAddress; a; a = a->Next)
+            if (ni_valid_unicast(a)) n++;
+        void** items = n ? calloc((size_t)n, sizeof(void*)) : NULL;
+        int used = 0;
+        for (PIP_ADAPTER_UNICAST_ADDRESS a = p->FirstUnicastAddress; items && a; a = a->Next) {
+            if (!ni_valid_unicast(a)) continue;
+            void* addr = make_iface_inet_address(a->Address.lpSockaddr, iface);
+            if (addr) items[used++] = addr;
+        }
+        arr = jnative_ref_array_of_class(items, used, "[Ljava/net/InetAddress;");
+        free(items);
+        break;
+    }
+    return arr ? arr : jnative_empty_ref_array();
+}
+#else
+static void* ni_snapshot(void) {
+    struct ifaddrs* list = NULL;
+    return getifaddrs(&list) == 0 ? list : NULL;
+}
+static void* collect_iface_addrs(const char* name, void* iface, struct ifaddrs* ifaddr) {
 
     int count = 0;
     for (struct ifaddrs* ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
@@ -116,15 +169,21 @@ static void* collect_iface_addrs(const char* name, void* iface) {
         void* ia = make_iface_inet_address(ifa->ifa_addr, iface);
         if (ia) items[n++] = ia;
     }
-    freeifaddrs(ifaddr);
-
     void* arr = jnative_ref_array_of_class(items, n, "[Ljava/net/InetAddress;");
     free(items);
     return arr ? arr : jnative_empty_ref_array();
 }
 #endif
 
-static void* allocate_network_interface(const char* name, const char* display_name, int32_t index) {
+static void ni_release_snapshot(void* list) {
+#if defined(_WIN32)
+    free(list);
+#else
+    if (list) freeifaddrs(list);
+#endif
+}
+
+static void* allocate_network_interface(void* name, void* display_name, int32_t index, void* list) {
     ReflectionClass* ni_cls = jnative_class_by_name("java/net/NetworkInterface");
     if (!ni_cls) return NULL;
     int size = ni_cls->object_size > 0 ? ni_cls->object_size : 64;
@@ -133,15 +192,16 @@ static void* allocate_network_interface(const char* name, const char* display_na
     void* vt = jnative_lookup_class_vtable(ni_cls);
     if (!vt) { __jnative_obj_free(obj); return NULL; }
     jn_obj_set_class(obj, vt);
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_name), __jnative_make_string_obj(name, (int32_t)strlen(name)));
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_name), name);
     __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_name), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_name)));
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName), __jnative_make_string_obj(display_name, (int32_t)strlen(display_name)));
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName), display_name);
     __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_displayName), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName)));
     *(int32_t*)((char*)obj + JN_OFF(NetworkInterface_index)) = index;
 #if defined(_WIN32)
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), jnative_empty_ref_array());
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(index, obj, list));
 #else
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(name, obj));
+    const char* label = __jnative_read_string_bytes(name, NULL);
+    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(label, obj, list));
 #endif
     __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_addrs), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs)));
     JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings), jnative_empty_ref_array());
@@ -202,7 +262,7 @@ void __jnative_fn_java_net_NetworkInterface_init___V(void) {
         const char* label = adapter_label(p, label_buf, sizeof(label_buf));
         names[i]   = strdup(label);
         display[i] = strdup(label);
-        indices[i] = (int32_t)p->IfIndex;
+        indices[i] = (int32_t)(p->IfIndex ? p->IfIndex : p->Ipv6IfIndex);
         i++;
     }
     count = i;
@@ -250,15 +310,21 @@ void __jnative_fn_java_net_NetworkInterface_init___V(void) {
 
         if (count == capacity) {
             capacity = capacity ? capacity * 2 : 16;
-            char** nn  = (char**)realloc(names,   (size_t)capacity * sizeof(char*));
-            char** dn  = (char**)realloc(display, (size_t)capacity * sizeof(char*));
-            int32_t* ix = (int32_t*)realloc(indices, (size_t)capacity * sizeof(int32_t));
+            char** nn = malloc((size_t)capacity * sizeof(*nn));
+            char** dn = malloc((size_t)capacity * sizeof(*dn));
+            int32_t* ix = malloc((size_t)capacity * sizeof(*ix));
             if (!nn || !dn || !ix) {
                 free(nn); free(dn); free(ix);
                 for (int k = 0; k < count; k++) { free(names[k]); free(display[k]); }
                 free(names); free(display); free(indices);
                 freeifaddrs(ifaddr); set_all_empty(); return;
             }
+            if (count) {
+                memcpy(nn, names, (size_t)count * sizeof(*nn));
+                memcpy(dn, display, (size_t)count * sizeof(*dn));
+                memcpy(ix, indices, (size_t)count * sizeof(*ix));
+            }
+            free(names); free(display); free(indices);
             names = nn; display = dn; indices = ix;
         }
         names[count]   = strdup(ifa->ifa_name);
@@ -324,14 +390,17 @@ void* __jnative_fn_java_net_NetworkInterface_getByName0__Ljava_lang_String__Ljav
     int32_t* idxSlots   = (int32_t*)jnative_array_data(indicesArr);
 
     for (int32_t i = 0; i < count; i++) {
+        // A non-ASCII conversion can rotate the thread-local UTF-8 ring.
+        req = __jnative_read_string_bytes(name_str, &req_len);
         int32_t cur_len = 0;
         const char* cur = jn_decode(nameSlots[i])
             ? __jnative_read_string_bytes(jn_decode(nameSlots[i]), &cur_len)
             : NULL;
-        if (cur && cur_len == req_len && memcmp(cur, req, (size_t)req_len) == 0) {
-            const char* disp = jn_decode(displaySlots[i])
-                ? __jnative_read_string_bytes(jn_decode(displaySlots[i]), NULL) : "";
-            return allocate_network_interface(cur, disp ? disp : "", idxSlots[i]);
+        if (req && cur && cur_len == req_len && memcmp(cur, req, (size_t)req_len) == 0) {
+            void* list = ni_snapshot();
+            void* result = allocate_network_interface(jn_decode(nameSlots[i]), jn_decode(displaySlots[i]), idxSlots[i], list);
+            ni_release_snapshot(list);
+            return result;
         }
     }
     return NULL;
@@ -358,12 +427,12 @@ void* __jnative_fn_java_net_NetworkInterface_getAll____Ljava_net_NetworkInterfac
     void* arr = jnative_ref_array_of_class(NULL, count,
                                             "[Ljava/net/NetworkInterface;");
     if (!arr) return jnative_empty_ref_array();
+    void* list = ni_snapshot();
     for (int32_t i = 0; i < count; i++) {
-        const char* nm  = jn_decode(nameSlots[i])    ? __jnative_read_string_bytes(jn_decode(nameSlots[i]), NULL)    : "";
-        const char* dsp = jn_decode(displaySlots[i]) ? __jnative_read_string_bytes(jn_decode(displaySlots[i]), NULL) : "";
-        jn_arr_put(arr, i, allocate_network_interface(nm ? nm : "", dsp ? dsp : "", idxSlots[i]));
+        jn_arr_put(arr, i, allocate_network_interface(jn_decode(nameSlots[i]), jn_decode(displaySlots[i]), idxSlots[i], list));
         __jnative_ref_acquire(arr, jn_arr_get(arr, i));
     }
+    ni_release_snapshot(list);
     return arr;
 }
 
@@ -371,66 +440,65 @@ void* __jnative_fn_java_net_NetworkInterface_getAll____Ljava_net_NetworkInterfac
  *  isLoopback0
  * ========================================================================== */
 
-int32_t __jnative_fn_java_net_NetworkInterface_isLoopback0__Ljava_lang_String_I_Z(
-        void* ifname_str, int32_t index)
-{
-    if (!ifname_str) { __jnative_throw_null_pointer_exception(); return 0; }
-    (void)index;
+enum NiQuery { NI_UP, NI_LOOPBACK, NI_P2P, NI_MULTICAST, NI_MTU };
 
+static int32_t ni_query(void* name, int32_t index, enum NiQuery query) {
+    if (!name) { __jnative_throw_null_pointer_exception(); return 0; }
+    int32_t result = query == NI_MTU ? -1 : 0;
 #if defined(_WIN32)
-
-    int32_t name_len = 0;
-    const char* ifname = __jnative_read_string_bytes(ifname_str, &name_len);
-    if (!ifname || name_len <= 0) return 0;
-
-    ULONG size = 15000;
-    PIP_ADAPTER_ADDRESSES addrs = NULL;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        addrs = (PIP_ADAPTER_ADDRESSES)malloc(size);
-        if (!addrs) return 0;
-        ULONG rc = GetAdaptersAddresses(AF_UNSPEC,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            NULL, addrs, &size);
-        if (rc == NO_ERROR) break;
-        free(addrs); addrs = NULL;
-        if (rc != ERROR_BUFFER_OVERFLOW) return 0;
-    }
-    if (!addrs) return 0;
-
-    int result = 0;
-    for (PIP_ADAPTER_ADDRESSES p = addrs; p; p = p->Next) {
-        char label_buf[256];
-        const char* label = adapter_label(p, label_buf, sizeof(label_buf));
-        if (!label || !label[0]) continue;
-        size_t ll = strlen(label);
-        if ((int32_t)ll == name_len && memcmp(label, ifname, (size_t)name_len) == 0) {
-            if (p->IfType == IF_TYPE_SOFTWARE_LOOPBACK) result = 1;
-            break;
+    PIP_ADAPTER_ADDRESSES list = ni_snapshot();
+    for (PIP_ADAPTER_ADDRESSES p = list; p; p = p->Next) {
+        if ((int32_t)(p->IfIndex ? p->IfIndex : p->Ipv6IfIndex) != index) continue;
+        switch (query) {
+            case NI_UP: result = p->OperStatus == IfOperStatusUp; break;
+            case NI_LOOPBACK: result = p->IfType == IF_TYPE_SOFTWARE_LOOPBACK; break;
+            case NI_P2P: result = p->IfType == IF_TYPE_PPP || p->IfType == IF_TYPE_SLIP; break;
+            case NI_MULTICAST: result = (p->Flags & IP_ADAPTER_NO_MULTICAST) == 0; break;
+            case NI_MTU: result = (int32_t)p->Mtu; break;
         }
+        break;
     }
-    free(addrs);
-    return result;
-
+    free(list);
 #else
-
-    int32_t name_len = 0;
-    const char* ifname = __jnative_read_string_bytes(ifname_str, &name_len);
-    if (!ifname || name_len <= 0 || (size_t)name_len >= IFNAMSIZ) return 0;
-
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) return 0;
-
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    memcpy(ifr.ifr_name, ifname, (size_t)name_len);
-    int result = 0;
-    if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_LOOPBACK)) {
-        result = 1;
+    (void)index;
+    int32_t len = 0;
+    const char* label = __jnative_read_string_bytes(name, &len);
+    if (!label || len <= 0 || (size_t)len >= IFNAMSIZ) return result;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return result;
+    struct ifreq req = {0};
+    memcpy(req.ifr_name, label, (size_t)len);
+    if (query == NI_MTU) {
+        if (ioctl(fd, SIOCGIFMTU, &req) == 0) result = req.ifr_mtu;
+    } else if (ioctl(fd, SIOCGIFFLAGS, &req) == 0) {
+        int mask = query == NI_UP ? (IFF_UP | IFF_RUNNING) :
+                   query == NI_LOOPBACK ? IFF_LOOPBACK :
+                   query == NI_P2P ? IFF_POINTOPOINT : IFF_MULTICAST;
+        result = (req.ifr_flags & mask) == mask;
     }
-    close(sock);
-    return result;
-
+    close(fd);
 #endif
+    return result;
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_isUp0__Ljava_lang_String_I_Z(void* name, int32_t index) {
+    return ni_query(name, index, NI_UP);
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_isLoopback0__Ljava_lang_String_I_Z(void* name, int32_t index) {
+    return ni_query(name, index, NI_LOOPBACK);
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_isP2P0__Ljava_lang_String_I_Z(void* name, int32_t index) {
+    return ni_query(name, index, NI_P2P);
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_supportsMulticast0__Ljava_lang_String_I_Z(void* name, int32_t index) {
+    return ni_query(name, index, NI_MULTICAST);
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_getMTU0__Ljava_lang_String_I_I(void* name, int32_t index) {
+    return ni_query(name, index, NI_MTU);
 }
 
 /* ============================================================================
@@ -443,52 +511,26 @@ void* __jnative_fn_java_net_NetworkInterface_getMacAddr0___BLjava_lang_String_I_
     (void)in_addr;
     if (!ifname_str) { __jnative_throw_null_pointer_exception(); return NULL; }
 
-    int32_t name_len = 0;
-    const char* ifname = __jnative_read_string_bytes(ifname_str, &name_len);
-    if (!ifname || name_len <= 0) return NULL;
-
 #if defined(_WIN32)
-
-    ULONG size = 15000;
-    PIP_ADAPTER_ADDRESSES addrs = NULL;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        addrs = (PIP_ADAPTER_ADDRESSES)malloc(size);
-        if (!addrs) return NULL;
-        ULONG rc = GetAdaptersAddresses(AF_UNSPEC,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            NULL, addrs, &size);
-        if (rc == NO_ERROR) break;
-        free(addrs); addrs = NULL;
-        if (rc != ERROR_BUFFER_OVERFLOW) return NULL;
-    }
-    if (!addrs) return NULL;
-
+    PIP_ADAPTER_ADDRESSES list = ni_snapshot();
     void* result = NULL;
-    for (PIP_ADAPTER_ADDRESSES p = addrs; p; p = p->Next) {
-        char label_buf[256];
-        const char* label = adapter_label(p, label_buf, sizeof(label_buf));
-        if (!label || !label[0]) continue;
-        size_t ll = strlen(label);
-        if ((int32_t)ll != name_len || memcmp(label, ifname, (size_t)name_len) != 0) continue;
-
-        int mac_len = (int)p->PhysicalAddressLength;
-        if (mac_len <= 0 || mac_len > 16) {
-            result = jnative_byte_array(NULL, 0);
+    for (PIP_ADAPTER_ADDRESSES p = list; p; p = p->Next) {
+        if ((int32_t)(p->IfIndex ? p->IfIndex : p->Ipv6IfIndex) != index) continue;
+        ULONG n = p->PhysicalAddressLength;
+        if (n > sizeof(p->PhysicalAddress)) break;
+        for (ULONG i = 0; i < n; ++i) {
+            if (!p->PhysicalAddress[i]) continue;
+            result = jnative_byte_array(p->PhysicalAddress, (int32_t)n);
             break;
-        }
-        int all_zero = 1;
-        for (int k = 0; k < mac_len; k++) if (p->PhysicalAddress[k]) { all_zero = 0; break; }
-        if (all_zero) {
-            result = jnative_byte_array(NULL, 0);
-        } else {
-            result = jnative_byte_array(p->PhysicalAddress, mac_len);
         }
         break;
     }
-    free(addrs);
+    free(list);
     return result;
-
 #else
+    int32_t name_len = 0;
+    const char* ifname = __jnative_read_string_bytes(ifname_str, &name_len);
+    if (!ifname || name_len <= 0) return NULL;
 
     if ((size_t)name_len >= IFNAMSIZ) return NULL;
 
@@ -514,80 +556,92 @@ void* __jnative_fn_java_net_NetworkInterface_getMacAddr0___BLjava_lang_String_I_
  *  boundInetAddress0
  * ========================================================================== */
 
-int32_t __jnative_fn_java_net_NetworkInterface_boundInetAddress0__Ljava_net_InetAddress__Z(
-        void* addr)
+static int32_t ni_index_for_address(void* addr)
 {
     if (!addr) return 0;
 
-    const char* text = (const char*)addr;
-    const char* slash = strchr(text, '/');
-    if (slash) text = slash + 1;
-
-    /* Parse into a numeric form. InetPtonA on Windows, inet_pton on POSIX. */
+    int holder_off = jnative_field_offset(jnative_class_by_name("java/net/InetAddress"), "holder");
+    ReflectionClass* hc = jnative_class_by_name("java/net/InetAddress$InetAddressHolder");
+    int family_off = jnative_field_offset(hc, "family");
+    if (holder_off < 0 || family_off < 0) return 0;
+    void* holder = JN_FIELD_REF(addr, holder_off);
+    if (!holder) return 0;
+    int family = *(int32_t*)((char*)holder + family_off);
     struct in_addr  v4;
     struct in6_addr v6;
-    int is_v4 = 0, is_v6 = 0;
+    int is_v4 = family == 1, is_v6 = family == 2;
+    unsigned scope = 0;
+    if (is_v4) {
+        int off = jnative_field_offset(hc, "address");
+        if (off < 0) return 0;
+        v4.s_addr = htonl(*(uint32_t*)((char*)holder + off));
+    } else if (is_v6) {
+        int off = jnative_field_offset(jnative_class_by_name("java/net/Inet6Address$Inet6AddressHolder"), "ipaddress");
+        if (off < 0 || JN_OFF(Inet6Address_holder6) < 0) return 0;
+        void* h6 = JN_FIELD_REF(addr, JN_OFF(Inet6Address_holder6));
+        void* bytes = h6 ? JN_FIELD_REF(h6, off) : NULL;
+        if (!bytes || jnative_array_length(bytes) != 16) return 0;
+        if (JN_OFF(Inet6AddressHolder_scope_id) >= 0)
+            scope = *(uint32_t*)((char*)h6 + JN_OFF(Inet6AddressHolder_scope_id));
+        memcpy(&v6, jnative_array_data(bytes), 16);
+    } else return 0;
+
+    int32_t found = 0;
 #if defined(_WIN32)
-    if (InetPtonA(AF_INET, text, &v4) == 1) is_v4 = 1;
-    else if (InetPtonA(AF_INET6, text, &v6) == 1) is_v6 = 1;
-#else
-    if (inet_pton(AF_INET, text, &v4) == 1) is_v4 = 1;
-    else if (inet_pton(AF_INET6, text, &v6) == 1) is_v6 = 1;
-#endif
-    if (!is_v4 && !is_v6) return 0;
-
-#if defined(_WIN32)
-
-    ULONG size = 15000;
-    PIP_ADAPTER_ADDRESSES addrs = NULL;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        addrs = (PIP_ADAPTER_ADDRESSES)malloc(size);
-        if (!addrs) return 0;
-        ULONG rc = GetAdaptersAddresses(AF_UNSPEC,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            NULL, addrs, &size);
-        if (rc == NO_ERROR) break;
-        free(addrs); addrs = NULL;
-        if (rc != ERROR_BUFFER_OVERFLOW) return 0;
-    }
-    if (!addrs) return 0;
-
-    int found = 0;
-    for (PIP_ADAPTER_ADDRESSES p = addrs; p && !found; p = p->Next) {
-        for (PIP_ADAPTER_UNICAST_ADDRESS ua = p->FirstUnicastAddress;
-             ua; ua = ua->Next) {
-            if (!ua->Address.lpSockaddr) continue;
-            int fam = ua->Address.lpSockaddr->sa_family;
-            if (is_v4 && fam == AF_INET) {
-                struct sockaddr_in* sin = (struct sockaddr_in*)ua->Address.lpSockaddr;
-                if (memcmp(&sin->sin_addr, &v4, sizeof(v4)) == 0) { found = 1; break; }
-            } else if (is_v6 && fam == AF_INET6) {
-                struct sockaddr_in6* sin6 = (struct sockaddr_in6*)ua->Address.lpSockaddr;
-                if (memcmp(&sin6->sin6_addr, &v6, sizeof(v6)) == 0) { found = 1; break; }
+    PIP_ADAPTER_ADDRESSES list = ni_snapshot();
+    for (PIP_ADAPTER_ADDRESSES p = list; p && !found; p = p->Next) {
+        if (scope && scope != p->Ipv6IfIndex) continue;
+        for (PIP_ADAPTER_UNICAST_ADDRESS a = p->FirstUnicastAddress; a; a = a->Next) {
+            if (!ni_valid_unicast(a)) continue;
+            struct sockaddr* sa = a->Address.lpSockaddr;
+            if ((is_v4 && sa->sa_family == AF_INET &&
+                    !memcmp(&((struct sockaddr_in*)sa)->sin_addr, &v4, sizeof(v4))) ||
+                (is_v6 && sa->sa_family == AF_INET6 &&
+                    !memcmp(&((struct sockaddr_in6*)sa)->sin6_addr, &v6, sizeof(v6)))) {
+                found = (int32_t)(p->IfIndex ? p->IfIndex : p->Ipv6IfIndex);
+                break;
             }
         }
     }
-    free(addrs);
-    return found;
-
 #else
-
-    struct ifaddrs* ifaddr = NULL;
-    if (getifaddrs(&ifaddr) != 0) return 0;
-
-    int found = 0;
-    for (struct ifaddrs* ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr) continue;
-        if (is_v4 && ifa->ifa_addr->sa_family == AF_INET) {
-            struct sockaddr_in* sin = (struct sockaddr_in*)ifa->ifa_addr;
-            if (memcmp(&sin->sin_addr, &v4, sizeof(v4)) == 0) { found = 1; break; }
-        } else if (is_v6 && ifa->ifa_addr->sa_family == AF_INET6) {
-            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)ifa->ifa_addr;
-            if (memcmp(&sin6->sin6_addr, &v6, sizeof(v6)) == 0) { found = 1; break; }
+    struct ifaddrs* list = ni_snapshot();
+    for (struct ifaddrs* p = list; p && !found; p = p->ifa_next) {
+        struct sockaddr* sa = p->ifa_addr;
+        if (!sa || !p->ifa_name) continue;
+        if ((is_v4 && sa->sa_family == AF_INET &&
+                !memcmp(&((struct sockaddr_in*)sa)->sin_addr, &v4, sizeof(v4))) ||
+            (is_v6 && sa->sa_family == AF_INET6 &&
+                !memcmp(&((struct sockaddr_in6*)sa)->sin6_addr, &v6, sizeof(v6)))) {
+            unsigned idx = if_nametoindex(p->ifa_name);
+            if (!scope || scope == idx) found = (int32_t)idx;
         }
     }
-    freeifaddrs(ifaddr);
-    return found;
-
 #endif
+    ni_release_snapshot(list);
+    return found;
+}
+
+int32_t __jnative_fn_java_net_NetworkInterface_boundInetAddress0__Ljava_net_InetAddress__Z(void* addr) {
+    return ni_index_for_address(addr) != 0;
+}
+
+void* __jnative_fn_java_net_NetworkInterface_getByIndex0__I_Ljava_net_NetworkInterface_(int32_t index) {
+    if (index <= 0) return NULL;
+    if (!gv_java_net_NetworkInterface_index_0) __jnative_fn_java_net_NetworkInterface_init___V();
+    void* indices = gv_java_net_NetworkInterface_index_0;
+    if (!indices || !gv_java_net_NetworkInterface_name_0 || !gv_java_net_NetworkInterface_displayName_0) return NULL;
+    int32_t* ids = (int32_t*)jnative_array_data(indices);
+    for (int32_t i = 0; i < jnative_array_length(indices); ++i) {
+        if (ids[i] != index) continue;
+        void* list = ni_snapshot();
+        void* result = allocate_network_interface(jn_arr_get(gv_java_net_NetworkInterface_name_0, i),
+                jn_arr_get(gv_java_net_NetworkInterface_displayName_0, i), index, list);
+        ni_release_snapshot(list);
+        return result;
+    }
+    return NULL;
+}
+
+void* __jnative_fn_java_net_NetworkInterface_getByInetAddress0__Ljava_net_InetAddress__Ljava_net_NetworkInterface_(void* addr) {
+    return __jnative_fn_java_net_NetworkInterface_getByIndex0__I_Ljava_net_NetworkInterface_(ni_index_for_address(addr));
 }

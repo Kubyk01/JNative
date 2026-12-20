@@ -111,6 +111,7 @@ void __jnative_fn_java_io_RandomAccessFile_open0__Ljava_lang_String_I_V(
     if (path_len < 0) raf_throw_fnf(NULL);
 
     int fd;
+    __jnative_runtime_materialize(path_buf);
     do {
         fd = raf_open(path_buf, flags, 0666);
     } while (fd < 0 && errno == EINTR);

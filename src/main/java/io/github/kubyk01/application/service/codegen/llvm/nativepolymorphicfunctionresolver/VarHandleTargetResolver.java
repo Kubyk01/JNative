@@ -127,8 +127,7 @@ public class VarHandleTargetResolver {
 
     private Target resolveAll(List<Value> values, int depth, Set<Instruction> visited) {
         Target common = null;
-        List<? extends Value> jnLoop1 = values;
-        for (Value incoming : jnLoop1) {
+        for (Value incoming : values) {
             Target target = resolveReceiver(incoming, depth + 1, new HashSet<>(visited));
             if (target == null || (common != null && !common.equals(target))) return null;
             common = target;
@@ -161,7 +160,7 @@ public class VarHandleTargetResolver {
             return new Target(t.kind(), f.getOwner() != null ? f.getOwner() : t.owner(), t.fieldName(),
                     Type.fromDescriptor(f.getDescriptor()));
         }
-        String typeDesc = t.valueType() == null ? null : descriptorOf(t.valueType());
+        String typeDesc = descriptorOf(t.valueType());
         if (!f.getDescriptor().equals(typeDesc)) return null;
         String owner = f.getOwner() != null ? f.getOwner() : t.owner();
         return new Target(t.kind(), owner, t.fieldName(), Type.fromDescriptor(f.getDescriptor()));
@@ -356,9 +355,11 @@ public class VarHandleTargetResolver {
                 Object type = pop();
                 Object field = pop();
                 Object recv = pop();
-                Object lookup = pop();
+                // The lookup controls access, not field identity. It may come
+                // from doPrivileged (Striped64) or another opaque factory.
+                pop();
                 Kind kind = "findVarHandle".equals(name) ? Kind.INSTANCE_FIELD : Kind.STATIC_FIELD;
-                push(lookup instanceof LookupIn ? fieldTarget(kind, recv, field, type) : UNKNOWN);
+                push(fieldTarget(kind, recv, field, type));
                 return;
             }
             reset();

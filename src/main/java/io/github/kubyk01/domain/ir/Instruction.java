@@ -21,6 +21,18 @@ public class Instruction {
     private Object invokedynamicData;
     @Setter
     private boolean polymorphicSignature;
+    // Speculative only. Generated code must check the actual dispatch target.
+    @Setter
+    private String receiverHint;
+    // Proven from SSA allocation origins before alias and escape analysis.
+    @Setter
+    private String exactCallee;
+    @Setter
+    private boolean localIterator;
+    @Setter
+    private boolean privateList;
+    @Setter
+    private boolean localLifetime;
     @Setter
     private boolean stackAllocated;
     @Setter
@@ -30,9 +42,13 @@ public class Instruction {
     @Setter
     private boolean rcManagedArray;
     @Setter
+    private boolean containerOwnedArray;
+    @Setter
     private boolean rcCyclic;
     @Setter
-    private boolean rcBirthDrop;
+    private boolean regionAlloc;
+    @Setter
+    private boolean rcFresh;
     @Setter
     private int rcHold = -1;
 

@@ -233,6 +233,12 @@ public final class PointsToSet extends AbstractSet<AllocationSite> {
     public PointsToSet minus(PointsToSet other) {
         if (this == other) return EMPTY;
         if (other.isEmpty()) return this;
+        if (ids == other.ids) {
+            int[] out = scratch(extra.length);
+            int n = 0;
+            for (int id : extra) if (!containsIn(other.extra, id)) out[n++] = id;
+            return intern(out, n, false);
+        }
         int[] out = scratch(size());
         int n = 0;
         long previous = other.cursor();
@@ -250,11 +256,23 @@ public final class PointsToSet extends AbstractSet<AllocationSite> {
         PointsToSet big = a.size() >= b.size() ? a : b;
         PointsToSet small = big == a ? b : a;
         if (big.size() >= DELTA_MIN_BASE) {
+            // Successive snapshots often share the whole sorted base.
             int[] out = scratch(small.size());
             int n = 0;
-            for (long c = small.cursor(); small.has(c); c = small.next(c)) {
-                int id = small.id(c);
-                if (!big.containsId(id)) out[n++] = id;
+            if (big.ids == small.ids) {
+                for (int id : small.extra) if (!containsIn(big.extra, id)) out[n++] = id;
+            } else if (small.size() >= big.size() / 8) {
+                long p = big.cursor();
+                for (long c = small.cursor(); small.has(c); c = small.next(c)) {
+                    int id = small.id(c);
+                    while (big.has(p) && big.id(p) < id) p = big.next(p);
+                    if (!big.has(p) || big.id(p) != id) out[n++] = id;
+                }
+            } else {
+                for (long c = small.cursor(); small.has(c); c = small.next(c)) {
+                    int id = small.id(c);
+                    if (!big.containsId(id)) out[n++] = id;
+                }
             }
             if (n == 0) return big;
             return plus(big, out, n);

@@ -19,6 +19,7 @@ import io.github.kubyk01.domain.ir.Type;
 import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
+import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -434,6 +435,7 @@ public class DestructorSimplifier {
                     if (arg == thisParam) {
                         // Self free
                         if (!callee.equals("__jnative_free_fast")
+                            && !callee.equals("__jnative_free_plain")
                             && !callee.equals("__jnative_free")) {
                             return null;
                         }
@@ -444,6 +446,7 @@ public class DestructorSimplifier {
                         if (fieldName == null) return null;
 
                         if (callee.equals("__jnative_free_fast")
+                            || callee.equals("__jnative_free_plain")
                             || callee.equals("__jnative_free")) {
                             fieldNames.add(fieldName);
                         } else if (callee.startsWith("__destruct_")) {
@@ -605,6 +608,7 @@ public class DestructorSimplifier {
             int callIdx = -1;
             Instruction callInst = null;
             List<String> fields = null;
+            String dtorClass = null;
 
             for (int i = 0; i < insts.size(); i++) {
                 Instruction inst = insts.get(i);
@@ -619,6 +623,7 @@ public class DestructorSimplifier {
                 callIdx = i;
                 callInst = inst;
                 fields = inlineableFields.get(dtor);
+                dtorClass = dtor.getOwnerClass();
                 break;
             }
 
@@ -640,7 +645,7 @@ public class DestructorSimplifier {
 
             BasicBlock tail = splitBlockAt(func, block, callIdx);
 
-            emitInlineBody(func, block, tail, obj, fields);
+            emitInlineBody(func, block, tail, obj, fields, dtorClass);
             block = tail;
 
             // After the first split `tail` is a freshly created block
@@ -822,7 +827,10 @@ public class DestructorSimplifier {
                                 BasicBlock block,
                                 BasicBlock tail,
                                 Value obj,
-                                List<String> fields) {
+                                List<String> fields,
+                                String dtorClass) {
+        RefCountPlan plan = module.getRefCountPlan();
+        boolean unshared = plan != null && dtorClass != null && plan.getUnsharedClasses().contains(dtorClass);
         Instruction isNull = new Instruction(Opcode.EQ);
         isNull.addOperand(obj);
         isNull.addOperand(new Constant(Type.NULL, null));
@@ -833,8 +841,19 @@ public class DestructorSimplifier {
         block.addInstruction(isNull);
 
         int id = ++inlineSplitId;
-        BasicBlock ownerCheck = new BasicBlock(inlineBase(block) + "_inline_owner_" + id);
         BasicBlock doFree = new BasicBlock(inlineBase(block) + "_inline_free_" + id);
+        if (unshared) {
+            func.addBlock(doFree);
+            block.setTerminator(new CondBranchTerminator(isNullRes, tail, doFree));
+        } else {
+            emitOwnerCheck(func, block, tail, doFree, obj, isNullRes, id);
+        }
+        emitFrees(doFree, tail, obj, fields, plan, unshared);
+    }
+
+    private void emitOwnerCheck(Function func, BasicBlock block, BasicBlock tail, BasicBlock doFree,
+                                Value obj, Temporary isNullRes, int id) {
+        BasicBlock ownerCheck = new BasicBlock(inlineBase(block) + "_inline_owner_" + id);
         func.addBlock(ownerCheck);
         func.addBlock(doFree);
 
@@ -860,7 +879,10 @@ public class DestructorSimplifier {
         ownerCheck.addInstruction(stillShared);
 
         ownerCheck.setTerminator(new CondBranchTerminator(stillSharedRes, tail, doFree));
+    }
 
+    private static void emitFrees(BasicBlock doFree, BasicBlock tail, Value obj, List<String> fields,
+                                  RefCountPlan plan, boolean unshared) {
         for (String fieldName : fields) {
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(obj);
@@ -872,15 +894,26 @@ public class DestructorSimplifier {
             getField.setParent(doFree);
             doFree.addInstruction(getField);
 
+            String release = "__jnative_free_owned";
+            if (plan != null && plan.getUnsharedFields().contains(fieldName)) {
+                release = plan.getUnsharedArrayFields().contains(fieldName) ? "__jnative_free_unshared_array"
+                    : plan.getUnsharedObjectFields().contains(fieldName) ? "__jnative_free_unshared_object"
+                    : "__jnative_free_unshared";
+            }
             Instruction freeField = new Instruction(Opcode.STATIC_CALL);
-            freeField.addOperand(new Constant(
-                Type.reference("__jnative_free_owned"), "__jnative_free_owned"));
+            freeField.addOperand(new Constant(Type.reference(release), release));
             freeField.addOperand(fieldVal);
             freeField.setParent(doFree);
             doFree.addInstruction(freeField);
         }
 
-        Instruction freeObj = new Instruction(Opcode.FREE);
+        Instruction freeObj;
+        if (unshared) {
+            freeObj = new Instruction(Opcode.STATIC_CALL);
+            freeObj.addOperand(new Constant(Type.reference("__jnative_free_unshared_object"), "__jnative_free_unshared_object"));
+        } else {
+            freeObj = new Instruction(Opcode.FREE);
+        }
         freeObj.addOperand(obj);
         freeObj.setParent(doFree);
         doFree.addInstruction(freeObj);

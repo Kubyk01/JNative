@@ -20,7 +20,7 @@ import static io.github.kubyk01.util.LlvmUtil.canonicalCalleeKey;
 import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldOwnerAndName;
 import static io.github.kubyk01.util.LlvmUtil.getCallArguments;
-import static io.github.kubyk01.util.LlvmUtil.isAllocation;
+import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
 import static io.github.kubyk01.util.LlvmUtil.isLazyClinitWrapper;
 import static io.github.kubyk01.util.LlvmUtil.lambdaCaptures;
 
@@ -133,7 +133,10 @@ public class EscapeSummaryBuilder {
                     List<String> keys = new ArrayList<>(1);
                     if (seen.add(calleeKey)) keys.add(calleeKey);
                     Opcode op = inst.getOpcode();
-                    if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
+                    if (inst.getExactCallee() != null) {
+                        String target = canonicalCalleeKey(inst.getExactCallee());
+                        if (seen.add(target)) keys.add(target);
+                    } else if ((op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) && dispatched.add(calleeKey)) {
                         for (String method : resolver.dispatchTargets(callee)) {
                             String mk = canonicalCalleeKey(method);
                             if (seen.add(mk)) keys.add(mk);
@@ -552,7 +555,7 @@ public class EscapeSummaryBuilder {
         int idx = 0;
         for (BasicBlock block : func.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
-                if (isAllocation(inst.getOpcode()) && inst.getResult() != null) {
+                if (isPointsToAllocation(inst) && inst.getResult() != null) {
                     AllocationSite site = AllocationSite.fromInstruction(
                             inst, func.getName(), idx);
                     Set<AllocationSite> pts = new HashSet<>();
@@ -1111,7 +1114,10 @@ public class EscapeSummaryBuilder {
                              Map<AllocationSite, Set<AllocationSite>> localSiteContents) {
 
         String calleeName = extractCalleeName(inst);
-        if (calleeName == null) return;
+        if (calleeName == null) {
+            markUnknownCall(inst, paramAliases, paramsEscaped, flags);
+            return;
+        }
 
         if (calleeName.startsWith("java/util/concurrent/ExecutorService.submit")
                 || calleeName.startsWith("java/util/concurrent/ForkJoinPool.submit")
@@ -1131,7 +1137,10 @@ public class EscapeSummaryBuilder {
         String calleeKey = canonicalCalleeKey(calleeName);
         boolean virtual = inst.getOpcode() == Opcode.VIRTUAL_CALL || inst.getOpcode() == Opcode.INTERFACE_CALL;
         EscapeSummary effect;
-        if (virtual) {
+        if (inst.getExactCallee() != null) {
+            String target = inst.getExactCallee();
+            effect = callEffect(target, canonicalCalleeKey(target), false);
+        } else if (virtual) {
             effect = dispatch.computeIfAbsent(calleeName, name -> callEffect(name, calleeKey, true));
         } else {
             effect = callEffect(calleeName, calleeKey, virtual);

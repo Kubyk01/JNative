@@ -55,6 +55,14 @@ public class CyclicReferenceDetector {
             BitSet seen = SEEN.get();
             int[] buf = new int[16];
             for (int v = r[0]; v < r[1]; v++) {
+                // Erased array stores may merge cells, but a primitive leaf
+                // can never own a reference. Outer array dimensions still can.
+                var type = AllocationSite.byId(v).getType();
+                if (type != null && type.isArray() && type.getElementType() != null
+                        && type.getElementType().isPrimitive()) {
+                    succs[v] = NO_SUCCS;
+                    continue;
+                }
                 int k = 0;
                 boolean self = false;
                 for (FieldCell cell : pointsToGraph.fieldCells(v)) {

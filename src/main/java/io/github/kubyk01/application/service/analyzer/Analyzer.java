@@ -27,6 +27,9 @@ import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeAnalysisResult;
 import io.github.kubyk01.domain.analyzer.lifetime.DestructionPoint;
 import io.github.kubyk01.domain.analyzer.lifetime.LifetimeAnalysisResult;
 import io.github.kubyk01.domain.ir.BasicBlock;
+import io.github.kubyk01.domain.ir.BranchTerminator;
+import io.github.kubyk01.domain.ir.CondBranchTerminator;
+import io.github.kubyk01.domain.ir.ThrowTerminator;
 import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Instruction;
@@ -34,6 +37,8 @@ import io.github.kubyk01.domain.ir.IrBuilder;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.ir.Parameter;
+import io.github.kubyk01.domain.ir.ReturnTerminator;
+import io.github.kubyk01.domain.ir.Temporary;
 import io.github.kubyk01.domain.ir.Type;
 import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.util.LlvmUtil;
@@ -158,6 +163,9 @@ public class Analyzer {
             deferredClinits);
         initGraph = null;
 
+        inlineAllocationFactories(module, resolver);
+        deferFailureSuppliers(module);
+        resolveAllocationCalls(module, resolver);
         AliasAnalysisResult aliasResult = new AliasAnalyzer(module, resolver, scheduler, parallelism).analyze();
         if (showAlias) {
             System.out.println("\n--- Alias Analysis ---");
@@ -2154,11 +2162,279 @@ public class Analyzer {
         return broken;
     }
 
+    private static void deferFailureSuppliers(Module module) {
+        Set<String> guards = new HashSet<>();
+        for (String name : List.of(
+                "java/util/Objects.requireNonNull(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;",
+                "org/springframework/util/Assert.notNull(Ljava/lang/Object;Ljava/util/function/Supplier;)V")) {
+            String symbol = LlvmRuntime.mangleCallable(name);
+            Function target = module.getFunction(symbol);
+            if (target == null || target.getEntryBlock() == null || target.getParameters().size() != 2
+                    || module.getFunction("__jnative_" + symbol) != null) continue;
+            BasicBlock entry = target.getEntryBlock();
+            if (!(entry.getTerminator() instanceof CondBranchTerminator branch)
+                    || !(branch.getCondition() instanceof Temporary condition)) continue;
+            Instruction cmp = condition.getDefiningInstruction();
+            if (cmp == null || (cmp.getOpcode() != Opcode.EQ && cmp.getOpcode() != Opcode.NE)
+                    || cmp.getOperands().size() != 2 || cmp.getOperands().getFirst() != target.getParameters().getFirst()
+                    || !(cmp.getOperands().get(1) instanceof Constant nil) || nil.getValue() != null
+                    || entry.getInstructions().stream().anyMatch(i -> i != cmp && i.getOpcode() != Opcode.NOP)) continue;
+            BasicBlock success = cmp.getOpcode() == Opcode.NE ? branch.getTrueTarget() : branch.getFalseTarget();
+            if (success.getTerminator() instanceof ReturnTerminator ret
+                    && (ret.getValue() == null || ret.getValue() == target.getParameters().getFirst())
+                    && success.getInstructions().stream().allMatch(i -> i.getOpcode() == Opcode.NOP)) guards.add(name);
+        }
+        if (guards.isEmpty()) return;
+        int deferred = 0;
+        for (Function f : module.getFunctions()) {
+            if (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty()) continue;
+            for (int b = 0; b < f.getBlocks().size(); b++) {
+                BasicBlock block = f.getBlocks().get(b);
+                List<Instruction> body = block.getInstructions();
+                for (int i = 1; i < body.size(); i++) {
+                    Instruction call = body.get(i);
+                    if (call.getOpcode() != Opcode.STATIC_CALL || call.getOperands().size() != 3
+                            || !guards.contains(extractCalleeConstant(call, 0))) continue;
+                    int at = i - 1;
+                    if (at > 0 && body.get(at).getOpcode() == Opcode.STATIC_CALL
+                            && Objects.toString(extractCalleeConstant(body.get(at), 0), "")
+                                .startsWith(LazyClinitInstrumenter.WRAPPER_NAME_PREFIX)) at--;
+                    Instruction lambda = body.get(at);
+                    if (!LlvmUtil.isLambdaCreation(lambda) || lambda.getResult() == null
+                            || lambda.getResult() != call.getOperands().get(2) || block.getTerminator() == null
+                            || !block.getExceptionalSuccessors().isEmpty() || !onlySupplierUse(f, call, lambda.getResult())) continue;
+                    Value checked = call.getOperands().get(1);
+                    if (checked == lambda.getResult()) continue;
+                    BasicBlock failure = new BasicBlock("supplier_null_" + deferred);
+                    BasicBlock join = new BasicBlock("supplier_join_" + deferred++);
+                    failure.setFunction(f);
+                    join.setFunction(f);
+                    f.getBlocks().add(b + 1, failure);
+                    f.getBlocks().add(b + 2, join);
+                    // Transfer outgoing edges without changing successor phi operand order.
+                    var end = block.getTerminator();
+                    Map<BasicBlock, Integer> positions = new IdentityHashMap<>();
+                    for (BasicBlock succ : end.getTargets()) positions.put(succ, succ.getPredecessors().indexOf(block));
+                    block.setTerminator(null);
+                    join.setTerminator(end);
+                    positions.forEach((succ, index) -> {
+                        succ.getPredecessors().remove(join);
+                        succ.getPredecessors().add(index, join);
+                    });
+                    Instruction test = new Instruction(Opcode.EQ);
+                    test.addOperand(checked).addOperand(new Constant(Type.NULL, null));
+                    test.setResult(new Temporary(Type.BOOLEAN));
+                    test.getResult().setDefiningInstruction(test);
+                    Instruction phi = new Instruction(Opcode.PHI);
+                    phi.setResult(new Temporary(lambda.getResult().getType()));
+                    phi.getResult().setDefiningInstruction(phi);
+                    phi.addOperand(new Constant(Type.NULL, null)).addOperand(lambda.getResult());
+                    call.getOperands().set(2, phi.getResult());
+                    join.addInstruction(phi);
+                    for (int k = at + 1; k < body.size(); k++) join.addInstruction(body.get(k));
+                    body.subList(at, body.size()).clear();
+                    block.addInstruction(test);
+                    block.setTerminator(new CondBranchTerminator(test.getResult(), failure, join));
+                    failure.addInstruction(lambda);
+                    failure.setTerminator(new BranchTerminator(join));
+                    break;
+                }
+            }
+        }
+        System.out.println("Deferred " + deferred + " single-use suppliers to null branches");
+    }
+
+    private static boolean onlySupplierUse(Function f, Instruction call, Value value) {
+        for (BasicBlock b : f.getBlocks()) {
+            for (Instruction i : b.getInstructions()) {
+                if (i != call && i.getOperands().contains(value)) return false;
+            }
+            var end = b.getTerminator();
+            if (end instanceof ReturnTerminator r && r.getValue() == value
+                    || end instanceof ThrowTerminator t && t.getException() == value
+                    || end instanceof CondBranchTerminator c && c.getCondition() == value) return false;
+        }
+        return true;
+    }
+
+    // All incoming values must be non-null allocations of the same concrete class.
+    private static String allocationReceiver(Value value) {
+        if (!(value instanceof Temporary t) || t.getDefiningInstruction() == null) return null;
+        if (t.getDefiningInstruction().getResult() != value) return null;
+        if (t.getDefiningInstruction().getOpcode() == Opcode.NEW)
+            return extractCalleeConstant(t.getDefiningInstruction(), 0);
+        Set<Value> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Value> pending = new ArrayDeque<>();
+        pending.push(value);
+        String owner = null;
+        while (!pending.isEmpty()) {
+            Value current = pending.pop();
+            if (!seen.add(current)) continue;
+            if (!(current instanceof Temporary tmp)) return null;
+            Instruction def = tmp.getDefiningInstruction();
+            if (def == null || def.getResult() != current) return null;
+            switch (def.getOpcode()) {
+                case NEW -> {
+                    String cls = extractCalleeConstant(def, 0);
+                    if (cls == null || (owner != null && !owner.equals(cls))) return null;
+                    owner = cls;
+                }
+                case STORE, CAST, CHECKCAST, PHI -> {
+                    if (def.getOperands().isEmpty()) return null;
+                    for (Value input : def.getOperands()) {
+                        if (!(input instanceof Temporary)) return null;
+                        pending.push(input);
+                        if (def.getOpcode() != Opcode.PHI) break;
+                    }
+                }
+                default -> { return null; }
+            }
+        }
+        return owner;
+    }
+
+    private static void resolveAllocationCalls(Module module, DependencyResolver resolver) {
+        int resolved = 0;
+        for (Function f : module.getFunctions()) {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction call : block.getInstructions()) {
+                    if ((call.getOpcode() != Opcode.VIRTUAL_CALL && call.getOpcode() != Opcode.INTERFACE_CALL)
+                            || call.isPolymorphicSignature() || call.getOperands().size() < 2) continue;
+                    String raw = extractCalleeConstant(call, 1);
+                    if (raw == null) continue;
+                    int dot = raw.lastIndexOf('.'), paren = raw.indexOf('(');
+                    if (dot < 1 || paren <= dot) continue;
+                    String cls = allocationReceiver(call.getOperands().getFirst());
+                    if (cls == null) continue;
+                    String name = raw.substring(dot + 1, paren), desc = raw.substring(paren);
+                    MethodNode declared = resolver.getMethodNode(raw.substring(0, dot), name, desc);
+                    if (declared == null || declared.isStatic() || (declared.getAccess() & Opcodes.ACC_PUBLIC) == 0) continue;
+                    MethodNode method = resolver.getMethodNode(cls, name, desc);
+                    if (method == null || method.isAbstract() || method.isStatic()
+                            || (method.getAccess() & (Opcodes.ACC_PUBLIC | Opcodes.ACC_NATIVE)) != Opcodes.ACC_PUBLIC) continue;
+                    String target = cls + raw.substring(dot);
+                    String key = LlvmUtil.canonicalCalleeKey(target);
+                    Function body = module.getFunction(key);
+                    if (body == null || !key.equals(body.getName()) || body.getEntryBlock() == null || body.isJniNative()
+                            || !cls.equals(body.getOwnerClass()) || module.getFunction("__jnative_" + key) != null
+                            || !resolver.dispatchTargets(raw).contains(target)) continue;
+                    call.setExactCallee(target);
+                    resolved++;
+                }
+            }
+        }
+        System.out.println("Resolved " + resolved + " virtual calls from allocation origins");
+    }
+
+    // Give each caller its own allocation site before points-to and escape analysis.
+    private static void inlineAllocationFactories(Module module, DependencyResolver resolver) {
+        Map<String, Function> factories = new HashMap<>();
+        Set<String> signatures = new HashSet<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() == null || f.getBlocks().size() != 1 || f.isJniNative()
+                    || f.getOwnerClass() == null
+                    || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
+                    || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
+                    || !(ret.getValue() instanceof Temporary t) || t.getDefiningInstruction() == null
+                    || (t.getDefiningInstruction().getOpcode() != Opcode.NEW
+                        && t.getDefiningInstruction().getOpcode() != Opcode.NEW_ARRAY)) continue;
+            List<Instruction> body = f.getEntryBlock().getInstructions();
+            if (body.size() > 12 || module.getFunction("__jnative_" + f.getName()) != null) continue;
+            int constructors = 0;
+            boolean valid = true;
+            for (Instruction i : body) {
+                if (i.getOpcode() == Opcode.NOP || i == t.getDefiningInstruction()) continue;
+                if (i.getOpcode() == Opcode.SPECIAL_CALL && i.getOperands().size() >= 2
+                        && i.getOperands().getFirst() == t && i.getResult() == null
+                        && Objects.toString(extractCalleeConstant(i, 1), "").contains(".<init>(")) {
+                    constructors++;
+                } else if (i.getOpcode() != Opcode.STATIC_CALL || i.getResult() != null
+                        || !Objects.toString(extractCalleeConstant(i, 0), "").startsWith(LazyClinitInstrumenter.WRAPPER_NAME_PREFIX)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid || constructors != (t.getDefiningInstruction().getOpcode() == Opcode.NEW ? 1 : 0)) continue;
+            ClassNode cls = resolver.getClassNode(f.getOwnerClass());
+            if (cls == null || cls.isExternal() || cls.getMethods() == null) continue;
+            for (MethodNode m : cls.getMethods()) {
+                if (!LlvmRuntime.mangleMethod(f.getOwnerClass(), m.getName(), m.getDescriptor()).equals(f.getName())) continue;
+                if (m.isCallerSensitive() || (m.getAccess() & (Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE)) != 0) continue;
+                signatures.add(m.getName() + m.getDescriptor());
+                factories.put(f.getName(), f);
+            }
+        }
+        if (factories.isEmpty()) return;
+        int inlined = 0;
+        for (Function caller : module.getFunctions()) {
+            for (BasicBlock block : caller.getBlocks()) {
+                ListIterator<Instruction> it = block.getInstructions().listIterator();
+                while (it.hasNext()) {
+                    Instruction call = it.next();
+                    if (call.getResult() == null || call.isPolymorphicSignature()) continue;
+                    boolean stat = call.getOpcode() == Opcode.STATIC_CALL;
+                    if (!stat && call.getOpcode() != Opcode.VIRTUAL_CALL && call.getOpcode() != Opcode.INTERFACE_CALL) continue;
+                    String raw = extractCalleeConstant(call, stat ? 0 : 1);
+                    if (raw == null) continue;
+                    int dot = raw.lastIndexOf('.'), paren = raw.indexOf('(');
+                    if (dot < 1 || paren <= dot) continue;
+                    if (!signatures.contains(raw.substring(dot + 1))) continue;
+                    String owner = raw.substring(0, dot);
+                    if (!stat) {
+                        MethodNode declared = resolver.getMethodNode(owner, raw.substring(dot + 1, paren), raw.substring(paren));
+                        if (declared == null || (declared.getAccess() & Opcodes.ACC_PUBLIC) == 0) continue;
+                        owner = allocationReceiver(call.getOperands().getFirst());
+                        if (owner == null) continue;
+                        if (!resolver.dispatchTargets(raw).contains(owner + raw.substring(dot))) continue;
+                    }
+                    String name = raw.substring(dot + 1, paren), desc = raw.substring(paren);
+                    Function f = factories.get(LlvmRuntime.mangleMethod(owner, name, desc));
+                    if (f == null || f == caller || !owner.equals(f.getOwnerClass())
+                            || f.getParameters().size() + 1 != call.getOperands().size()) continue;
+                    MethodNode method = resolver.getMethodNode(owner, name, desc);
+                    if (method == null || method.isStatic() != stat || method.isCallerSensitive()
+                            || (method.getAccess() & (Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE)) != 0) continue;
+                    Map<Value, Value> args = new IdentityHashMap<>();
+                    for (Parameter param : f.getParameters()) {
+                        int k = param.getOrdinal();
+                        if (k < 0 || k >= f.getParameters().size()) break;
+                        args.put(param, call.getOperands().get(!stat && k == 0 ? 0 : k + 1));
+                    }
+                    if (args.size() != f.getParameters().size()) continue;
+                    List<Instruction> copies = new ArrayList<>();
+                    for (Instruction src : f.getEntryBlock().getInstructions()) {
+                        if (src.getOpcode() == Opcode.NOP) continue;
+                        Instruction copy = new Instruction(src.getOpcode());
+                        copy.setParent(block);
+                        for (Value v : src.getOperands()) copy.addOperand(v instanceof Constant ? v : args.get(v));
+                        if (src.getResult() != null) {
+                            Temporary result = new Temporary(src.getResult().getType());
+                            result.setDefiningInstruction(copy);
+                            copy.setResult(result);
+                            args.put(src.getResult(), result);
+                        }
+                        copies.add(copy);
+                    }
+                    Value result = args.get(((ReturnTerminator) f.getEntryBlock().getTerminator()).getValue());
+                    if (result == null || copies.stream().anyMatch(i -> i.getOperands().contains(null))) continue;
+                    it.remove();
+                    for (Instruction copy : copies) it.add(copy);
+                    call.setOpcode(Opcode.CAST);
+                    call.getOperands().clear();
+                    call.addOperand(result);
+                    it.add(call);
+                    inlined++;
+                }
+            }
+        }
+        System.out.println("Inlined " + inlined + " allocation factories before alias analysis");
+    }
+
     private static String extractCalleeConstant(Instruction inst, int operandIdx) {
         if (inst.getOperands().size() <= operandIdx) return null;
         Value v = inst.getOperands().get(operandIdx);
         if (v instanceof Constant c && c.getType().isReference()) {
-            return c.getValue().toString();
+            return Objects.toString(c.getValue(), null);
         }
         return null;
     }

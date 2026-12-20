@@ -29,7 +29,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static io.github.kubyk01.util.LlvmUtil.canonicalCalleeKey;
-import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
 import static io.github.kubyk01.util.LlvmUtil.getCallArguments;
 import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
@@ -99,7 +98,7 @@ public class SummaryBuilder {
             Set<String> seen = new HashSet<>();
             for (BasicBlock block : f.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
-                    String calleeName = extractCalleeName(inst);
+                    String calleeName = LlvmUtil.analysisCalleeName(inst);
                     if (calleeName == null) {
                         continue;
                     }
@@ -667,7 +666,7 @@ public class SummaryBuilder {
                              Map<Integer, Set<String>> paramsFieldWrites,
                              Set<String> staticFieldWrites,
                              Set<Integer> paramsDestroyed) {
-        String calleeName = extractCalleeName(callInst);
+        String calleeName = LlvmUtil.analysisCalleeName(callInst);
         if (calleeName == null) {
             return;
         }

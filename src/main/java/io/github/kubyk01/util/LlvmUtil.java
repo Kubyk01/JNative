@@ -24,6 +24,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class LlvmUtil {
+    public static final String DATA_IR_SUFFIX = ".data.ll";
+
+    // The generator emits every function definition at the start of a line.
+    public static boolean containsFunctionDefinition(String ir) {
+        return ir.startsWith("define ") || ir.contains("\ndefine ");
+    }
 
     /**
      * Below this batch size, {@link #parallelMapOrdered} runs the mapper
@@ -281,6 +287,10 @@ public class LlvmUtil {
             }
         }
         return null;
+    }
+
+    public static String analysisCalleeName(Instruction inst) {
+        return inst.getExactCallee() != null ? inst.getExactCallee() : extractCalleeName(inst);
     }
 
     public static List<Value> getCallArguments(Instruction inst) {

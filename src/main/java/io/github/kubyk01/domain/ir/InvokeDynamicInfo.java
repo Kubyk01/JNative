@@ -13,6 +13,26 @@ public record InvokeDynamicInfo(
     Object[] bootstrapArgs,
     ResolvedCall resolvedCall
 ) {
+    public static final String BI_APPLY =
+            "java/util/function/BiFunction.apply(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+
+    public boolean isBiFunctionApply() {
+        return "java/util/function/BiFunction".equals(lambdaInterface())
+                && bootstrapArgs != null && bootstrapArgs.length >= 3
+                && bootstrapArgs[0] instanceof org.objectweb.asm.Type sam
+                && BI_APPLY.equals(lambdaInterface() + "." + name + sam.getDescriptor());
+    }
+
+    public static InvokeDynamicInfo directBiFunction(Instruction call) {
+        if (call.getOpcode() != Opcode.INTERFACE_CALL || call.getOperands().size() != 4
+                || !(call.getOperands().getFirst() instanceof Temporary tmp)) return null;
+        Instruction def = tmp.getDefiningInstruction();
+        return def != null && def.getResult() == tmp && def.getOpcode() == Opcode.INVOKEDYNAMIC
+                && def.getInvokedynamicData() instanceof InvokeDynamicInfo info && info.isBiFunctionApply()
+                && call.getOperands().get(1) instanceof Constant method && BI_APPLY.equals(method.getValue())
+                ? info : null;
+    }
+
     public String lambdaInterface() {
         if (resolvedCall == null || resolvedCall.getType() != ResolvedCall.Type.LAMBDA) return null;
         var result = org.objectweb.asm.Type.getReturnType(descriptor);

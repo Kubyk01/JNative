@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.analyzer.aliasanalysis;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
@@ -16,6 +17,8 @@ import io.github.kubyk01.domain.ir.Instruction;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.ir.Parameter;
+import io.github.kubyk01.domain.ir.Temporary;
+import io.github.kubyk01.domain.ir.Type;
 import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -23,6 +26,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
+import java.util.BitSet;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -61,6 +66,19 @@ public class InterproceduralPointsTo {
     private static final byte K_PUT_STATIC = 7;
     private static final byte K_CALL = 8;
     private static final byte K_COPY = 9;
+    private static final byte K_XGET = 10;
+    private static final byte K_XPUT = 11;
+
+    private static final int READ = 1;
+    private static final int WRITE = 2;
+    private static final String UNSAFE = "jdk/internal/misc/Unsafe";
+    private static final String SUN_UNSAFE = "sun/misc/Unsafe";
+    private static final String UPDATER = "java/util/concurrent/atomic/AtomicReferenceFieldUpdater";
+    private static final String UPDATER_IMPL = UPDATER + "$AtomicReferenceFieldUpdaterImpl";
+    private static final String VAR_HANDLE = "java/lang/invoke/VarHandle";
+    private static final String ARRAYCOPY = "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V";
+
+    private record Access(String field, Value base, Value value, Value result) {}
 
     private static final byte F_NULL_SUMMARY_DONE = 1;
     private static final byte F_RETURNED_DONE = 2;
@@ -95,14 +113,18 @@ public class InterproceduralPointsTo {
     private final AtomicLong pending = new AtomicLong();
     private final AtomicLong evaluations = new AtomicLong();
     private final AtomicLong enqueues = new AtomicLong();
-    private final AtomicLong epoch = new AtomicLong();
+    private AtomicLongArray fieldEpochs;
+    private static final ThreadLocal<BitSet> READERS = ThreadLocal.withInitial(BitSet::new);
     private final AtomicLong nextProgress = new AtomicLong(PROGRESS_LOG_INTERVAL);
+    private final AtomicLong lastReport = new AtomicLong();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private volatile boolean aborted;
     private final IntConsumer enqueuer = this::enqueueById;
 
     private Map<Function, FnState> stateOf;
     private FnState[] states;
+    private final VarHandleTargetResolver handles;
+    private final ConcurrentHashMap<String, AtomicInteger> modeled = new ConcurrentHashMap<>();
 
     public InterproceduralPointsTo(Module module,
                                    Map<String, FunctionSummary> summaries,
@@ -114,6 +136,7 @@ public class InterproceduralPointsTo {
         this.summaries = summaries;
         this.scheduler = (scheduler != null) ? scheduler : Schedulers.single();
         this.parallelism = (scheduler != null) ? Math.max(1, parallelism) : 1;
+        this.handles = resolver == null ? null : new VarHandleTargetResolver(resolver);
     }
 
     private static final class CallInfo {
@@ -203,6 +226,8 @@ public class InterproceduralPointsTo {
             .sequential()
             .then());
 
+        fieldEpochs = new AtomicLongArray(graph.fieldCount());
+        lastReport.set(System.nanoTime());
         for (FnState f : states) enqueue(f);
 
         int rounds = 0;
@@ -221,6 +246,7 @@ public class InterproceduralPointsTo {
                 + " evaluations; " + pending.get() + " functions still pending. "
                 + "Stopping (results may be imprecise).");
         }
+        System.out.println("PointsTo: heap access calls " + new java.util.TreeMap<>(modeled));
         System.out.println("PointsTo: converged after " + evaluations.get()
             + " function evaluations, " + enqueues.get() + " enqueues, "
             + rounds + " round(s), " + AllocationSite.count() + " allocation sites");
@@ -459,10 +485,24 @@ public class InterproceduralPointsTo {
                     case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> {
                         String calleeName = extractCalleeName(inst);
                         if (calleeName == null) continue;
+                        List<Access> accesses = heapAccesses(fn, inst, calleeName);
+                        if (accesses != null) {
+                            for (Access a : accesses) {
+                                boolean get = a.result() != null;
+                                rel.add(inst); kinds.add(get ? K_XGET : K_XPUT); auxs.add(graph.fieldId(a.field()));
+                                inputs.add(get ? 1 : 2); infos.add(a);
+                                if (get) loads++;
+                            }
+                            continue;
+                        }
                         String calleeKey = canonicalCalleeKey(calleeName);
                         if (isLazyClinitWrapper(calleeKey)) continue;
-                        CallInfo ci = op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL
-                            ? dispatchInfo(calleeName, calleeKey) : callInfo(calleeKey);
+                        CallInfo ci = inst.getExactCallee() == null ? null
+                                : callInfo(canonicalCalleeKey(inst.getExactCallee()));
+                        if (ci == null || ci.summary == null) {
+                            ci = op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL
+                                    ? dispatchInfo(calleeName, calleeKey) : callInfo(calleeKey);
+                        }
                         if (ci.summary == null && ci.dispatch == null && res == null) continue;
                         boolean virtualLike = isVirtualLike(op);
                         int argc = ci.summary == null && ci.dispatch == null ? 0 : argCount(inst, virtualLike);
@@ -489,7 +529,7 @@ public class InterproceduralPointsTo {
         for (int i = 0; i < n; i++) {
             f.inOff[i] = total;
             total += inCounts[i];
-            if (f.kind[i] == K_GET_FIELD) f.loadOrdinal[i] = loadIndex++;
+            if (f.kind[i] == K_GET_FIELD || f.kind[i] == K_XGET) f.loadOrdinal[i] = loadIndex++;
         }
         f.last = new PointsToSet[total];
         f.loadEpoch = new long[loads];
@@ -500,6 +540,7 @@ public class InterproceduralPointsTo {
 
     private boolean needsIteration(FnState f, int maxSlot) {
         int n = f.ins.length;
+        for (int i = 0; i < n; i++) if (f.kind[i] == K_XGET || f.kind[i] == K_XPUT) return true;
         IdentityHashMap<Value, Integer> defPos = new IdentityHashMap<>();
         int[] lastStore = new int[maxSlot + 1];
         Arrays.fill(lastStore, -1);
@@ -587,6 +628,7 @@ public class InterproceduralPointsTo {
             FnState f = queue.poll();
             if (f == null) {
                 if (pending.get() == 0) return;
+                if ((idle & 1023) == 1023) reportProgress(evaluations.get());
                 if (idle < 64) Thread.onSpinWait();
                 else if (idle < 128) Thread.yield();
                 else LockSupport.parkNanos(200_000L);
@@ -601,17 +643,19 @@ public class InterproceduralPointsTo {
     private void process(FnState f) {
         f.state.set(RUNNING);
         try {
-            while (true) {
-                evaluate(f);
-                long n = evaluations.incrementAndGet();
-                reportProgress(n);
-                if (n >= MAX_EVALUATIONS) aborted = true;
-                if (aborted) {
-                    f.state.set(IDLE);
-                    break;
-                }
-                if (f.state.compareAndSet(RUNNING, IDLE)) break;
-                f.state.set(RUNNING);
+            evaluate(f);
+            long n = evaluations.incrementAndGet();
+            reportProgress(n);
+            if (n >= MAX_EVALUATIONS) aborted = true;
+            if (aborted) {
+                f.state.set(IDLE);
+            } else if (!f.state.compareAndSet(RUNNING, IDLE)) {
+                // A concurrent update dirtied this function. Let other queued
+                // functions propagate their inputs before taking another pass.
+                f.state.set(QUEUED);
+                pending.incrementAndGet();
+                enqueues.incrementAndGet();
+                queue.add(f);
             }
         } catch (Throwable t) {
             failure.compareAndSet(null, t);
@@ -624,7 +668,11 @@ public class InterproceduralPointsTo {
 
     private void reportProgress(long n) {
         long target = nextProgress.get();
-        if (n >= target && nextProgress.compareAndSet(target, target + PROGRESS_LOG_INTERVAL)) {
+        long previous = lastReport.get();
+        long now = System.nanoTime();
+        if (n < target && now - previous < 10_000_000_000L) return;
+        if (lastReport.compareAndSet(previous, now)) {
+            nextProgress.set(n + PROGRESS_LOG_INTERVAL);
             System.out.println("PointsTo: " + n + " evaluations, " + enqueues.get()
                 + " enqueues, " + pending.get() + " pending");
         }
@@ -692,9 +740,18 @@ public class InterproceduralPointsTo {
                     if (!src.isEmpty() && graph.merge(inst.getResult(), src)) local = true;
                 }
                 case K_GET_FIELD -> {
-                    if (evalGetField(f, i, inst, last, o)) local = true;
+                    if (evalGetField(f, i, inst.getOperands().getFirst(), inst.getResult(), (String) f.info[i], last, o)) local = true;
                 }
-                case K_PUT_FIELD -> evalPutField(f, i, inst, last, o);
+                case K_PUT_FIELD -> evalPutField(f, i, inst.getOperands().getFirst(), inst.getOperands().get(2),
+                    (String) f.info[i], last, o);
+                case K_XGET -> {
+                    Access a = (Access) f.info[i];
+                    if (evalGetField(f, i, a.base(), a.result(), a.field(), last, o)) local = true;
+                }
+                case K_XPUT -> {
+                    Access a = (Access) f.info[i];
+                    evalPutField(f, i, a.base(), a.value(), a.field(), last, o);
+                }
                 case K_GET_STATIC -> {
                     PointsToSet s = ((FieldCell) f.info[i]).get();
                     if (s == last[o]) continue;
@@ -749,18 +806,18 @@ public class InterproceduralPointsTo {
         }
     }
 
-    private boolean evalGetField(FnState f, int i, Instruction inst, PointsToSet[] last, int o) {
-        PointsToSet base = graph.get(inst.getOperands().getFirst());
+    private boolean evalGetField(FnState f, int i, Value baseValue, Value res, String field, PointsToSet[] last, int o) {
+        PointsToSet base = graph.get(baseValue);
         PointsToSet prev = last[o];
         if (base.isEmpty()) return false;
         int fieldId = f.aux[i];
         int lo = f.loadOrdinal[i];
-        long e0 = epoch.get();
+        long e0 = fieldEpochs.get(fieldId);
         long since = f.loadEpoch[lo];
+        if (base == prev && since == e0) return false;
         f.loadEpoch[lo] = e0;
         last[o] = base;
 
-        Value res = inst.getResult();
         PointsToSet cur = graph.get(res);
         PointsToSet old = prev == null ? PointsToSet.EMPTY : prev;
         long oldPosition = old.cursor();
@@ -774,7 +831,7 @@ public class InterproceduralPointsTo {
                     while (old.has(oldPosition) && old.id(oldPosition) < id) oldPosition = old.next(oldPosition);
                     known = old.has(oldPosition) && old.id(oldPosition) == id;
                 }
-                if (!fieldApplies(id, (String) f.info[i])) continue;
+                if (!fieldApplies(id, field)) continue;
                 PointsToSet s;
                 if (id == unknownId) {
                     if (known) continue;
@@ -786,7 +843,7 @@ public class InterproceduralPointsTo {
                         // The result already includes everything observed by the previous load.
                         if (c == null || c.version() <= since) continue;
                     } else {
-                        c = graph.fieldCell(id, fieldId, (String) f.info[i]);
+                        c = graph.fieldCell(id, fieldId, field);
                         // Register before reading so a concurrent write either reaches this load
                         // or schedules another evaluation.
                         c.addReader(f.id, states.length);
@@ -812,30 +869,36 @@ public class InterproceduralPointsTo {
         }
     }
 
-    private void evalPutField(FnState f, int i, Instruction inst, PointsToSet[] last, int o) {
-        List<Value> ops = inst.getOperands();
-        PointsToSet rhs = graph.get(ops.get(2));
+    private void evalPutField(FnState f, int i, Value baseValue, Value rhsValue, String field, PointsToSet[] last, int o) {
+        PointsToSet rhs = graph.get(rhsValue);
         if (rhs.isEmpty()) return;
-        PointsToSet base = graph.get(ops.getFirst());
+        PointsToSet base = graph.get(baseValue);
         PointsToSet lastBase = last[o];
         PointsToSet lastRhs = last[o + 1];
         if (base == lastBase && rhs == lastRhs) return;
         int fieldId = f.aux[i];
-        String field = (String) f.info[i];
         boolean fallback = (f.flags[i] & F_UNKNOWN_FALLBACK) != 0;
         PointsToSet old = lastBase == null ? PointsToSet.EMPTY : lastBase;
         PointsToSet added = lastRhs == null || (old.isEmpty() && !fallback) ? rhs : rhs.minus(lastRhs);
+        // A single store may update thousands of cells with overlapping readers.
+        // Notify each function once after publishing all updates for this store.
+        BitSet readers = base.size() >= 32 ? READERS.get() : null;
+        if (readers != null) readers.clear();
+        IntConsumer notifyReader = readers == null ? enqueuer : readers::set;
         long previous = old.cursor();
         for (long position = base.cursor(); base.has(position); position = base.next(position)) {
             int id = base.id(position);
             while (old.has(previous) && old.id(previous) < id) previous = old.next(previous);
             boolean known = old.has(previous) && old.id(previous) == id;
             if (!fieldApplies(id, field)) continue;
-            if (!known) writeField(id, fieldId, field, rhs, null, null);
-            else if (!added.isEmpty()) writeField(id, fieldId, field, added, lastRhs, rhs);
+            if (!known) writeField(id, fieldId, field, rhs, null, null, notifyReader);
+            else if (!added.isEmpty()) writeField(id, fieldId, field, added, lastRhs, rhs, notifyReader);
         }
         if (fallback && !added.isEmpty()) {
-            writeField(unknownId, fieldId, field, added, lastRhs, rhs);
+            writeField(unknownId, fieldId, field, added, lastRhs, rhs, notifyReader);
+        }
+        if (readers != null) {
+            for (int r = readers.nextSetBit(0); r >= 0; r = readers.nextSetBit(r + 1)) enqueueById(r);
         }
         last[o] = base;
         last[o + 1] = rhs;
@@ -904,11 +967,18 @@ public class InterproceduralPointsTo {
     }
 
     private void writeField(int siteId, int fieldId, String field, PointsToSet added,
-                            PointsToSet previous, PointsToSet current) {
+                            PointsToSet previous, PointsToSet current, IntConsumer notifyReader) {
         FieldCell cell = graph.fieldCell(siteId, fieldId, field);
         if (cell.merge(added, previous, current)) {
-            cell.advanceVersion(epoch.incrementAndGet());
-            cell.forEachReader(enqueuer);
+            // Publish the cell version before readers can observe its epoch.
+            // If another writer wins, retry with a fresh version so a reader
+            // that already saw the winning epoch will revisit this cell.
+            long before;
+            do {
+                before = fieldEpochs.get(fieldId);
+                cell.advanceVersion(before + 1);
+            } while (!fieldEpochs.compareAndSet(fieldId, before, before + 1));
+            cell.forEachReader(notifyReader);
         }
     }
 
@@ -953,6 +1023,135 @@ public class InterproceduralPointsTo {
         return local;
     }
 
+    private List<Access> heapAccesses(Function fn, Instruction inst, String callee) {
+        if (handles == null) return null;
+        List<Access> out = classifyAccesses(fn, inst, callee);
+        String family = callee.startsWith(VAR_HANDLE) ? "varhandle" : callee.startsWith(UPDATER) ? "updater"
+            : callee.startsWith(UNSAFE) || callee.startsWith(SUN_UNSAFE) ? "unsafe" : ARRAYCOPY.equals(callee) ? "arraycopy" : null;
+        if (family != null) modeled.computeIfAbsent(family + (out == null ? "-unresolved" : "-resolved"), k -> new AtomicInteger()).incrementAndGet();
+        return out;
+    }
+
+    private List<Access> classifyAccesses(Function fn, Instruction inst, String callee) {
+        int paren = callee.indexOf('(');
+        int dot = paren < 0 ? -1 : callee.lastIndexOf('.', paren);
+        if (dot <= 0) return null;
+        String owner = callee.substring(0, dot);
+        String name = callee.substring(dot + 1, paren);
+        String caller = fn.getOwnerClass();
+        if (ARRAYCOPY.equals(callee)) {
+            List<Value> args = LlvmUtil.getCallArguments(inst);
+            if (args.size() != 5) return null;
+            Temporary moved = new Temporary(Type.reference("java/lang/Object"));
+            return List.of(new Access(PointsToGraph.ARRAY_ELEMENT_FIELD, args.get(0), null, moved),
+                new Access(PointsToGraph.ARRAY_ELEMENT_FIELD, args.get(2), moved, null));
+        }
+        if (inst.isPolymorphicSignature()) {
+            if (!VAR_HANDLE.equals(owner)) return null;
+            int mode = varHandleMode(name);
+            List<Value> ops = inst.getOperands();
+            if (mode == 0 || ops.size() < 2) return null;
+            List<Value> rest = ops.subList(2, ops.size());
+            VarHandleTargetResolver.Target t = handles.resolveCallSite(inst);
+            Value base = null;
+            String field = null;
+            if (t != null && !rest.isEmpty() && t.kind() == VarHandleTargetResolver.Kind.INSTANCE_FIELD) {
+                base = rest.getFirst();
+                field = t.owner() + "." + t.fieldName();
+            } else if (t != null && !rest.isEmpty() && t.kind() == VarHandleTargetResolver.Kind.ARRAY_ELEMENT) {
+                base = rest.getFirst();
+                field = PointsToGraph.ARRAY_ELEMENT_FIELD;
+            }
+            Value value = (mode & WRITE) != 0 && !rest.isEmpty() ? rest.getLast() : null;
+            return accesses(base, field, value, (mode & READ) != 0 ? inst.getResult() : null);
+        }
+        if (UNSAFE.equals(owner) || SUN_UNSAFE.equals(owner)) {
+            if (UNSAFE.equals(caller) || SUN_UNSAFE.equals(caller) || UPDATER_IMPL.equals(caller)) return null;
+            int mode = unsafeMode(owner, name);
+            if (mode == 0) return null;
+            List<Value> args = LlvmUtil.getCallArguments(inst);
+            int skip = args.size() - paramCount(callee);
+            if (skip < 0 || skip > 1 || args.size() - skip < 2) return null;
+            Value base = args.get(skip);
+            String field = null;
+            if (base.getType() != null && base.getType().isArray()) {
+                field = PointsToGraph.ARRAY_ELEMENT_FIELD;
+            } else {
+                VarHandleTargetResolver.Target t = handles.resolveHandleValue(args.get(skip + 1));
+                if (t != null && t.kind() == VarHandleTargetResolver.Kind.INSTANCE_FIELD) field = t.owner() + "." + t.fieldName();
+                else if (t != null && t.kind() == VarHandleTargetResolver.Kind.ARRAY_ELEMENT) field = PointsToGraph.ARRAY_ELEMENT_FIELD;
+            }
+            Value value = (mode & WRITE) != 0 ? args.getLast() : null;
+            return accesses(base, field, value, (mode & READ) != 0 ? inst.getResult() : null);
+        }
+        if (UPDATER.equals(owner) || UPDATER_IMPL.equals(owner)) {
+            int mode = updaterMode(name);
+            List<Value> args = LlvmUtil.getCallArguments(inst);
+            if (mode == 0 || args.size() < 2) return null;
+            VarHandleTargetResolver.Target t = handles.resolveHandleValue(args.getFirst());
+            String field = t != null && t.kind() == VarHandleTargetResolver.Kind.INSTANCE_FIELD
+                ? t.owner() + "." + t.fieldName() : null;
+            Value value = (mode & WRITE) != 0 ? args.getLast() : null;
+            return accesses(args.get(1), field, value, (mode & READ) != 0 ? inst.getResult() : null);
+        }
+        return null;
+    }
+
+    private static List<Access> accesses(Value base, String field, Value value, Value result) {
+        if (base == null || field == null) return null;
+        List<Access> out = new ArrayList<>(2);
+        if (value != null) out.add(new Access(field, base, value, null));
+        if (result != null) out.add(new Access(field, base, null, result));
+        return out;
+    }
+
+    private static int varHandleMode(String name) {
+        return switch (name) {
+            case "get", "getVolatile", "getOpaque", "getAcquire" -> READ;
+            case "set", "setVolatile", "setOpaque", "setRelease", "compareAndSet", "weakCompareAndSet",
+                 "weakCompareAndSetPlain", "weakCompareAndSetAcquire", "weakCompareAndSetRelease" -> WRITE;
+            case "compareAndExchange", "compareAndExchangeAcquire", "compareAndExchangeRelease",
+                 "getAndSet", "getAndSetAcquire", "getAndSetRelease" -> READ | WRITE;
+            default -> 0;
+        };
+    }
+
+    private static int unsafeMode(String owner, String name) {
+        if (UNSAFE.equals(owner)) {
+            if (name.startsWith("getAndSetReference") || name.startsWith("compareAndExchangeReference")) return READ | WRITE;
+            if (name.startsWith("compareAndSetReference") || name.startsWith("weakCompareAndSetReference")
+                    || name.startsWith("putReference")) return WRITE;
+            return name.startsWith("getReference") ? READ : 0;
+        }
+        if (name.equals("getAndSetObject")) return READ | WRITE;
+        if (name.equals("compareAndSwapObject") || name.startsWith("putObject") || name.equals("putOrderedObject")) return WRITE;
+        return name.startsWith("getObject") ? READ : 0;
+    }
+
+    private static int updaterMode(String name) {
+        return switch (name) {
+            case "get", "getPlain", "getOpaque", "getAcquire" -> READ;
+            case "set", "lazySet", "setPlain", "setOpaque", "setRelease", "compareAndSet", "weakCompareAndSet",
+                 "weakCompareAndSetPlain", "weakCompareAndSetVolatile", "weakCompareAndSetAcquire",
+                 "weakCompareAndSetRelease" -> WRITE;
+            case "getAndSet" -> READ | WRITE;
+            default -> 0;
+        };
+    }
+
+    private static int paramCount(String callee) {
+        int i = callee.indexOf('(') + 1;
+        int count = 0;
+        while (i > 0 && i < callee.length() && callee.charAt(i) != ')') {
+            char c = callee.charAt(i);
+            while (c == '[') c = callee.charAt(++i);
+            if (c == 'L') i = callee.indexOf(';', i);
+            i++;
+            count++;
+        }
+        return count;
+    }
+
     private long fireDeferredRules() {
         AtomicLong fired = new AtomicLong();
         LlvmUtil.awaitMono(Flux.fromArray(states)
@@ -975,13 +1174,20 @@ public class InterproceduralPointsTo {
             if ((f.flags[i] & F_UNKNOWN_FALLBACK) != 0) continue;
             Instruction inst = f.ins[i];
             byte k = f.kind[i];
-            if (k == K_PUT_FIELD) {
+            if (k == K_PUT_FIELD || k == K_XPUT) {
                 List<Value> ops = inst.getOperands();
-                if (graph.get(ops.get(2)).isEmpty() || !graph.get(ops.getFirst()).isEmpty()) continue;
+                Value base = k == K_XPUT ? ((Access) f.info[i]).base() : ops.getFirst();
+                Value value = k == K_XPUT ? ((Access) f.info[i]).value() : ops.get(2);
+                if (graph.get(value).isEmpty() || !graph.get(base).isEmpty()) continue;
                 f.flags[i] |= F_UNKNOWN_FALLBACK;
                 f.last[f.inOff[i]] = null;
                 f.last[f.inOff[i] + 1] = null;
                 any = true;
+            } else if (k == K_XGET) {
+                Access a = (Access) f.info[i];
+                if (!graph.get(a.result()).isEmpty() || !graph.get(a.base()).isEmpty()) continue;
+                f.flags[i] |= F_UNKNOWN_FALLBACK;
+                if (graph.merge(a.result(), unknownSet)) any = true;
             } else if (k == K_CALL) {
                 CallInfo ci = (CallInfo) f.info[i];
                 Value res = inst.getResult();

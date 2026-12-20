@@ -61,6 +61,10 @@ public class EscapeAnalysisResult {
         siteShapes.merge(call, shape, CallShape::join);
     }
 
+    public CallShape getSiteShape(Instruction call) {
+        return siteShapes.get(call);
+    }
+
     public CallShape getCallShape(Instruction call, String callee) {
         CallShape site = siteShapes.get(call);
         if (site != null) return site;

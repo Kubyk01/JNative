@@ -23,6 +23,22 @@ public final class RuntimeImageEmbedder {
 
     static final List<String> DIRECTORIES = List.of("conf", "lib", "legal");
 
+    static final List<String> DEVELOPMENT_FILES = List.of("lib/src.zip", "lib/ct.sym", "lib/jvm.lib");
+
+    static final List<String> JVM_ONLY_DIRECTORIES = List.of("lib/server/", "lib/client/", "lib/minimal/",
+        "lib/svm/", "lib/svm-preview/", "lib/static/", "lib/graalvm/", "lib/graal/", "lib/truffle/",
+        "lib/jvmci/", "lib/jipher/");
+
+    static final List<String> JVM_ONLY_FILES = List.of("lib/libjvmcicompiler.", "lib/libnative-image-agent.",
+        "lib/libnative-image-diagnostics-agent.", "lib/libjsvml.", "lib/libsaproc.", "lib/libjdwp.",
+        "lib/classlist", "lib/jrt-fs.jar", "lib/jexec");
+
+    static boolean jvmOnly(String name) {
+        for (String prefix : JVM_ONLY_DIRECTORIES) if (name.startsWith(prefix)) return true;
+        for (String prefix : JVM_ONLY_FILES) if (name.startsWith(prefix)) return true;
+        return false;
+    }
+
     private RuntimeImageEmbedder() {}
 
     public record Sources(Path assembly, Path table) {}
@@ -45,13 +61,16 @@ public final class RuntimeImageEmbedder {
 
     public static Sources embed(Path javaHome, List<Path> classpath, List<Path> libraries,
                                 Path output, TargetPlatform target, int cores) throws IOException {
-        Path root = javaHome.toAbsolutePath().normalize();
+        // Analysis still uses the full target JDK when embedding a jlink image.
+        String imageHome = System.getProperty("jnative.runtimeImageHome");
+        Path root = (imageHome == null || imageHome.isBlank() ? javaHome : Path.of(imageHome))
+                .toAbsolutePath().normalize();
         validate(root);
+        boolean includeDevelopmentFiles = Boolean.getBoolean("jnative.embedDevelopmentFiles");
         Files.createDirectories(output);
         Map<String, Path> files = new TreeMap<>();
         addFile(files, "release", root.resolve("release"));
-        List<? extends String> jnLoop2 = DIRECTORIES;
-        for (String directory : jnLoop2) {
+        for (String directory : DIRECTORIES) {
             Path source = root.resolve(directory);
             if (!Files.exists(source)) continue;
             try (var entries = Files.walk(source, FileVisitOption.FOLLOW_LINKS)) {
@@ -62,7 +81,10 @@ public final class RuntimeImageEmbedder {
                     if (!Files.isRegularFile(entry) || !Files.isReadable(entry)) {
                         throw new IOException("Cannot embed target JDK runtime file: " + entry);
                     }
-                    addFile(files, relativeName(root, entry), entry);
+                    String name = relativeName(root, entry);
+                    if (!includeDevelopmentFiles && DEVELOPMENT_FILES.contains(name)) continue;
+                    if (jvmOnly(name)) continue;
+                    addFile(files, name, entry);
                 }
             }
         }

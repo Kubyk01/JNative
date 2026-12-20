@@ -570,14 +570,23 @@ typedef struct ParkEntry {
     struct ParkEntry* next;
 } ParkEntry;
 
+#define PARK_BUCKETS 4096
+
 static jn_mutex_t park_table_lock = JN_MUTEX_INITIALIZER;
-static ParkEntry* park_table = NULL;
+static ParkEntry* park_table[PARK_BUCKETS];
+static JN_TLS ParkEntry* park_self;
 
 extern void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void);
 
+static inline size_t park_bucket(void* t) {
+    uintptr_t a = (uintptr_t)t;
+    return (size_t)((a >> 4) ^ (a >> 16)) & (PARK_BUCKETS - 1);
+}
+
 static ParkEntry* get_park_entry(void* t) {
+    size_t b = park_bucket(t);
     jn_mutex_lock(&park_table_lock);
-    for (ParkEntry* e = park_table; e; e = e->next) {
+    for (ParkEntry* e = park_table[b]; e; e = e->next) {
         if (e->thread == t) {
             jn_mutex_unlock(&park_table_lock);
             return e;
@@ -589,10 +598,19 @@ static ParkEntry* get_park_entry(void* t) {
         e->thread = t;
         pthread_mutex_init(&e->mutex, NULL);
         pthread_cond_init(&e->cond, NULL);
-        e->next = park_table;
-        park_table = e;
+        e->next = park_table[b];
+        park_table[b] = e;
     }
     jn_mutex_unlock(&park_table_lock);
+    return e;
+}
+
+static inline ParkEntry* park_entry_self(void) {
+    void* t = __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_();
+    ParkEntry* e = park_self;
+    if (e != NULL && e->thread == t) return e;
+    e = get_park_entry(t);
+    park_self = e;
     return e;
 }
 
@@ -600,7 +618,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_park__ZJ_V(void* this_unsafe, int32_t
     (void)this_unsafe;
     int abs = isAbsolute ? 1 : 0;
     if (time < 0 || (abs && time == 0)) return;
-    ParkEntry* e = get_park_entry(__jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_());
+    ParkEntry* e = park_entry_self();
     if (!e) return;
     jn_mutex_lock(&e->mutex);
     if (e->permit) {

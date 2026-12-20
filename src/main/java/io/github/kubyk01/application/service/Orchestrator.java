@@ -17,12 +17,18 @@ import io.github.kubyk01.application.service.compiler.RuntimeClasspath;
 import io.github.kubyk01.application.service.compiler.TargetJdk;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.optimizer.ArrayCoAllocator;
+import io.github.kubyk01.application.service.optimizer.BoxedFieldUnboxer;
+import io.github.kubyk01.application.service.optimizer.DefaultStoreEliminator;
+import io.github.kubyk01.application.service.optimizer.FieldLoadHoister;
 import io.github.kubyk01.application.service.optimizer.DestructorInserter;
 import io.github.kubyk01.application.service.optimizer.LocalSlotWidthValidator;
 import io.github.kubyk01.application.service.optimizer.Optimizer;
+import io.github.kubyk01.application.service.optimizer.ScalarReplacer;
 import io.github.kubyk01.domain.analyzer.AnalyzerResult;
 import io.github.kubyk01.domain.analyzer.ClinitScheduleEntry;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
+import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
+import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.domain.analyzer.escapeanalysis.EscapeAnalysisResult;
@@ -315,6 +321,9 @@ public class Orchestrator implements OrchestratorPort {
         Module module = translator.translate();
 
         transformSsa(module, effectiveCores, scheduler);
+        BoxedFieldUnboxer.apply(module, resolver, analysis.getReflectInfo());
+        DefaultStoreEliminator.apply(module, resolver);
+        FieldLoadHoister.apply(module, resolver);
 
         // --- 7. Analysis pipeline -----------------------------------------
         Analyzer analyzer = new Analyzer();
@@ -358,6 +367,7 @@ public class Orchestrator implements OrchestratorPort {
         analysis.registerClassLiterals(module);
         OutOfSsaPass.transform(module, scheduler);
         LocalSlotWidthValidator.validate(module, scheduler);
+        ScalarReplacer.planFrameAllocations(module, scheduler);
 
         Set<String> pointsToStaticFields =
                 Set.copyOf(aliasResult.getGraph().getStaticFieldPointsToMap().keySet());
@@ -492,7 +502,8 @@ public class Orchestrator implements OrchestratorPort {
                 @Override
                 public FileVisitResult visitFile(Path file,
                                                  BasicFileAttributes attributes) {
-                    if (file.toString().endsWith(".ll")) llPaths.add(file);
+                    if (file.toString().endsWith(".ll") || file.equals(genDir.resolve("_ref_fixups.s")))
+                        llPaths.add(file);
                     return FileVisitResult.CONTINUE;
                 }
             });
@@ -501,7 +512,9 @@ public class Orchestrator implements OrchestratorPort {
             log.error("Failed to enumerate generated IR files under {}", genDir, e);
             return;
         }
-        System.out.println("Generated " + llPaths.size() + " LLVM IR file(s) in " + genDir);
+        System.out.println("Generated " + llPaths.size() + " compilation unit(s) in " + genDir);
+        llvmGen = null;
+        embedded = null;
 
         // --- 11. Native compilation ---------------------------------------
         if (!noCompile) {
@@ -705,6 +718,29 @@ public class Orchestrator implements OrchestratorPort {
      *                       is used as a fallback
      */
     private static void releasePointsTo(Module module) {
+        // Capture hints before clearing any shared parameter or temporary.
+        for (Function function : module.getFunctions()) {
+            for (BasicBlock block : function.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if ((inst.getOpcode() != Opcode.INTERFACE_CALL && inst.getOpcode() != Opcode.VIRTUAL_CALL)
+                            || inst.getOperands().isEmpty() || inst.isPolymorphicSignature()) continue;
+                    Value receiver = inst.getOperands().getFirst();
+                    if (inst.getReceiverHint() != null || receiver == null || !(receiver.getPointsTo() instanceof PointsToSet sites)
+                            || sites.isEmpty() || sites.containsUnknown()) continue;
+                    String hint = null;
+                    for (var site : sites) {
+                        String name = site.getTypeName();
+                        if (name == null || site.getType() == null || site.getType().isArray()
+                                || site.getType().isUnknown() || (hint != null && !hint.equals(name))) {
+                            hint = null;
+                            break;
+                        }
+                        hint = name;
+                    }
+                    inst.setReceiverHint(hint);
+                }
+            }
+        }
         List<? extends Function> jnLoop4 = module.getFunctions();
         for (Function function : jnLoop4) {
             for (Parameter p : function.getParameters()) p.clearPointsTo();

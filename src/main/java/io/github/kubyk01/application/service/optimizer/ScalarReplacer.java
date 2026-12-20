@@ -1,6 +1,5 @@
 package io.github.kubyk01.application.service.optimizer;
 
-import io.github.kubyk01.application.service.analyzer.ssa.DominatorTree;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
@@ -13,11 +12,14 @@ import io.github.kubyk01.domain.ir.Instruction;
 import io.github.kubyk01.domain.ir.LookupSwitchTerminator;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
+import io.github.kubyk01.domain.ir.Parameter;
 import io.github.kubyk01.domain.ir.ReturnTerminator;
 import io.github.kubyk01.domain.ir.TableSwitchTerminator;
 import io.github.kubyk01.domain.ir.Terminator;
 import io.github.kubyk01.domain.ir.ThrowTerminator;
 import io.github.kubyk01.domain.ir.Value;
+import io.github.kubyk01.domain.ir.Constant;
+import io.github.kubyk01.domain.ir.Type;
 import lombok.Getter;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.RequiredArgsConstructor;
@@ -86,142 +88,420 @@ public class ScalarReplacer {
             if (func.getEntryBlock() != null) live.add(func);
         }
         LlvmUtil.parallelMapOrdered(live, scheduler, func -> {
-            replaceIn(func);
+            boolean changed = replaceLocalArrays(func);
+            changed |= replaceIn(func);
+            if (changed) compactHolds(func);
             return Boolean.TRUE;
         });
     }
 
-    private void replaceIn(Function func) {
-        {
-            Map<AllocationSite, Map<String, Value>> fieldValues = new HashMap<>();
-
-            // Loop blocks are computed once per function, not per NEW.
-            // See the class javadoc for why this set is load-bearing.
-            Set<BasicBlock> loopBlocks = computeLoopBlocks(func);
-
-            // ------------------------------------------------------------------
-            // First pass: every NEW whose result is a STACK-status object
-            // but which is used as a real object — i.e. as a receiver of a
-            // call — cannot be scalar-replaced (there is no way to give the
-            // callee a real object pointer without an allocation). Mark
-            // such a NEW as stack-allocated, UNLESS the NEW lies inside a
-            // loop body: the entry-block alloca would then be shared by
-            // every iteration.
-            // ------------------------------------------------------------------
-            for (BasicBlock block : func.getBlocks()) {
-                for (Instruction inst : block.getInstructions()) {
-                    if (inst.getOpcode() != Opcode.NEW) continue;
-                    Value result = inst.getResult();
-                    if (result == null) continue;
-
-                    PointsToSet pts = aliasResult.getPointsTo(result);
-                    if (pts.getSites().isEmpty()) continue;
-
-                    boolean allStack = true;
-                    for (AllocationSite site : pts.getSites()) {
-                        if (escapeResult.getSiteStatus(site) != EscapeStatus.STACK) {
-                            allStack = false;
-                            break;
-                        }
-                    }
-                    if (!allStack) continue;
-
-                    if (loopBlocks.contains(block)) {
-                        // The alloca would be hoisted to the entry block
-                        // and shared by every iteration. Every iteration
-                        // would write into the same object, collapsing N
-                        // distinct allocations into one.
-                        continue;
-                    }
-
-                    if (isUsedAsObject(inst)) {
-                        inst.setStackAllocated(true);
-                    }
-                }
+    private static void compactHolds(Function func) {
+        if (func.getRcHolds() == 0) return;
+        Map<Integer, Integer> dense = new HashMap<>();
+        for (BasicBlock block : func.getBlocks()) {
+            for (Instruction inst : block.getInstructions()) {
+                int slot = inst.getRcHold();
+                if (slot < 0) continue;
+                inst.setRcHold(dense.computeIfAbsent(slot, unused -> dense.size()));
             }
-
-            // ------------------------------------------------------------------
-            // Second pass: scalar replacement for STACK objects that are
-            // never used as opaque references. These are the objects whose
-            // entire observable state is their fields, so the object can be
-            // removed and the fields turned into individual SSA values.
-            // ------------------------------------------------------------------
-            Set<AllocationSite> candidates = collectCandidates(func);
-            if (candidates.isEmpty()) return;
-
-            for (int blockIdx3 = 0; blockIdx3 < func.getBlocks().size(); blockIdx3++) { BasicBlock block = func.getBlocks().get(blockIdx3);
-                List<Instruction> instructions = block.getInstructions();
-                List<Instruction> newInstructions = new ArrayList<>();
-                List<? extends Instruction> jnLoop3 = instructions;
-                for (Instruction inst : jnLoop3) {
-                    if (processInstruction(inst, candidates, fieldValues, func)) {
-                        // Instruction was replaced or removed.
-                    } else {
-                        newInstructions.add(inst);
-                    }
-                }
-                block.getInstructions().clear();
-                block.getInstructions().addAll(newInstructions);
-            }
-
-            cleanup(func);
         }
+        func.setRcHolds(dense.size());
     }
 
-    /**
-     * Returns the set of basic blocks that belong to at least one natural
-     * loop in {@code func}.
-     *
-     * <p>Uses the standard "back edge + natural loop" construction:</p>
-     * <ol>
-     *   <li>An edge {@code pred -> header} is a back edge iff
-     *       {@code header} dominates {@code pred}. The dominance relation
-     *       comes from the same {@link DominatorTree} that the lifetime
-     *       analyser already uses.</li>
-     *   <li>The natural loop of that back edge is
-     *       {@code {header} ∪ {b : b can reach pred without going through header}}.
-     *       That set is computed by a backward BFS from {@code pred},
-     *       stopping at {@code header}.</li>
-     *   <li>The result is the union of the natural loops of every back
-     *       edge.</li>
-     * </ol>
-     *
-     * <p>Reducible and irreducible CFGs are both handled correctly: the
-     * natural-loop construction is defined for any CFG in which the
-     * dominator relation is well-defined, which is every CFG the JVM
-     * verifier accepts.</p>
-     */
-    static Set<BasicBlock> computeLoopBlocks(Function func) {
-        BasicBlock entry = func.getEntryBlock();
-        if (entry == null) return Set.of();
+    private static boolean terminatorUses(Terminator term, Value v) {
+        return (term instanceof ReturnTerminator r && r.getValue() == v)
+            || (term instanceof ThrowTerminator t && t.getException() == v)
+            || (term instanceof CondBranchTerminator b && b.getCondition() == v)
+            || (term instanceof LookupSwitchTerminator l && l.getKey() == v)
+            || (term instanceof TableSwitchTerminator s && s.getKey() == v);
+    }
 
-        DominatorTree dom = new DominatorTree(func);
-        Set<BasicBlock> loopBlocks = new HashSet<>();
-
-        for (BasicBlock header : func.getBlocks()) {
-            for (BasicBlock pred : header.getPredecessors()) {
-                if (!dom.dominates(header, pred)) continue;
-
-                // Back edge pred -> header. Natural loop = header plus
-                // every block that can reach pred without going through
-                // header.
-                Deque<BasicBlock> worklist = new ArrayDeque<>();
-                loopBlocks.add(header);
-                if (!loopBlocks.contains(pred)) {
-                    worklist.add(pred);
+    // Validate all aliases and indices before removing any array checks.
+    private boolean replaceLocalArrays(Function func) {
+        if (func.getTryCatchRanges() != null && !func.getTryCatchRanges().isEmpty()) return false;
+        boolean changed = false;
+        int stackBudget = 1024;
+        for (BasicBlock block : func.getBlocks()) {
+            if (block.getInstructions().stream().noneMatch(i -> i.getOpcode() == Opcode.NEW_ARRAY)) continue;
+            for (Instruction alloc : new ArrayList<>(block.getInstructions())) {
+                if (alloc.getOpcode() != Opcode.NEW_ARRAY || alloc.getResult() == null
+                        || alloc.isRcWeak() || alloc.isContainerOwnedArray()
+                        || alloc.getOperands().size() != 2
+                        || !(alloc.getOperands().getFirst() instanceof Constant size)
+                        || !(size.getValue() instanceof Integer length) || length < 0 || length > 64) continue;
+                Value array = alloc.getResult();
+                if (!array.getType().isArray()) continue;
+                Type elem = array.getType().getElementType();
+                if (!(alloc.getOperands().get(1) instanceof Constant component)) continue;
+                boolean objects = elem.isReference() && "java/lang/Object".equals(elem.getClassName())
+                        && "java/lang/Object".equals(component.getValue());
+                if (!objects && (alloc.isRcCyclic() || !elem.isPrimitive() || elem.isVoid()
+                        || !elem.toString().equals(component.getValue()))) continue;
+                List<Instruction> uses = new ArrayList<>();
+                Set<Value> aliases = new HashSet<>();
+                if (!localUses(func, block, alloc, uses, aliases, "__destruct_array_")) continue;
+                if ((!objects && elem != Type.INT && elem != Type.LONG && elem != Type.FLOAT && elem != Type.DOUBLE)
+                        || !arrayUses(length, elem, uses, aliases)) {
+                    if (objects) continue;
+                    // No alias leaves this block, so each execution may reinitialize the same buffer.
+                    int bytes = 32 + length * Long.BYTES;
+                    if (bytes > stackBudget || !primitiveBufferUses(uses, elem)) continue;
+                    stackBudget -= bytes;
+                    alloc.setStackAllocated(true);
+                    alloc.setRcManagedArray(false);
+                    alloc.setRcHold(-1);
+                    for (Instruction use : uses) {
+                        if (use.getOpcode() == Opcode.STATIC_CALL) block.getInstructions().remove(use);
+                        else if (use.getOpcode() == Opcode.STORE || use.getOpcode() == Opcode.LOAD) use.setRcHold(-1);
+                    }
+                    changed = true;
+                    continue;
                 }
-                while (!worklist.isEmpty()) {
-                    BasicBlock cur = worklist.poll();
-                    if (!loopBlocks.add(cur)) continue;
-                    for (BasicBlock p : cur.getPredecessors()) {
-                        if (p != header && !loopBlocks.contains(p)) {
-                            worklist.add(p);
+                Value[] slots = new Value[length];
+                Object zero = 0;
+                if (elem == Type.LONG) zero = 0L;
+                if (elem == Type.FLOAT) zero = 0f;
+                if (elem == Type.DOUBLE) zero = 0d;
+                java.util.Arrays.fill(slots, objects ? new Constant(Type.NULL, null) : new Constant(elem, zero));
+                for (Instruction use : uses) {
+                    if (use.getOpcode() == Opcode.STATIC_CALL || use.getOpcode() == Opcode.STORE
+                            || use.getOpcode() == Opcode.LOAD) continue;
+                    if (use.getOpcode() == Opcode.ARRAYLENGTH) {
+                        replaceUses(func, use.getResult(), size);
+                        continue;
+                    }
+                    int idx = (Integer)((Constant)use.getOperands().get(1)).getValue();
+                    if (use.getOpcode() == Opcode.ASTORE) slots[idx] = use.getOperands().get(2);
+                    else if (objects) {
+                        // Keep the declared SSA type. Each replacement is null or a caller-owned parameter.
+                        use.setOpcode(Opcode.CAST);
+                        use.getOperands().clear();
+                        use.addOperand(slots[idx]);
+                        use.setRcHold(-1);
+                    } else replaceUses(func, use.getResult(), slots[idx]);
+                }
+                if (objects) uses.removeIf(i -> i.getOpcode() == Opcode.CAST);
+                block.getInstructions().removeAll(uses);
+                block.getInstructions().remove(alloc);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static boolean primitiveBufferUses(List<Instruction> uses, Type elem) {
+        for (Instruction use : uses) {
+            List<Value> ops = use.getOperands();
+            switch (use.getOpcode()) {
+                case LOAD, STORE, STATIC_CALL -> { }
+                case ARRAYLENGTH -> { if (ops.size() != 1) return false; }
+                case ALOAD, ASTORE -> {
+                    if (ops.size() != (use.getOpcode() == Opcode.ALOAD ? 2 : 3)
+                            || !ops.getFirst().getType().isArray()
+                            || ops.getFirst().getType().getElementType() != elem
+                            || !ops.get(1).getType().isPrimitive()) return false;
+                    Value value = ops.size() == 2 ? use.getResult() : ops.get(2);
+                    if (value == null || !value.getType().isPrimitive()) return false;
+                }
+                default -> { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static boolean arrayUses(int length, Type elem, List<Instruction> uses, Set<Value> aliases) {
+        for (Instruction i : uses) {
+            if (i.getOpcode() == Opcode.STATIC_CALL || i.getOpcode() == Opcode.STORE
+                    || i.getOpcode() == Opcode.LOAD) continue;
+            List<Value> ops = i.getOperands();
+            if (i.getOpcode() == Opcode.ARRAYLENGTH) {
+                if (i.getResult() == null || ops.size() != 1) return false;
+            } else {
+                if (ops.size() < 2 || !(ops.get(1) instanceof Constant index)
+                        || !(index.getValue() instanceof Integer n) || n < 0 || n >= length) return false;
+                if (i.getOpcode() == Opcode.ALOAD) {
+                    if (ops.size() != 2 || i.getResult() == null || !elem.equals(i.getResult().getType())) return false;
+                } else if (i.getOpcode() != Opcode.ASTORE || ops.size() != 3 || aliases.contains(ops.get(2))
+                        || i.getResult() != null) return false;
+                else if (elem.isReference()) {
+                    Value stored = ops.get(2);
+                    if (!(stored instanceof Constant && stored.getType().isNull())
+                            && !(stored instanceof Parameter && (stored.getType().isReference()
+                            || stored.getType().isArray()))) return false;
+                } else if (ops.get(2).getType() != elem) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean localUses(Function f, BasicBlock owner, Instruction alloc,
+                                     List<Instruction> uses, Set<Value> aliases, String destructor) {
+        // Follow copies through JVM local slots only when all accesses to a
+        // slot belong to this block and it has a single defining store.
+        Set<Integer> locals = new HashSet<>(), touched = new HashSet<>();
+        for (Instruction i : owner.getInstructions()) {
+            if (i == alloc) {
+                aliases.add(i.getResult());
+                continue;
+            }
+            List<Value> ops = i.getOperands();
+            int slot = i.getLocalIndex();
+            boolean fresh = slot >= 0 && touched.add(slot);
+            if (slot >= 0 && locals.contains(slot)) {
+                if (i.getOpcode() != Opcode.LOAD || !ops.isEmpty() || i.getResult() == null
+                        || i.isRcWeak() || i.isRcStore()) return false;
+                aliases.add(i.getResult());
+                uses.add(i);
+                continue;
+            }
+            if (aliases.isEmpty() || java.util.Collections.disjoint(ops, aliases)) continue;
+            if (i.isRcWeak() || (i.isRcStore() && !(alloc.getOpcode() == Opcode.NEW_ARRAY
+                    && i.getOpcode() == Opcode.ASTORE && alloc.getResult().getType().getElementType().isReference()))) return false;
+            if (i.getOpcode() == Opcode.STORE) {
+                if (!fresh || ops.size() != 1) return false;
+                locals.add(slot);
+                if (i.getResult() != null) aliases.add(i.getResult());
+            } else if (i.getOpcode() == Opcode.STATIC_CALL) {
+                String target = extractCalleeName(i);
+                if (target == null || !target.startsWith(destructor)
+                        || ops.size() != 2 || !aliases.contains(ops.get(1)) || i.getResult() != null) return false;
+            } else {
+                if (!aliases.contains(ops.getFirst())) return false;
+                for (int j = 1; j < ops.size(); j++) if (aliases.contains(ops.get(j))) return false;
+            }
+            uses.add(i);
+        }
+        for (BasicBlock block : f.getBlocks()) {
+            for (Value alias : aliases) if (terminatorUses(block.getTerminator(), alias)) return false;
+            for (Instruction i : block.getInstructions()) {
+                // A loop-header phi can refer to an allocation later in the same block.
+                if (block == owner && i == alloc) break;
+                if (locals.contains(i.getLocalIndex()) || !java.util.Collections.disjoint(i.getOperands(), aliases))
+                    return false;
+            }
+        }
+        return !aliases.isEmpty();
+    }
+
+    private boolean replaceIn(Function func) {
+        boolean changed = false;
+        Set<BasicBlock> loopBlocks = computeLoopBlocks(func);
+        for (BasicBlock block : func.getBlocks()) {
+            List<Instruction> allocations = null;
+            for (Instruction inst : block.getInstructions()) {
+                if (inst.getOpcode() != Opcode.NEW || inst.getResult() == null) continue;
+                PointsToSet pts = aliasResult.getPointsTo(inst.getResult());
+                if (pts.isEmpty() || pts.containsUnknown()) continue;
+                boolean local = true;
+                for (AllocationSite site : pts.getSites()) {
+                    if (escapeResult.getSiteStatus(site) != EscapeStatus.STACK) {
+                        local = false;
+                        break;
+                    }
+                }
+                if (!local) continue;
+                if (isUsedAsObject(inst)) {
+                    if (!loopBlocks.contains(block) && !inst.isRcCyclic() && !inst.isRcWeak()
+                            && inst.getOperands().size() == 1) {
+                        inst.setStackAllocated(true);
+                        // The frame's stack cleanup list already owns this allocation.
+                        if (inst.getRcHold() >= 0) {
+                            inst.setRcHold(-1);
+                            changed = true;
                         }
                     }
+                } else if (pts.size() == 1 && !inst.isRcWeak() && !inst.isRcCyclic()
+                        && (func.getTryCatchRanges() == null || func.getTryCatchRanges().isEmpty())) {
+                    if (allocations == null) allocations = new ArrayList<>();
+                    allocations.add(inst);
+                }
+            }
+            if (allocations != null) {
+                for (Instruction alloc : allocations) changed |= replaceObject(func, block, alloc);
+            }
+        }
+        cleanup(func);
+        return changed;
+    }
+
+    // Inspect the final use chain after destructor lowering and phi copies have been inserted.
+    public static void planFrameAllocations(Module module, Scheduler scheduler) {
+        record Counts(int iterators, int lists, int arrays) {}
+        Counts empty = new Counts(0, 0, 0);
+        List<Counts> counts = LlvmUtil.parallelMapOrdered(module.getFunctions(), scheduler, f -> {
+            if (f.getEntryBlock() == null || f.getRcHolds() == 0
+                    || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return empty;
+            Set<BasicBlock> loops = null;
+            int count = 0, lists = 0, arrays = 0;
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if ((inst.getRcHold() < 0 && !inst.isStackAllocated()) || inst.getResult() == null) continue;
+                    boolean array = inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray()
+                            && !inst.isContainerOwnedArray() && inst.getOperands().size() == 2
+                            && inst.getOperands().get(1) instanceof Constant component
+                            && "java/lang/Object".equals(component.getValue());
+                    boolean list = inst.getOpcode() == Opcode.NEW && inst.getOperands().size() == 1
+                            && inst.getOperands().getFirst() instanceof Constant owner
+                            && "java/util/ArrayList".equals(owner.getValue());
+                    if (array || list) {
+                        // NEW's weak-target flag includes UNKNOWN from unrelated Reference stores.
+                        // Prove every alias locally instead: no approved use publishes a weak reference.
+                        if (loops == null) loops = computeLoopBlocks(f);
+                        if (!loops.contains(block) && localUsesOnly(f, inst)) {
+                            inst.setStackAllocated(true);
+                            inst.setPrivateList(list);
+                            inst.setRcCyclic(false);
+                            inst.setRcHold(-1);
+                            if (array) arrays++; else lists++;
+                        }
+                        continue;
+                    }
+                    if (inst.getRcHold() < 0 || (inst.getOpcode() != Opcode.INTERFACE_CALL && inst.getOpcode() != Opcode.VIRTUAL_CALL)
+                            || inst.isPolymorphicSignature()
+                            || inst.getOperands().size() != 2 || inst.getExactCallee() != null) continue;
+                    String name = extractCalleeName(inst);
+                    if (name == null || !name.endsWith(".iterator()Ljava/util/Iterator;")) continue;
+                    if (loops == null) loops = computeLoopBlocks(f);
+                    if (loops.contains(block) || !localUsesOnly(f, inst)) continue;
+                    inst.setLocalIterator(true);
+                    count++;
+                }
+            }
+            return new Counts(count, lists, arrays);
+        });
+        System.out.println("Frame sites: iterators=" + counts.stream().mapToInt(Counts::iterators).sum()
+                + " lists=" + counts.stream().mapToInt(Counts::lists).sum()
+                + " arrays=" + counts.stream().mapToInt(Counts::arrays).sum());
+    }
+
+    // Exact ArrayList receivers only. Iterators, views, callbacks and exported buffers can outlive the frame.
+    private static boolean privateListCall(Instruction use) {
+        String name = extractCalleeName(use);
+        if (name == null || use.isPolymorphicSignature()) return false;
+        if (use.getOpcode() == Opcode.SPECIAL_CALL)
+            return name.equals("java/util/ArrayList.<init>()V") || name.equals("java/util/ArrayList.<init>(I)V")
+                    || name.equals("java/util/ArrayList.<init>(Ljava/util/Collection;)V");
+        if (use.getOpcode() != Opcode.VIRTUAL_CALL && use.getOpcode() != Opcode.INTERFACE_CALL) return false;
+        if (!name.startsWith("java/util/ArrayList.") && !name.startsWith("java/util/List.")
+                && !name.startsWith("java/util/Collection.")) return false;
+        return switch (name.substring(name.indexOf('.') + 1)) {
+            case "size()I", "isEmpty()Z", "clear()V", "get(I)Ljava/lang/Object;",
+                 "set(ILjava/lang/Object;)Ljava/lang/Object;", "add(Ljava/lang/Object;)Z",
+                 "add(ILjava/lang/Object;)V", "remove(I)Ljava/lang/Object;", "toArray()[Ljava/lang/Object;",
+                 "toArray([Ljava/lang/Object;)[Ljava/lang/Object;", "addAll(Ljava/util/Collection;)Z",
+                 "addAll(ILjava/util/Collection;)Z", "ensureCapacity(I)V", "trimToSize()V" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean localUsesOnly(Function f, Instruction factory) {
+        Set<Value> aliases = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        aliases.add(factory.getResult());
+        Set<Integer> slots = new HashSet<>();
+        boolean changed;
+        do {
+            changed = false;
+            for (BasicBlock b : f.getBlocks()) for (Instruction i : b.getInstructions()) {
+                if ((i.getOpcode() == Opcode.CAST || i.getOpcode() == Opcode.CHECKCAST)
+                        && !i.getOperands().isEmpty() && aliases.contains(i.getOperands().getFirst())
+                        && i.getResult() != null && (i.getResult().getType().isReference() || i.getResult().getType().isArray())) {
+                    changed |= aliases.add(i.getResult());
+                } else if (i.getOpcode() == Opcode.STORE && i.getOperands().size() == 1
+                        && aliases.contains(i.getOperands().getFirst())) {
+                    if (i.getLocalIndex() < 0) return false;
+                    changed |= slots.add(i.getLocalIndex());
+                    if (i.getResult() != null) changed |= aliases.add(i.getResult());
+                } else if (i.getOpcode() == Opcode.LOAD && slots.contains(i.getLocalIndex())
+                        && i.getResult() != null) changed |= aliases.add(i.getResult());
+            }
+        } while (changed);
+        List<Instruction> calls = new ArrayList<>();
+        for (BasicBlock b : f.getBlocks()) {
+            for (Value alias : aliases) if (terminatorUses(b.getTerminator(), alias)) return false;
+            for (Instruction use : b.getInstructions()) {
+                if (java.util.Collections.disjoint(use.getOperands(), aliases)) continue;
+                if ((use.getOpcode() == Opcode.CAST || use.getOpcode() == Opcode.CHECKCAST)
+                        && aliases.contains(use.getResult())) continue;
+                if (use.getOpcode() == Opcode.EQ || use.getOpcode() == Opcode.NE || use.getOpcode() == Opcode.INSTANCEOF) continue;
+                if (use.getOpcode() == Opcode.STORE && use.getOperands().size() == 1) continue;
+                if (use.getOpcode() == Opcode.STATIC_CALL && use.getOperands().size() == 2
+                        && aliases.contains(use.getOperands().get(1))) {
+                    String helper = extractCalleeName(use);
+                    if ("__jnative_free_container".equals(helper) || "__jnative_borrow_enter".equals(helper)
+                            || "__jnative_rc_drop".equals(helper) || "__jnative_rc_temp_dead".equals(helper)) continue;
+                }
+                if (factory.getOpcode() == Opcode.NEW || factory.getOpcode() == Opcode.NEW_ARRAY) {
+                    List<Value> args = use.getOperands();
+                    if (factory.getOpcode() == Opcode.NEW_ARRAY && use.getOpcode() == Opcode.STATIC_CALL
+                            && args.size() == 6 && "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V"
+                            .equals(extractCalleeName(use)) && (aliases.contains(args.get(1)) || aliases.contains(args.get(3)))) {
+                        calls.add(use);
+                        continue;
+                    }
+                    if (!aliases.contains(args.getFirst())
+                            || !java.util.Collections.disjoint(args.subList(1, args.size()), aliases)) return false;
+                    if (factory.getOpcode() == Opcode.NEW) {
+                        if (!privateListCall(use)) return false;
+                    } else if (use.getOpcode() != Opcode.ALOAD && use.getOpcode() != Opcode.ARRAYLENGTH
+                            && !(use.getOpcode() == Opcode.ASTORE && use.isRcStore())) return false;
+                    calls.add(use);
+                    continue;
+                }
+                if (use.getOpcode() != Opcode.INTERFACE_CALL || use.isPolymorphicSignature()
+                        || use.getOperands().size() != 2 || !aliases.contains(use.getOperands().getFirst())) return false;
+                String method = extractCalleeName(use);
+                if (!"java/util/Iterator.hasNext()Z".equals(method)
+                        && !"java/util/Iterator.next()Ljava/lang/Object;".equals(method)) return false;
+                calls.add(use);
+            }
+        }
+        if (factory.getOpcode() != Opcode.NEW && factory.getOpcode() != Opcode.NEW_ARRAY)
+            for (Instruction use : calls) use.setReceiverHint("java/util/ArrayList$Itr");
+        return !calls.isEmpty();
+    }
+
+    // Include multi-entry cycles and exceptional edges. No recursive DFS on generated methods.
+    static Set<BasicBlock> computeLoopBlocks(Function func) {
+        if (func.getBlocks().size() == 1) {
+            BasicBlock only = func.getBlocks().getFirst();
+            return only.getSuccessors().contains(only) ? Set.of(only) : Set.of();
+        }
+        Set<BasicBlock> seen = new HashSet<>(), loops = new HashSet<>();
+        Deque<BasicBlock> work = new ArrayDeque<>(), order = new ArrayDeque<>();
+        Deque<java.util.Iterator<BasicBlock>> edges = new ArrayDeque<>();
+        Map<BasicBlock, List<BasicBlock>> reverse = new HashMap<>();
+        for (BasicBlock start : func.getBlocks()) {
+            if (!seen.add(start)) continue;
+            work.push(start);
+            edges.push(start.getSuccessors().iterator());
+            while (!work.isEmpty()) {
+                if (!edges.peek().hasNext()) {
+                    order.push(work.pop());
+                    edges.pop();
+                    continue;
+                }
+                BasicBlock next = edges.peek().next();
+                if (next == work.peek()) loops.add(next);
+                reverse.computeIfAbsent(next, k -> new ArrayList<>()).add(work.peek());
+                if (seen.add(next)) {
+                    work.push(next);
+                    edges.push(next.getSuccessors().iterator());
                 }
             }
         }
-        return loopBlocks;
+        for (BasicBlock root : order) {
+            if (!seen.remove(root)) continue;
+            work.push(root);
+            while (!work.isEmpty()) {
+                for (BasicBlock pred : reverse.getOrDefault(work.pop(), List.of())) {
+                    if (!seen.remove(pred)) continue;
+                    loops.add(root);
+                    loops.add(pred);
+                    work.push(pred);
+                }
+            }
+        }
+        return loops;
     }
 
     private boolean isUsedAsObject(Instruction newInst) {
@@ -276,105 +556,38 @@ public class ScalarReplacer {
         return false;
     }
 
-    private Set<AllocationSite> collectCandidates(Function func) {
-        Set<AllocationSite> candidates = new HashSet<>();
-        for (BasicBlock block : func.getBlocks()) {
-            for (Instruction inst : block.getInstructions()) {
-                Opcode op = inst.getOpcode();
-
-                if (op == Opcode.NEW_ARRAY || op == Opcode.MULTI_NEW_ARRAY) {
-                    continue;
-                }
-                if (op != Opcode.NEW) {
-                    continue;
-                }
-
-                Value result = inst.getResult();
-                if (result == null) continue;
-
-                PointsToSet pts = aliasResult.getPointsTo(result);
-                for (AllocationSite site : pts.getSites()) {
-                    EscapeStatus status = escapeResult.getSiteStatus(site);
-                    if (status == EscapeStatus.STACK && !isUsedAsObject(inst)) {
-                        candidates.add(site);
-                    }
-                }
+    // A site may have several SSA aliases or reach a join. Only eliminate a
+    // concrete allocation when its entire use chain is known, in program order.
+    private boolean replaceObject(Function func, BasicBlock owner, Instruction alloc) {
+        Map<String, Type> types = new HashMap<>();
+        List<Instruction> uses = new ArrayList<>();
+        if (!localUses(func, owner, alloc, uses, new HashSet<>(), "__destruct_")) return false;
+        for (Instruction inst : uses) {
+            if (inst.getOpcode() == Opcode.STATIC_CALL || inst.getOpcode() == Opcode.STORE
+                    || inst.getOpcode() == Opcode.LOAD) continue;
+            List<Value> ops = inst.getOperands();
+            if (ops.size() < 2) return false;
+            String field = extractFieldName(inst);
+            if (field == null || field.indexOf('.') < 1) return false;
+            if (inst.getOpcode() == Opcode.PUT_FIELD && ops.size() == 3 && inst.getResult() == null) {
+                Type type = ops.get(2).getType();
+                if (!type.isPrimitive() || type.isVoid()) return false;
+                Type previous = types.put(field, type);
+                if (previous != null && previous != type) return false;
+            } else if (inst.getOpcode() == Opcode.GET_FIELD && ops.size() == 2 && inst.getResult() != null) {
+                if (types.get(field) != inst.getResult().getType()) return false;
+            } else return false;
+        }
+        Map<String, Value> fields = new HashMap<>();
+        for (Instruction inst : uses) {
+            if (inst.getOpcode() == Opcode.PUT_FIELD) {
+                fields.put(extractFieldName(inst), inst.getOperands().get(2));
+            } else if (inst.getOpcode() == Opcode.GET_FIELD) {
+                replaceUses(func, inst.getResult(), fields.get(extractFieldName(inst)));
             }
         }
-        return candidates;
-    }
-
-    private boolean processInstruction(Instruction inst,
-                                       Set<AllocationSite> candidates,
-                                       Map<AllocationSite, Map<String, Value>> fieldValues,
-                                       Function owner) {
-        Opcode op = inst.getOpcode();
-
-        if (op == Opcode.NEW) {
-            Value result = inst.getResult();
-            if (result == null) return false;
-            PointsToSet pts = aliasResult.getPointsTo(result);
-            for (AllocationSite site : pts.getSites()) {
-                if (candidates.contains(site)) {
-                    // Initialize the field map for this site
-                    fieldValues.put(site, new HashMap<>());
-                    // Remove the instruction (replace with NOP)
-                    inst.setOpcode(Opcode.NOP);
-                    inst.getOperands().clear();
-                    inst.setResult(null);
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if (op == Opcode.NEW_ARRAY || op == Opcode.MULTI_NEW_ARRAY) {
-            return false;
-        }
-
-        if (op == Opcode.GET_FIELD) {
-            if (inst.getOperands().size() >= 2) {
-                Value base = inst.getOperands().getFirst();
-                String fieldName = extractFieldName(inst);
-                PointsToSet pts = aliasResult.getPointsTo(base);
-                for (AllocationSite site : pts.getSites()) {
-                    if (candidates.contains(site)) {
-                        Map<String, Value> fieldMap = fieldValues.get(site);
-                        if (fieldMap != null && fieldMap.containsKey(fieldName)) {
-                            // Replace the result of GET_FIELD with the value stored for the field
-                            Value replacement = fieldMap.get(fieldName);
-                            // Replace all uses of the result
-                            replaceUses(owner, inst.getResult(), replacement);
-                            inst.setOpcode(Opcode.NOP);
-                            inst.getOperands().clear();
-                            inst.setResult(null);
-                            return true;
-                        }
-                    }
-                }
-            }
-        } else if (op == Opcode.PUT_FIELD) {
-            if (inst.getOperands().size() >= 3) {
-                Value base = inst.getOperands().get(0);
-                Value rhs = inst.getOperands().get(2);
-                String fieldName = extractFieldName(inst);
-                PointsToSet pts = aliasResult.getPointsTo(base);
-                for (AllocationSite site : pts.getSites()) {
-                    if (candidates.contains(site)) {
-                        Map<String, Value> fieldMap = fieldValues.get(site);
-                        if (fieldMap != null) {
-                            fieldMap.put(fieldName, rhs);
-                            inst.setOpcode(Opcode.NOP);
-                            inst.getOperands().clear();
-                            inst.setResult(null);
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        // Leave other instructions untouched
-        return false;
+        owner.getInstructions().removeAll(uses);
+        return owner.getInstructions().remove(alloc);
     }
 
     private void replaceUses(Function func, Value oldVal, Value newVal) {
