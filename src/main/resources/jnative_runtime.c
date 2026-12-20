@@ -559,6 +559,7 @@ typedef struct {
     uintptr_t   cur;
     uintptr_t   end;
     uint32_t    buckets[JN_OBJ_BUCKETS];
+    uint32_t    publishing;
     jn_mutex_t  lock;
 } __attribute__((aligned(64))) JnObjClass;
 
@@ -577,6 +578,10 @@ static uintptr_t   jn_heap_bump;
 static uintptr_t   jn_heap_committed;
 static uintptr_t   jn_large_lo;
 static uint8_t*    jn_chunk_cls;
+static uint32_t*   jn_chunk_free;
+static uintptr_t*  jn_free_chunks;
+static size_t      jn_free_chunks_n;
+static size_t      jn_free_chunks_cap;
 static JnLargeRun* jn_large_runs;
 static size_t      jn_large_runs_n;
 static size_t      jn_large_runs_cap;
@@ -744,6 +749,8 @@ static __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
             size_t chunks = size / JN_HEAP_CHUNK;
             jn_chunk_cls = (uint8_t*)calloc(chunks, 1);
             if (jn_chunk_cls == NULL) break;
+            jn_chunk_free = (uint32_t*)calloc(chunks, sizeof(uint32_t));
+            if (jn_chunk_free == NULL) break;
             size_t block_bytes = (size_t)(size >> JN_OBJ_BLOCK_SHIFT) * sizeof(JnObjBlock);
             jn_obj_blocks = (JnObjBlock*)jn_vm_reserve(block_bytes);
             if (jn_obj_blocks == NULL) break;
@@ -774,6 +781,7 @@ static __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
 static int jn_extend_heap_tables(size_t offset, size_t bytes);
 
 static uintptr_t jn_heap_chunk_locked(void) {
+    if (jn_free_chunks_n > 0) return jn_free_chunks[--jn_free_chunks_n];
     if (jn_heap_bump + JN_HEAP_CHUNK > jn_large_lo) return 0;
     while (jn_heap_bump + JN_HEAP_CHUNK > jn_heap_committed) {
         uintptr_t step = JN_HEAP_COMMIT;
@@ -1147,6 +1155,7 @@ static JnObjFree* jn_obj_take_blocks(JnObjClass* k, size_t sz, size_t want, size
             else jn_obj_set_next(tail, b->head, sz);
             tail = b->tail;
             n += b->n;
+            jn_chunk_free[(i << JN_OBJ_BLOCK_SHIFT) / JN_HEAP_CHUNK] -= b->n;
             b->head = NULL;
             b->tail = NULL;
             b->n = 0;
@@ -1454,6 +1463,42 @@ static int jn_obj_addr_cmp(const void* a, const void* b) {
     return x < y ? -1 : x > y;
 }
 
+static void jn_obj_release_chunk(JnObjClass* k, uintptr_t chunk, size_t sz) {
+    size_t ci = (chunk - jn_obj_lo) / JN_HEAP_CHUNK;
+    if (jn_chunk_free[ci] != JN_HEAP_CHUNK / sz || k->end == chunk + JN_HEAP_CHUNK) return;
+    size_t first = (chunk - jn_obj_lo) >> JN_OBJ_BLOCK_SHIFT;
+    for (size_t b = first; b < first + JN_HEAP_CHUNK / JN_OBJ_BLOCK; b++) {
+        jn_obj_block_unlink(k, b);
+        jn_obj_blocks[b].head = NULL;
+        jn_obj_blocks[b].tail = NULL;
+        jn_obj_blocks[b].n = 0;
+    }
+    jn_chunk_free[ci] = 0;
+    size_t pg0 = (chunk - jn_obj_lo) / JN_HEAP_PAGE;
+    size_t pages = JN_HEAP_CHUNK / JN_HEAP_PAGE;
+    if (jn_pages_on) for (size_t pg = pg0; pg < pg0 + pages; pg++) jn_page_add(pg, 1);
+    __atomic_store_n(&jn_chunk_cls[ci], (uint8_t)0, __ATOMIC_RELEASE);
+    if (jn_pages_on) {
+        for (size_t pg = pg0; pg < pg0 + pages; pg++) {
+            __atomic_sub_fetch(&jn_page_live[pg], 1, __ATOMIC_SEQ_CST);
+        }
+    }
+    jn_mutex_lock(&jn_heap_lock);
+    if (jn_free_chunks_n == jn_free_chunks_cap) {
+        size_t cap = jn_free_chunks_cap ? jn_free_chunks_cap * 2 : 64;
+        uintptr_t* grown = (uintptr_t*)realloc(jn_free_chunks, cap * sizeof(uintptr_t));
+        if (grown == NULL) {
+            jn_mutex_unlock(&jn_heap_lock);
+            __atomic_store_n(&jn_chunk_cls[ci], (uint8_t)0, __ATOMIC_RELEASE);
+            return;
+        }
+        jn_free_chunks = grown;
+        jn_free_chunks_cap = cap;
+    }
+    jn_free_chunks[jn_free_chunks_n++] = chunk;
+    jn_mutex_unlock(&jn_heap_lock);
+}
+
 static void jn_obj_publish(unsigned c, size_t count) {
     JnObjFree* cells[JN_OBJ_FREE_BATCH];
     JnObjFree* p = jn_obj_local[c];
@@ -1475,6 +1520,7 @@ static void jn_obj_publish(unsigned c, size_t count) {
     }
     JnObjClass* k = &jn_obj_cls[c];
     jn_mutex_lock(&k->lock);
+    k->publishing++;
     size_t i = 0;
     while (i < n) {
         size_t blk = jn_obj_block_of((uintptr_t)cells[i]);
@@ -1488,27 +1534,41 @@ static void jn_obj_publish(unsigned c, size_t count) {
         }
         b->head = cells[i];
         b->n += (uint32_t)(j - i);
+        jn_chunk_free[(blk << JN_OBJ_BLOCK_SHIFT) / JN_HEAP_CHUNK] += (uint32_t)(j - i);
         jn_obj_block_link(k, blk, sz);
         i = j;
     }
     jn_mutex_unlock(&k->lock);
-    if (!jn_pages_on) return;
-    size_t cur = SIZE_MAX;
-    uint32_t dec = 0;
-    for (size_t q = 0; q < n; q++) {
-        uintptr_t a = (uintptr_t)cells[q];
-        size_t first = (a - jn_obj_lo) / JN_HEAP_PAGE;
-        size_t last = (a + sz - 1 - jn_obj_lo) / JN_HEAP_PAGE;
-        for (size_t pg = first; pg <= last; pg++) {
-            if (pg != cur) {
-                if (dec) __atomic_sub_fetch(&jn_page_live[cur], (uint16_t)dec, __ATOMIC_SEQ_CST);
-                cur = pg;
-                dec = 0;
+    if (jn_pages_on) {
+        size_t cur = SIZE_MAX;
+        uint32_t dec = 0;
+        for (size_t q = 0; q < n; q++) {
+            uintptr_t a = (uintptr_t)cells[q];
+            size_t first = (a - jn_obj_lo) / JN_HEAP_PAGE;
+            size_t last = (a + sz - 1 - jn_obj_lo) / JN_HEAP_PAGE;
+            for (size_t pg = first; pg <= last; pg++) {
+                if (pg != cur) {
+                    if (dec) __atomic_sub_fetch(&jn_page_live[cur], (uint16_t)dec, __ATOMIC_SEQ_CST);
+                    cur = pg;
+                    dec = 0;
+                }
+                dec++;
             }
-            dec++;
+        }
+        if (dec) __atomic_sub_fetch(&jn_page_live[cur], (uint16_t)dec, __ATOMIC_SEQ_CST);
+    }
+    jn_mutex_lock(&k->lock);
+    k->publishing--;
+    if (k->publishing == 0) {
+        uintptr_t prev = 0;
+        for (size_t q = 0; q < n; q++) {
+            uintptr_t chunk = (uintptr_t)cells[q] & ~(JN_HEAP_CHUNK - 1);
+            if (chunk == prev) continue;
+            prev = chunk;
+            jn_obj_release_chunk(k, chunk, sz);
         }
     }
-    if (dec) __atomic_sub_fetch(&jn_page_live[cur], (uint16_t)dec, __ATOMIC_SEQ_CST);
+    jn_mutex_unlock(&k->lock);
 }
 
 #define JN_CHECK_QUARANTINE ((size_t)1 << 18)
