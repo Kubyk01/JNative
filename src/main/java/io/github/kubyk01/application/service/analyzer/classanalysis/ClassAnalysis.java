@@ -102,6 +102,12 @@ public class ClassAnalysis {
             loaded = new ArrayList<>(candidates);
         }
         loaded.forEach(this::register);
+        if (reachability != null) {
+            ReflectInfo targets = reachability.getReflectInfo();
+            reflectInfo.getTargetedFields().addAll(targets.getTargetedFields());
+            reflectInfo.getTargetedMethods().addAll(targets.getTargetedMethods());
+            reflectInfo.setTargetsKnown(true);
+        }
 
         List<? extends String> jnLoop1 = loaded;
         for (String name : jnLoop1) {

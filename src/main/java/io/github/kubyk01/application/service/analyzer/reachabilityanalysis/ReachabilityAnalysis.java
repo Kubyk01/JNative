@@ -347,6 +347,7 @@ public class ReachabilityAnalysis {
                         MethodReference ref = new MethodReference(
                             className, m.getName(), m.getDescriptor());
                         info.addMethod(ref);
+                        reflectInfo.getTargetedMethods().add(className + "." + ref.getName());
                         addMethod(ref, true);
                     }
                 }
@@ -363,6 +364,7 @@ public class ReachabilityAnalysis {
                             MethodReference ref = new MethodReference(
                                 className, m.getName(), m.getDescriptor());
                             info.addMethod(ref);
+                            reflectInfo.getTargetedMethods().add(className + "." + ref.getName());
                             addMethod(ref, true);
                         }
                     }
@@ -389,6 +391,7 @@ public class ReachabilityAnalysis {
                         MethodReference ref = new MethodReference(
                             className, "<init>", m.getDescriptor());
                         info.addConstructor(ref);
+                        reflectInfo.getTargetedMethods().add(className + ".<init>");
                         addMethod(ref, true);
                     }
                 }
@@ -401,6 +404,7 @@ public class ReachabilityAnalysis {
                             MethodReference ref = new MethodReference(
                                 className, "<init>", m.getDescriptor());
                             info.addConstructor(ref);
+                            reflectInfo.getTargetedMethods().add(className + ".<init>");
                             addMethod(ref, true);
                         }
                     }

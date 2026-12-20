@@ -135,7 +135,7 @@ final class RefCountPlanner {
         erasedArrayOwners.or(captured);
         freed.andNot(captured);
         Set<String> uncovered = leakingClasses(freed, n);
-        Set<String> leaking = uncovered.isEmpty() ? uncovered : ownObjectFields(freed, returned, uncovered, n);
+        Set<String> leaking = uncovered.isEmpty() ? uncovered : ownObjectFields(freed, uncovered, n);
         // Generated proxy constructors are called by reflection without a bytecode NEW.
         Set<String> proxies = new HashSet<>();
         for (String cls : resolver.getAllClasses()) {
@@ -255,7 +255,7 @@ final class RefCountPlanner {
         return leaking;
     }
 
-    private Set<String> ownObjectFields(BitSet freed, BitSet returned, Set<String> leaking, int n) {
+    private Set<String> ownObjectFields(BitSet freed, Set<String> leaking, int n) {
         long started = System.nanoTime();
         Set<String> excluded = new HashSet<>(indirectlyWrittenFields(false));
         if (reflectInfo != null) {
@@ -267,8 +267,8 @@ final class RefCountPlanner {
         FieldWriteSummary refWrites = FieldWriteSummary.buildReferenceStores(module, resolver,
             inst -> fieldKey(extractFieldName(inst)), scheduler);
         OwnedObjectFields fields = new OwnedObjectFields(module, resolver, alias, escape, lifetime,
-            this::fieldKey, this::countableClass, refWrites, scheduler);
-        Set<String> owned = fields.candidates(excluded, freed, returned, captured, weakTargets);
+            this::fieldKey, this::countableClass, refWrites, reflectInfo, scheduler);
+        Set<String> owned = fields.candidates(excluded, freed, captured, weakTargets);
         int candidates = owned.size();
         Set<String> counted = leaking;
         while (!owned.isEmpty()) {

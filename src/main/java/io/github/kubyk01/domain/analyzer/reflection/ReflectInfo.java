@@ -4,6 +4,7 @@ import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldReference;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import lombok.Getter;
+import lombok.Setter;
 
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -15,6 +16,9 @@ import java.util.function.BiFunction;
 public class ReflectInfo {
     private final Map<String, ReflectClassInfo> classInfoMap = new ConcurrentHashMap<>();
     private final Set<String> targetedFields = ConcurrentHashMap.newKeySet();
+    private final Set<String> targetedMethods = ConcurrentHashMap.newKeySet();
+    @Setter
+    private volatile boolean targetsKnown;
 
     public ReflectClassInfo getOrCreateClassInfo(String className) {
         return classInfoMap.computeIfAbsent(className, ReflectClassInfo::new);
@@ -22,6 +26,7 @@ public class ReflectInfo {
 
     public void addMethod(String className, MethodReference method) {
         getOrCreateClassInfo(className).addMethod(method);
+        targetedMethods.add(className + "." + method.getName());
     }
 
     public void addField(String className, FieldReference field) {
@@ -31,6 +36,7 @@ public class ReflectInfo {
 
     public void addConstructor(String className, MethodReference constructor) {
         getOrCreateClassInfo(className).addConstructor(constructor);
+        targetedMethods.add(className + ".<init>");
     }
 
     public Set<String> getAllClasses() {
