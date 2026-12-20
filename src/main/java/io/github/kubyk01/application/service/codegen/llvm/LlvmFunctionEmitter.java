@@ -1395,7 +1395,12 @@ public class LlvmFunctionEmitter {
                     sb.append("  call void @__jnative_weak_store_ref(i8* ").append(gep)
                             .append(", i8* ").append(rhsConverted).append(")\n");
                 } else if (inst.isRcStore() && "i8*".equals(fieldLlvm)) {
-                    emitCountedRefStore(sb, gep, rhsConverted, baseI8);
+                    if (inst.isRcFresh()) {
+                        sb.append("  call void @__jnative_rc_store_fresh(i8* ").append(gep).append(", i8* ")
+                                .append(rhsConverted).append(", i8* ").append(baseI8).append(")\n");
+                    } else {
+                        emitCountedRefStore(sb, gep, rhsConverted, baseI8);
+                    }
                     break;
                 } else if ("i8*".equals(fieldLlvm)) {
                     emitHeapRefStore(sb, gep, rhsConverted, volatileField);

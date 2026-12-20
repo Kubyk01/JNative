@@ -17,6 +17,8 @@ import io.github.kubyk01.application.service.compiler.RuntimeClasspath;
 import io.github.kubyk01.application.service.compiler.TargetJdk;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.optimizer.ArrayCoAllocator;
+import io.github.kubyk01.application.service.optimizer.BoxedFieldUnboxer;
+import io.github.kubyk01.application.service.optimizer.DefaultStoreEliminator;
 import io.github.kubyk01.application.service.optimizer.DestructorInserter;
 import io.github.kubyk01.application.service.optimizer.LocalSlotWidthValidator;
 import io.github.kubyk01.application.service.optimizer.Optimizer;
@@ -318,6 +320,8 @@ public class Orchestrator implements OrchestratorPort {
         Module module = translator.translate();
 
         transformSsa(module, effectiveCores, scheduler);
+        BoxedFieldUnboxer.apply(module, resolver, analysis.getReflectInfo());
+        DefaultStoreEliminator.apply(module, resolver);
 
         // --- 7. Analysis pipeline -----------------------------------------
         Analyzer analyzer = new Analyzer();

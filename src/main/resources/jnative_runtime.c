@@ -4800,6 +4800,20 @@ void __jnative_rc_store_ref(void* slot, void* value, void* self) {
     jn_ref_release_at(self, slot, old);
 }
 
+void __jnative_rc_store_fresh(void* slot, void* value, void* self) {
+    if (value == NULL) return;
+    jn_ref_acquire_at(self, slot, value);
+    jn_ref_put(slot, value);
+}
+
+void __jnative_require_box_flag(int32_t flag) {
+    if (flag == 0) __jnative_throw_null_pointer_exception_ctx("unboxing", NULL);
+}
+
+int32_t __jnative_nonnull_flag(void* p) {
+    return p != NULL;
+}
+
 void __jnative_rc_store(void** addr, void* value, void* self) {
     if (!value) {
         void* old = __atomic_exchange_n(addr, (void*)NULL, __ATOMIC_SEQ_CST);

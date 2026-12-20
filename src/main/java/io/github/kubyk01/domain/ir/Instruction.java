@@ -48,6 +48,8 @@ public class Instruction {
     @Setter
     private boolean regionAlloc;
     @Setter
+    private boolean rcFresh;
+    @Setter
     private int rcHold = -1;
 
     public Instruction(Opcode opcode) {

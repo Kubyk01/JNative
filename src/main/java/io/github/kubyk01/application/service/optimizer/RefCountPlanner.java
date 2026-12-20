@@ -1727,6 +1727,7 @@ final class RefCountPlanner {
         }
         List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         collectStaticRoots(functions);
+        collectFinalStatics(functions);
         writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
         List<int[]> counts = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStores);
         int marked = 0;
@@ -1738,6 +1739,33 @@ final class RefCountPlanner {
             if (c[2] > 0) pinned.add(functions.get(i));
         }
         return marked;
+    }
+
+    private Set<String> finalStatics = Set.of();
+
+    private void collectFinalStatics(List<Function> functions) {
+        Map<String, Integer> writes = new HashMap<>();
+        Set<String> loaded = new HashSet<>();
+        for (Function f : functions) {
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (inst.getOpcode() == Opcode.PUT_STATIC) writes.merge(extractFieldName(inst), 1, Integer::sum);
+                    else if (inst.getOpcode() == Opcode.GET_STATIC && isReference(inst.getResult())) loaded.add(extractFieldName(inst));
+                }
+            }
+        }
+        Set<String> out = new HashSet<>();
+        for (String key : loaded) {
+            if (key == null || writes.getOrDefault(key, 0) > 1) continue;
+            int dot = key.lastIndexOf('.');
+            if (dot <= 0 || key.startsWith("java/lang/System.")) continue;
+            FieldNode field = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+            if (field == null || "java/lang/System".equals(field.getOwner())) continue;
+            int acc = field.getAccess();
+            if ((acc & Opcodes.ACC_STATIC) != 0 && (acc & Opcodes.ACC_FINAL) != 0 && (acc & Opcodes.ACC_VOLATILE) == 0) out.add(key);
+        }
+        finalStatics = out;
+        System.out.println("RefCount: " + out.size() + " static final reference field(s) loaded without holds");
     }
 
     // Keep the counted static store. Only its direct value is rooted for the class lifetime.
@@ -1919,7 +1947,8 @@ final class RefCountPlanner {
                     continue;
                 }
                 if (inst.getOpcode() == Opcode.GET_STATIC && isReference(res) && !inst.isRcWeak()
-                        && !inst.isRcManagedArray() && staticRoots.contains(extractFieldName(inst))) {
+                        && !inst.isRcManagedArray() && (staticRoots.contains(extractFieldName(inst))
+                            || finalStatics.contains(extractFieldName(inst)))) {
                     if (singleVisit) rooted.add(res);
                     continue;
                 }

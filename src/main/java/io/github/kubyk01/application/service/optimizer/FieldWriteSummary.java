@@ -37,6 +37,8 @@ final class FieldWriteSummary {
     private static final int OPAQUE = -1;
 
     private static final Set<String> PURE_NATIVES = Set.of(
+        "__jnative_require_box_flag",
+        "__jnative_nonnull_flag",
         "java/lang/Object.hashCode()I",
         "java/lang/Object.getClass()Ljava/lang/Class;",
         "java/lang/System.identityHashCode(Ljava/lang/Object;)I",

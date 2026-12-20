@@ -108,7 +108,7 @@ final class OwnedObjectFields {
     private record Source(int block, int index, Value root, int site, Function returnedBy, int param) {}
 
     private record Flow(List<Instruction> stores, Map<Instruction, BitSet> transfers, List<Integer> returns,
-                        Set<Value> aliases, boolean slotted, int deaths) {}
+                        Set<Value> aliases, List<Integer> slots, int deaths) {}
 
     record RegionCall(Function function, Instruction call, Set<Value> aliases) {}
 
@@ -275,6 +275,7 @@ final class OwnedObjectFields {
         Set<Function> inExtent = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Set<Function> e : extents.values()) inExtent.addAll(e);
         Set<Function> used = Collections.newSetFromMap(new IdentityHashMap<>());
+        String regionDebug = System.getenv("JN_REGION_DEBUG");
         for (Function m : module.getFunctions()) {
             if (m.getEntryBlock() == null || inExtent.contains(m)) continue;
             Body body = null;
@@ -288,8 +289,16 @@ final class OwnedObjectFields {
                     if (t == null || !extents.containsKey(t)) continue;
                     if (body == null) body = new Body(m);
                     Flow flow = consume(body, m, new Source(b, i, x.getResult(), -1, t, -1));
-                    if (flow == null || !flow.stores().isEmpty() || !flow.transfers().isEmpty() || !flow.returns().isEmpty()
-                            || flow.slotted() || flow.deaths() == 0 || usedAfterDeath(body, m, flow.aliases())) continue;
+                    String why = flow == null ? "not consumed" : !flow.stores().isEmpty() ? "stored"
+                        : !flow.transfers().isEmpty() ? "transferred" : !flow.returns().isEmpty() ? "returned"
+                        : !slotsExclusive(body, flow.slots(), flow.aliases()) ? "local slot shared"
+                        : flow.deaths() == 0 ? "no destruction point"
+                        : usedAfterDeath(body, m, flow.aliases(), flow.slots()) ? "used after destruction point" : null;
+                    if (regionDebug != null && m.getName().contains(regionDebug)) {
+                        System.out.println("RegionDebug: " + m.getName() + " block " + b + " call " + i + " -> "
+                            + (why == null ? "region" : why));
+                    }
+                    if (why != null) continue;
                     calls.add(new RegionCall(m, x, flow.aliases()));
                     used.add(t);
                 }
@@ -309,11 +318,28 @@ final class OwnedObjectFields {
         return new RegionPlan(calls, allocations);
     }
 
-    private boolean usedAfterDeath(Body body, Function m, Set<Value> aliases) {
+    private static boolean slotsExclusive(Body body, List<Integer> slots, Set<Value> aliases) {
+        for (int slot : slots) {
+            for (BasicBlock block : body.blocks) {
+                for (Instruction x : block.getInstructions()) {
+                    if (x.getOpcode() == Opcode.STORE && x.getLocalIndex() == slot
+                            && (x.getOperands().isEmpty() || !aliases.contains(x.getOperands().getFirst()))) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean usedAfterDeath(Body body, Function m, Set<Value> aliases, List<Integer> slots) {
         for (DeathAt d : deathsByFunction.getOrDefault(m, List.of())) {
             if (!aliases.contains(d.ref())) continue;
             Integer db = body.index.get(d.block());
             if (db == null || d.index() < 0) return true;
+            for (int slot : slots) {
+                if (reaches(body, db, d.index(),
+                        (b, i) -> slotAccess(body.at(b, i), slot, Opcode.STORE),
+                        (b, i) -> slotAccess(body.at(b, i), slot, Opcode.LOAD))) return true;
+            }
             for (Value v : aliases) {
                 Instruction def = v instanceof Temporary t ? t.getDefiningInstruction() : null;
                 Set<Long> at = positions(body.usesOf(v));
@@ -335,7 +361,8 @@ final class OwnedObjectFields {
                 List<Value> ops = x.getOperands();
                 switch (x.getOpcode()) {
                     case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> {
-                        if (exactTargets.get(x) == null && !(x.getOpcode() == Opcode.SPECIAL_CALL
+                        if (exactTargets.get(x) == null && !BoxedFieldUnboxer.isPureHelper(extractCalleeName(x))
+                                && !(x.getOpcode() == Opcode.SPECIAL_CALL
                                 && "java/lang/Object.<init>()V".equals(extractCalleeName(x)))) return false;
                     }
                     case INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT, NEW_ARRAY, MULTI_NEW_ARRAY, ASTORE, PUT_STATIC, FREE -> {
@@ -390,7 +417,10 @@ final class OwnedObjectFields {
                 case SPECIAL_CALL -> {
                     if (!"java/lang/Object.<init>()V".equals(extractCalleeName(x))) return false;
                 }
-                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
+                case STATIC_CALL -> {
+                    if (!BoxedFieldUnboxer.isPureHelper(extractCalleeName(x))) return false;
+                }
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
                     return false;
                 }
                 default -> { }
@@ -1059,7 +1089,7 @@ final class OwnedObjectFields {
                         (b, i) -> slotAccess(body.at(b, i), slot, Opcode.LOAD))) return null;
             }
         }
-        return new Flow(stores, transfers, returns, aliases, !slots.isEmpty(), dead.size());
+        return new Flow(stores, transfers, returns, aliases, slots, dead.size());
     }
 
     private static boolean parameterAliases(Body body, Parameter p, List<Value> temps) {

@@ -229,6 +229,7 @@ public class DestructorInserter {
         atomicSlots.compute();
         instrumentAtomicSlots();
         int instrumented = instrumentFieldOverwrites(lifetimeResult.getLiveOut());
+        markFreshStores();
         new UnsharedObjects(module, resolver, aliasResult, refCounts::countedSite, refCounts.containedSites(),
             refCounts.plan(), scheduler).compute();
         if (instrumented > 0) {
@@ -238,6 +239,29 @@ public class DestructorInserter {
 
         log.info("Destructor insertion: {} destructor(s) generated",
             generated);
+    }
+
+    private void markFreshStores() {
+        int marked = 0;
+        for (Function f : module.getFunctions()) {
+            BasicBlock entry = f.getEntryBlock();
+            if (entry == null || f.getParameters().isEmpty()) continue;
+            List<Instruction> insts = entry.getInstructions();
+            for (int i = 0; i < insts.size(); i++) {
+                Instruction x = insts.get(i);
+                if (x.getOpcode() != Opcode.PUT_FIELD || !x.isRcStore() || x.isRcWeak()) continue;
+                String key = LlvmUtil.extractFieldName(x);
+                int dot = key == null ? -1 : key.lastIndexOf('.');
+                if (dot <= 0) continue;
+                FieldNode field = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
+                if (field == null || (field.getAccess() & Opcodes.ACC_VOLATILE) != 0) continue;
+                if (firstConstructorStore(f, entry, i, key)) {
+                    x.setRcFresh(true);
+                    marked++;
+                }
+            }
+        }
+        System.out.println("DestructorInserter: " + marked + " fresh constructor store(s)");
     }
 
     private Set<DestructionPoint> applyRegions() {
@@ -471,12 +495,16 @@ public class DestructorInserter {
             Instruction x = block.getInstructions().get(k);
             switch (x.getOpcode()) {
                 case PUT_FIELD -> {
-                    if (key.equals(containerBorrows.keyOf(x)) || key.equals(refCounts.ownedObjectField(x))) return false;
+                    if (key.equals(LlvmUtil.extractFieldName(x)) || key.equals(containerBorrows.keyOf(x))
+                            || key.equals(refCounts.ownedObjectField(x))) return false;
                 }
                 case SPECIAL_CALL -> {
                     if (!"java/lang/Object.<init>()V".equals(LlvmUtil.extractCalleeName(x))) return false;
                 }
-                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
+                case STATIC_CALL -> {
+                    if (!BoxedFieldUnboxer.isPureHelper(LlvmUtil.extractCalleeName(x))) return false;
+                }
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
                     return false;
                 }
                 default -> { }
@@ -2026,6 +2054,7 @@ private void emitDestructionGuard(BasicBlock entry,
             if (fieldOwner == null || fieldOwner.isEmpty()) fieldOwner = className;
             String fullFieldName = fieldOwner + "." + field.getName();
             if (coAllocatedFields.contains(fullFieldName)) continue;
+            if (resolver.getField(fieldOwner, field.getName() + BoxedFieldUnboxer.FLAG_SUFFIX) != null) continue;
 
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(thisParam);
@@ -2058,6 +2087,7 @@ private void emitDestructionGuard(BasicBlock entry,
             if (fieldOwner == null || fieldOwner.isEmpty()) fieldOwner = className;
             String fullFieldName = fieldOwner + "." + field.getName();
             if (coAllocatedFields.contains(fullFieldName)) continue;
+            if (resolver.getField(fieldOwner, field.getName() + BoxedFieldUnboxer.FLAG_SUFFIX) != null) continue;
 
             Instruction getField = new Instruction(Opcode.GET_FIELD);
             getField.addOperand(thisParam);
