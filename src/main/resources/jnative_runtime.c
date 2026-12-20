@@ -588,6 +588,10 @@ static __thread uintptr_t jn_fresh_next[JN_OBJ_CLASSES], jn_fresh_end[JN_OBJ_CLA
 // Start cold classes at one page. Grow on depletion and shrink on overflow.
 static __thread uint32_t jn_refill_bytes[JN_OBJ_CLASSES];
 static __thread uint32_t jn_obj_free_limit[JN_OBJ_CLASSES];
+static int jn_stats_on;
+static __thread int jn_obj_collector;
+static uint64_t jn_stat_cells_fresh, jn_stat_cells_reused, jn_stat_cells_taken, jn_stat_cells_published;
+static uint64_t jn_stat_frees_mutator, jn_stat_frees_collector;
 #if JN_ASAN
 static __thread void**     jn_asan_ring;
 static __thread size_t     jn_asan_pos;
@@ -1165,6 +1169,7 @@ static int jn_obj_refill(unsigned c) {
     JnObjFree* taken = jn_obj_take_blocks(k, sz, want, &got);
     if (taken != NULL) {
         jn_mutex_unlock(&k->lock);
+        if (jn_stats_on) __atomic_add_fetch(&jn_stat_cells_taken, (uint64_t)got * sz, __ATOMIC_RELAXED);
         for (JnObjFree* f = taken; f != NULL; ) {
             jn_page_claim((uintptr_t)f, sz);
             f = f->next;
@@ -1427,6 +1432,7 @@ static void* jn_obj_alloc_slow(size_t size) {
             jn_fresh_next[c] += capacity;
         }
         JN_UNPOISON(f, capacity);
+        if (jn_stats_on) __atomic_add_fetch(recycled ? &jn_stat_cells_reused : &jn_stat_cells_fresh, capacity, __ATOMIC_RELAXED);
         if (recycled) {
             jn_obj_local[c] = f->next;
             jn_obj_local_n[c]--;
@@ -1461,6 +1467,7 @@ static void jn_obj_publish(unsigned c, size_t count) {
     }
     jn_obj_local[c] = p;
     jn_obj_local_n[c] -= n;
+    if (jn_stats_on) __atomic_add_fetch(&jn_stat_cells_published, (uint64_t)n * jn_obj_class_size(c), __ATOMIC_RELAXED);
     qsort(cells, n, sizeof(JnObjFree*), jn_obj_addr_cmp);
     for (size_t i = 0; i < n; i++) {
         int last = i + 1 == n || jn_obj_block_of((uintptr_t)cells[i + 1]) != jn_obj_block_of((uintptr_t)cells[i]);
@@ -1559,18 +1566,24 @@ static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
         jn_check_free(p);
         return;
     }
+    if (jn_stats_on && jn_obj_in_heap(p)) {
+        size_t sz = jn_obj_usable_size(p);
+        __atomic_add_fetch(jn_obj_collector ? &jn_stat_frees_collector : &jn_stat_frees_mutator, sz, __ATOMIC_RELAXED);
+    }
     jn_obj_release(p);
 }
 
 // Bound retained bytes per size class, including large, rarely reused cells.
 static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
     size_t sz = jn_obj_class_size(c);
-    size_t keep = JN_OBJ_LOCAL_BYTES / sz;
+    size_t per_class = jn_obj_collector ? JN_OBJ_LOCAL_STEP : JN_OBJ_LOCAL_BYTES;
+    size_t cap = jn_obj_collector ? 4 * JN_OBJ_LOCAL_STEP : JN_OBJ_LOCAL_TOTAL;
+    size_t keep = per_class / sz;
     if (keep < 4) keep = 4;
     size_t batch = keep / 2 < JN_OBJ_FREE_BATCH ? keep / 2 : JN_OBJ_FREE_BATCH;
     size_t total = 0;
     for (unsigned i = 0; i < JN_OBJ_CLASSES; i++) total += jn_obj_local_n[i] * jn_obj_class_size(i);
-    while (jn_obj_local_n[c] > 0 && (jn_obj_local_n[c] >= keep || total > JN_OBJ_LOCAL_TOTAL)) {
+    while (jn_obj_local_n[c] > 0 && (jn_obj_local_n[c] >= keep || total > cap)) {
         size_t before = jn_obj_local_n[c];
         jn_obj_publish(c, batch);
         size_t gone = before - jn_obj_local_n[c];
@@ -3906,6 +3919,7 @@ static int jn_reaper_budget;
 // Helpers join each sealed batch through the same worker accounting as mutators.
 static void* jn_reaper_helper_main(void* unused) {
     (void)unused;
+    jn_obj_collector = 1;
     uint64_t seen = 0;
     for (;;) {
         jn_mutex_lock(&jn_hold_list_lock);
@@ -3945,6 +3959,7 @@ static void jn_reaper_start_helpers(int want) {
 
 static void* jn_reaper_main(void* unused) {
     (void)unused;
+    jn_obj_collector = 1;
     for (;;) {
         jn_mutex_lock(&jn_hold_list_lock);
         while (!jn_reaper_pending && !jn_reaper_stop)
@@ -8524,6 +8539,13 @@ static void jn_stats_report(uint64_t elapsed) {
             hs >> 20, hl >> 20, hf >> 20, hr, (unsigned long long)((jn_obj_hi - jn_obj_lo) >> 20),
             (unsigned long long)(__atomic_load_n(&jn_arb_node_pool.committed, __ATOMIC_RELAXED) >> 20),
             (unsigned long long)(__atomic_load_n(&jn_arb_ref_pool.committed, __ATOMIC_RELAXED) >> 20));
+    fprintf(stderr, "RCSTATS   cells: fresh=%lluMB reused=%lluMB | freed_by_mutator=%lluMB freed_by_collector=%lluMB | published=%lluMB taken=%lluMB\n",
+            (unsigned long long)(__atomic_load_n(&jn_stat_cells_fresh, __ATOMIC_RELAXED) >> 20),
+            (unsigned long long)(__atomic_load_n(&jn_stat_cells_reused, __ATOMIC_RELAXED) >> 20),
+            (unsigned long long)(__atomic_load_n(&jn_stat_frees_mutator, __ATOMIC_RELAXED) >> 20),
+            (unsigned long long)(__atomic_load_n(&jn_stat_frees_collector, __ATOMIC_RELAXED) >> 20),
+            (unsigned long long)(__atomic_load_n(&jn_stat_cells_published, __ATOMIC_RELAXED) >> 20),
+            (unsigned long long)(__atomic_load_n(&jn_stat_cells_taken, __ATOMIC_RELAXED) >> 20));
     jn_stats_print_top("arb-nodes", &nodes, 12);
     jn_stats_print_top("arb-pending", &pending, 12);
     jn_stats_print_top("arb-dead", &dead, 8);
