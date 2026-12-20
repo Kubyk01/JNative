@@ -1637,7 +1637,10 @@ void __jnative_obj_free(void* p) {
     if (p != NULL) jn_obj_free(p);
 }
 
+static int jn_main_exiting;
+
 static void jn_obj_thread_exit(void) {
+    if (__atomic_load_n(&jn_main_exiting, __ATOMIC_ACQUIRE)) return;
     for (unsigned c = 0; c < JN_OBJ_CLASSES; c++) {
         uintptr_t start = jn_fresh_next[c], end = jn_fresh_end[c];
         if (start < end) {
@@ -1752,6 +1755,100 @@ static void jn_arena_thread_exit(void) {
         jn_arena_pool = a;
         jn_mutex_unlock(&jn_arena_lock);
         a = next;
+    }
+}
+
+typedef struct JnRegion {
+    JnArena*         chunks;
+    struct JnRegion* prev;
+} JnRegion;
+
+static __thread JnRegion* jn_region_cur;
+static __thread JnRegion* jn_region_spare;
+static __thread int       jn_region_off;
+
+int64_t __jnative_region_enter(void) {
+    JnRegion* r = jn_region_spare;
+    if (r != NULL) {
+        jn_region_spare = r->prev;
+    } else {
+        r = (JnRegion*)malloc(sizeof(JnRegion));
+        if (r == NULL) __jnative_throw_out_of_memory_error_ctx("region");
+    }
+    r->chunks = NULL;
+    r->prev = jn_region_cur;
+    jn_region_cur = r;
+    return (int64_t)(uintptr_t)r;
+}
+
+void __jnative_region_leave(int64_t h) {
+    JnRegion* r = (JnRegion*)(uintptr_t)h;
+    if (r != NULL && jn_region_cur == r) jn_region_cur = r->prev;
+}
+
+static void jn_region_release(JnRegion* r) {
+    JnArena* a = r->chunks;
+    if (a != NULL) {
+        JnArena* last = a;
+        while (last->next != NULL) last = last->next;
+        jn_mutex_lock(&jn_arena_lock);
+        last->next = jn_arena_pool;
+        jn_arena_pool = a;
+        jn_mutex_unlock(&jn_arena_lock);
+    }
+    r->chunks = NULL;
+    r->prev = jn_region_spare;
+    jn_region_spare = r;
+}
+
+void __jnative_region_free(int64_t h) {
+    JnRegion* r = (JnRegion*)(uintptr_t)h;
+    if (r == NULL) return;
+    if (jn_region_cur == r) jn_region_cur = r->prev;
+    jn_region_release(r);
+}
+
+static __attribute__((noinline)) void* jn_region_alloc_slow(JnRegion* r, size_t size) {
+    if (size > JN_HEAP_CHUNK) {
+        fprintf(stderr, "jnative: region object of %zu bytes exceeds the arena chunk\n", size);
+        abort();
+    }
+    JnArena* fresh = jn_arena_chunk();
+    if (fresh == NULL) __jnative_throw_out_of_memory_error_ctx("region");
+    fresh->next = r->chunks;
+    r->chunks = fresh;
+    void* p = (void*)fresh->top;
+    fresh->top += size;
+    return jn_zero_cell(p, size);
+}
+
+void* __jnative_region_alloc(size_t size) {
+    JnRegion* r = jn_region_cur;
+    if (__builtin_expect(r == NULL || jn_region_off != 0, 0)) return __jnative_obj_alloc(size);
+    size = size == 0 ? 16 : (size + 15) & ~(size_t)15;
+    JnArena* a = r->chunks;
+    if (__builtin_expect(a != NULL && a->top + size <= a->end, 1)) {
+        void* p = (void*)a->top;
+        a->top += size;
+        return jn_zero_cell(p, size);
+    }
+    return jn_region_alloc_slow(r, size);
+}
+
+static void jn_region_unwind(void* keep) {
+    while (jn_region_cur != NULL && (void*)jn_region_cur != keep) {
+        JnRegion* r = jn_region_cur;
+        jn_region_cur = r->prev;
+        jn_region_release(r);
+    }
+}
+
+static void jn_region_thread_exit(void) {
+    jn_region_unwind(NULL);
+    while (jn_region_spare != NULL) {
+        JnRegion* r = jn_region_spare;
+        jn_region_spare = r->prev;
+        free(r);
     }
 }
 
@@ -1878,9 +1975,14 @@ JN_LINE(int64_t, jnative_share_live, 0);
 static void* jnative_shared_classes[JN_SHARED_CLASSES];
 static int   jnative_shared_overflow;
 
+static inline size_t jnative_shared_slot(void* type_word) {
+    uintptr_t a = (uintptr_t)type_word;
+    return (size_t)((a >> 4) ^ (a >> 14)) & (JN_SHARED_CLASSES - 1);
+}
+
 static void jnative_note_shared_class(void* type_word) {
     size_t mask = JN_SHARED_CLASSES - 1;
-    size_t idx = (size_t)(jnative_mix((uintptr_t)type_word) & mask);
+    size_t idx = jnative_shared_slot(type_word);
     for (size_t probe = 0; probe < JN_SHARED_CLASSES; probe++, idx = (idx + 1) & mask) {
         void* k = __atomic_load_n(&jnative_shared_classes[idx], __ATOMIC_RELAXED);
         if (k == type_word) return;
@@ -1892,10 +1994,10 @@ static void jnative_note_shared_class(void* type_word) {
     __atomic_store_n(&jnative_shared_overflow, 1, __ATOMIC_RELEASE);
 }
 
-static int jnative_class_shared(void* type_word) {
+static inline int jnative_class_shared(void* type_word) {
     if (__atomic_load_n(&jnative_shared_overflow, __ATOMIC_ACQUIRE)) return 1;
     size_t mask = JN_SHARED_CLASSES - 1;
-    size_t idx = (size_t)(jnative_mix((uintptr_t)type_word) & mask);
+    size_t idx = jnative_shared_slot(type_word);
     for (size_t probe = 0; probe < JN_SHARED_CLASSES; probe++, idx = (idx + 1) & mask) {
         void* k = __atomic_load_n(&jnative_shared_classes[idx], __ATOMIC_ACQUIRE);
         if (k == type_word) return 1;
@@ -1972,7 +2074,13 @@ void __jnative_share(void* p) {
     jn_mutex_unlock(&jnative_share_lock);
 }
 
-static int32_t jnative_release_shared(void* p);
+static __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p);
+
+static inline int32_t jnative_release_shared(void* p) {
+    if (__atomic_load_n(&jnative_share_live, __ATOMIC_ACQUIRE) == 0) return 1;
+    if (__builtin_expect(!jnative_class_shared(jn_obj_class(p)), 1)) return 1;
+    return jnative_release_shared_slow(p);
+}
 
 int32_t __jnative_release_owner(void* p) {
     if (p == NULL) return 0;
@@ -1988,9 +2096,7 @@ int32_t __jnative_release_owner_object(void* p) {
     return jnative_release_shared(p);
 }
 
-static int32_t jnative_release_shared(void* p) {
-    if (__atomic_load_n(&jnative_share_live, __ATOMIC_ACQUIRE) == 0) return 1;
-    if (!jnative_class_shared(jn_obj_class(p))) return 1;
+static __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p) {
     uintptr_t addr = (uintptr_t)p;
     jn_mutex_lock(&jnative_share_lock);
     int32_t last_owner = 1;
@@ -4454,6 +4560,13 @@ void __jnative_rc_thread_attach(void) {
     jn_hold_thread();
 }
 
+void __jnative_rc_thread_exit(void);
+
+void __jnative_main_exit(void) {
+    __atomic_store_n(&jn_main_exiting, 1, __ATOMIC_RELEASE);
+    __jnative_rc_thread_exit();
+}
+
 void __jnative_rc_thread_exit(void) {
     JnHoldThread* t = jn_hold_self;
     if (t != NULL) {
@@ -4503,6 +4616,7 @@ void __jnative_rc_thread_exit(void) {
     jn_zct = NULL;
     jn_zct_cap = 0;
     jn_obj_thread_exit();
+    jn_region_thread_exit();
     jn_arena_thread_exit();
     free(jn_rc_dying);
     jn_rc_dying = NULL;
@@ -5254,6 +5368,7 @@ typedef struct CatchContext {
     void*    jmp_buf_ptr;
     uint64_t id;
     int      rc_depth;
+    void*    region;
 } CatchContext;
 
 #define CATCH_STACK_INITIAL 64
@@ -5288,6 +5403,7 @@ void __jnative_push_catch(void* jmp_buf_ptr, void* type_info) {
     ctx->jmp_buf_ptr = jmp_buf_ptr;
     ctx->id          = jnative_catch_id_counter++;
     ctx->rc_depth    = jn_hold_frame_n;
+    ctx->region      = jn_region_cur;
 }
 
 void __jnative_pop_catch(void) {
@@ -5315,6 +5431,7 @@ static void mark_abandoned_clinits(CatchContext* target);
 
 static JN_NORETURN void jn_catch_longjmp(void* buf) {
     CatchContext* ctx = current_catch_ctx();
+    jn_region_unwind(ctx->region);
     jn_rc_unwind();
     if (jn_hold_self != NULL) {
         jn_leave_native(jn_hold_self);
@@ -5362,6 +5479,7 @@ static void clinit_stack_push(const char* name) {
     CatchContext* cc = current_catch_ctx();
     f->recorded_ctx_id = (cc != NULL) ? cc->id : 0;
     tls_clinit_stack = f;
+    jn_region_off++;
 }
 
 static void clinit_stack_pop(void) {
@@ -5370,6 +5488,7 @@ static void clinit_stack_pop(void) {
     tls_clinit_stack = f->prev;
     free(f->name);
     free(f);
+    jn_region_off--;
 }
 
 const char* __jnative_current_clinit_class(void) {
@@ -5481,6 +5600,7 @@ static void mark_abandoned_clinits(CatchContext* target) {
         tls_clinit_stack = f->prev;
         free(f->name);
         free(f);
+        jn_region_off--;
     }
     jn_mutex_unlock(&clinit_lock);
 }

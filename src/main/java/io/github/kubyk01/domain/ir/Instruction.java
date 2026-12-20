@@ -46,6 +46,8 @@ public class Instruction {
     @Setter
     private boolean rcCyclic;
     @Setter
+    private boolean regionAlloc;
+    @Setter
     private int rcHold = -1;
 
     public Instruction(Opcode opcode) {

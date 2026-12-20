@@ -85,6 +85,7 @@ final class RefCountPlanner {
     private final Map<String, List<FieldNode>> closureFields = new HashMap<>();
     private final BitSet cyclicCallbacks = new BitSet();
     private Set<String> ownedObjectFields = Set.of();
+    private OwnedObjectFields.RegionPlan regionPlan = new OwnedObjectFields.RegionPlan(List.of(), Set.of());
     private final BitSet containedSites = new BitSet();
     private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
@@ -285,10 +286,15 @@ final class RefCountPlanner {
             containedSites.or(fields.sites(owned));
         }
         ownedObjectFields = owned;
+        regionPlan = fields.regions(owned);
         System.out.println("RefCount: " + owned.size() + " of " + candidates + " uniquely owned object field(s) "
             + owned.stream().limit(20).toList() + ", " + (leaking.size() - counted.size()) + " class(es) left uncounted in "
             + (System.nanoTime() - started) / 1_000_000 + " ms");
         return counted;
+    }
+
+    OwnedObjectFields.RegionPlan regionPlan() {
+        return regionPlan;
     }
 
     BitSet containedSites() {

@@ -107,7 +107,12 @@ final class OwnedObjectFields {
 
     private record Source(int block, int index, Value root, int site, Function returnedBy, int param) {}
 
-    private record Flow(List<Instruction> stores, Map<Instruction, BitSet> transfers, List<Integer> returns) {}
+    private record Flow(List<Instruction> stores, Map<Instruction, BitSet> transfers, List<Integer> returns,
+                        Set<Value> aliases, boolean slotted, int deaths) {}
+
+    record RegionCall(Function function, Instruction call, Set<Value> aliases) {}
+
+    record RegionPlan(List<RegionCall> calls, Set<Instruction> allocations) {}
 
     private static final class Verdict {
         final Set<String> keys = new HashSet<>();
@@ -211,6 +216,187 @@ final class OwnedObjectFields {
             });
             if (out.size() + ownedReturns.size() + paramCount() == before) break;
         }
+    }
+
+    RegionPlan regions(Set<String> owned) {
+        List<RegionCall> calls = new ArrayList<>();
+        Set<Instruction> allocations = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (owned.isEmpty()) return new RegionPlan(calls, allocations);
+        ownedKeys = owned;
+        candidateSites.clear();
+        for (String key : owned) candidateSites.or(contents.get(key));
+        candidateNews.clear();
+        for (int id = candidateSites.nextSetBit(0); id >= 0; id = candidateSites.nextSetBit(id + 1)) {
+            if (alias.getAllocationSiteToValue().get(AllocationSite.byId(id)) instanceof Temporary t
+                    && t.getDefiningInstruction() != null) candidateNews.put(t.getDefiningInstruction(), id);
+        }
+        Set<String> mutable = new HashSet<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() == null) continue;
+            for (BasicBlock block : f.getBlocks()) {
+                List<Instruction> insts = block.getInstructions();
+                for (int i = 0; i < insts.size(); i++) {
+                    Instruction x = insts.get(i);
+                    if (x.getOpcode() != Opcode.PUT_FIELD) continue;
+                    String raw = rawKey(x);
+                    String key = raw == null ? null : keys.of(raw);
+                    if (key != null && owned.contains(key) && !firstConstructorStore(f, block, i, key)) mutable.add(key);
+                }
+            }
+        }
+        Map<Function, Boolean> local = new IdentityHashMap<>();
+        Map<Function, Set<Function>> extents = new IdentityHashMap<>();
+        for (Function f : ownedReturns) {
+            boolean objectParams = false;
+            for (Parameter p : f.getParameters()) if (isObject(p)) objectParams = true;
+            if (objectParams || !consumedParams.getOrDefault(f, new BitSet()).isEmpty()) continue;
+            Set<Function> extent = Collections.newSetFromMap(new IdentityHashMap<>());
+            ArrayDeque<Function> work = new ArrayDeque<>();
+            work.add(f);
+            extent.add(f);
+            boolean pure = true;
+            while (pure && !work.isEmpty()) {
+                Function g = work.poll();
+                if (!local.computeIfAbsent(g, k -> regionLocal(k, owned, mutable))) {
+                    pure = false;
+                    break;
+                }
+                for (BasicBlock block : g.getBlocks()) {
+                    for (Instruction x : block.getInstructions()) {
+                        if (!isCall(x.getOpcode())) continue;
+                        Function t = exactTargets.get(x);
+                        if (t != null && extent.add(t)) work.add(t);
+                    }
+                }
+            }
+            if (pure) extents.put(f, extent);
+        }
+        if (extents.isEmpty()) return new RegionPlan(calls, allocations);
+        Set<Function> inExtent = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Set<Function> e : extents.values()) inExtent.addAll(e);
+        Set<Function> used = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Function m : module.getFunctions()) {
+            if (m.getEntryBlock() == null || inExtent.contains(m)) continue;
+            Body body = null;
+            List<BasicBlock> blocks = m.getBlocks();
+            for (int b = 0; b < blocks.size(); b++) {
+                List<Instruction> insts = blocks.get(b).getInstructions();
+                for (int i = 0; i < insts.size(); i++) {
+                    Instruction x = insts.get(i);
+                    if (!isCall(x.getOpcode()) || x.getResult() == null) continue;
+                    Function t = exactTargets.get(x);
+                    if (t == null || !extents.containsKey(t)) continue;
+                    if (body == null) body = new Body(m);
+                    Flow flow = consume(body, m, new Source(b, i, x.getResult(), -1, t, -1));
+                    if (flow == null || !flow.stores().isEmpty() || !flow.transfers().isEmpty() || !flow.returns().isEmpty()
+                            || flow.slotted() || flow.deaths() == 0 || usedAfterDeath(body, m, flow.aliases())) continue;
+                    calls.add(new RegionCall(m, x, flow.aliases()));
+                    used.add(t);
+                }
+            }
+        }
+        for (Function f : used) {
+            for (Function g : extents.get(f)) {
+                for (BasicBlock block : g.getBlocks()) {
+                    for (Instruction x : block.getInstructions()) {
+                        if (x.getOpcode() == Opcode.NEW && candidateNews.containsKey(x)) allocations.add(x);
+                    }
+                }
+            }
+        }
+        System.out.println("OwnedFields: " + extents.size() + " region-pure function(s), " + calls.size()
+            + " region call(s), " + allocations.size() + " region allocation site(s)");
+        return new RegionPlan(calls, allocations);
+    }
+
+    private boolean usedAfterDeath(Body body, Function m, Set<Value> aliases) {
+        for (DeathAt d : deathsByFunction.getOrDefault(m, List.of())) {
+            if (!aliases.contains(d.ref())) continue;
+            Integer db = body.index.get(d.block());
+            if (db == null || d.index() < 0) return true;
+            for (Value v : aliases) {
+                Instruction def = v instanceof Temporary t ? t.getDefiningInstruction() : null;
+                Set<Long> at = positions(body.usesOf(v));
+                if (reaches(body, db, d.index(), (b, i) -> def != null && body.at(b, i) == def,
+                        (b, i) -> at.contains(pos(b, i)))) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean regionLocal(Function g, Set<String> owned, Set<String> mutable) {
+        if (g.getEntryBlock() == null || g.isJniNative()) return false;
+        if (!deathsByFunction.getOrDefault(g, List.of()).isEmpty()) return false;
+        for (BasicBlock block : g.getBlocks()) {
+            if (block.getTerminator() instanceof ThrowTerminator) return false;
+            List<Instruction> insts = block.getInstructions();
+            for (int i = 0; i < insts.size(); i++) {
+                Instruction x = insts.get(i);
+                List<Value> ops = x.getOperands();
+                switch (x.getOpcode()) {
+                    case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> {
+                        if (exactTargets.get(x) == null && !(x.getOpcode() == Opcode.SPECIAL_CALL
+                                && "java/lang/Object.<init>()V".equals(extractCalleeName(x)))) return false;
+                    }
+                    case INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT, NEW_ARRAY, MULTI_NEW_ARRAY, ASTORE, PUT_STATIC, FREE -> {
+                        return false;
+                    }
+                    case GET_STATIC -> {
+                        if (x.getResult() != null && isObject(x.getResult())) return false;
+                    }
+                    case NEW -> {
+                        Integer site = candidateNews.get(x);
+                        if (site == null || ops.size() >= 3) return false;
+                        Type t = AllocationSite.byId(site).getType();
+                        if (t == null || t.getClassName() == null
+                                || implementsAny(t.getClassName(), "java/lang/Cloneable")) return false;
+                    }
+                    case PUT_FIELD -> {
+                        if (ops.size() < 3) return false;
+                        Value v = ops.get(2);
+                        if (isNull(v) || !isObject(v)) continue;
+                        String raw = rawKey(x);
+                        String key = raw == null ? null : keys.of(raw);
+                        if (key == null || !owned.contains(key) || mutable.contains(key)
+                                || !firstConstructorStore(g, block, i, key)) return false;
+                    }
+                    default -> { }
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean firstConstructorStore(Function f, BasicBlock block, int index, String key) {
+        if (block != f.getEntryBlock() || f.getParameters().isEmpty()) return false;
+        Instruction store = block.getInstructions().get(index);
+        if (store.getOperands().getFirst() != parameter(f, 0)) return false;
+        String cls = key.substring(0, key.lastIndexOf('.'));
+        ClassNode node = resolver.getClassNode(cls);
+        if (node == null || node.getMethods() == null) return false;
+        boolean constructor = false;
+        for (var m : node.getMethods()) {
+            if ("<init>".equals(m.getName())
+                    && f.getName().equals(LlvmRuntime.mangleMethod(cls, "<init>", m.getDescriptor()))) constructor = true;
+        }
+        if (!constructor) return false;
+        for (int k = 0; k < index; k++) {
+            Instruction x = block.getInstructions().get(k);
+            switch (x.getOpcode()) {
+                case PUT_FIELD -> {
+                    String raw = rawKey(x);
+                    if (raw != null && key.equals(keys.of(raw))) return false;
+                }
+                case SPECIAL_CALL -> {
+                    if (!"java/lang/Object.<init>()V".equals(extractCalleeName(x))) return false;
+                }
+                case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, INVOKEDYNAMIC, MONITOR_ENTER, MONITOR_EXIT -> {
+                    return false;
+                }
+                default -> { }
+            }
+        }
+        return true;
     }
 
     private int paramCount() {
@@ -873,7 +1059,7 @@ final class OwnedObjectFields {
                         (b, i) -> slotAccess(body.at(b, i), slot, Opcode.LOAD))) return null;
             }
         }
-        return new Flow(stores, transfers, returns);
+        return new Flow(stores, transfers, returns, aliases, !slots.isEmpty(), dead.size());
     }
 
     private static boolean parameterAliases(Body body, Parameter p, List<Value> temps) {

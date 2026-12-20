@@ -146,6 +146,7 @@ public class DestructorInserter {
         // Every insertion edits only the block of its destruction point, so
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
+        Set<DestructionPoint> regionPoints = applyRegions();
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
         for (Map.Entry<AllocationSite, Set<DestructionPoint>> entry
             : lifetimeResult.getDestructionPoints().entrySet()) {
@@ -154,6 +155,7 @@ public class DestructorInserter {
 
             if (lifetimeResult.getShallowSites().contains(site)) {
                 for (DestructionPoint dp : entry.getValue()) {
+                    if (regionPoints.contains(dp)) continue;
                     byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
                         .add(new PendingDestructor(site, dp, null));
                 }
@@ -174,6 +176,7 @@ public class DestructorInserter {
                 continue;
             }
             for (DestructionPoint dp : entry.getValue()) {
+                if (regionPoints.contains(dp)) continue;
                 byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
                     .add(new PendingDestructor(site, dp, dtor));
             }
@@ -235,6 +238,58 @@ public class DestructorInserter {
 
         log.info("Destructor insertion: {} destructor(s) generated",
             generated);
+    }
+
+    private Set<DestructionPoint> applyRegions() {
+        Set<DestructionPoint> handled = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (refCounts == null) return handled;
+        OwnedObjectFields.RegionPlan plan = refCounts.regionPlan();
+        if (plan.calls().isEmpty()) return handled;
+        for (Instruction x : plan.allocations()) x.setRegionAlloc(true);
+        Map<Value, Temporary> handles = new IdentityHashMap<>();
+        for (OwnedObjectFields.RegionCall rc : plan.calls()) {
+            Instruction call = rc.call();
+            BasicBlock block = null;
+            for (BasicBlock b : rc.function().getBlocks()) {
+                if (b.getInstructions().contains(call)) {
+                    block = b;
+                    break;
+                }
+            }
+            if (block == null) continue;
+            List<Instruction> insts = block.getInstructions();
+            int idx = insts.indexOf(call);
+            Instruction enter = runtimeCall(block, "__jnative_region_enter");
+            Temporary handle = new Temporary(Type.LONG);
+            enter.setResult(handle);
+            handle.setDefiningInstruction(enter);
+            insts.add(idx, enter);
+            insts.add(idx + 2, runtimeCall(block, "__jnative_region_leave", handle));
+            for (Value v : rc.aliases()) handles.put(v, handle);
+        }
+        Map<BasicBlock, Map<Instruction, Set<Temporary>>> placed = new IdentityHashMap<>();
+        Map<BasicBlock, Set<Temporary>> placedAtEnd = new IdentityHashMap<>();
+        for (Set<DestructionPoint> points : lifetimeResult.getDestructionPoints().values()) {
+            for (DestructionPoint dp : points) {
+                Temporary handle = handles.get(dp.getObjectRef());
+                if (handle == null) continue;
+                handled.add(dp);
+                BasicBlock block = dp.getBlock();
+                Instruction before = dp.getBeforeInstruction();
+                Set<Temporary> done = before == null
+                    ? placedAtEnd.computeIfAbsent(block, k -> Collections.newSetFromMap(new IdentityHashMap<>()))
+                    : placed.computeIfAbsent(block, k -> new IdentityHashMap<>())
+                        .computeIfAbsent(before, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
+                if (!done.add(handle)) continue;
+                List<Instruction> insts = block.getInstructions();
+                int index = before == null ? insts.size() : insts.indexOf(before);
+                if (index < 0) index = insts.size();
+                insts.add(index, runtimeCall(block, "__jnative_region_free", handle));
+            }
+        }
+        System.out.println("DestructorInserter: " + plan.calls().size() + " region call(s), "
+            + plan.allocations().size() + " region allocation site(s)");
+        return handled;
     }
 
     private record PendingDestructor(AllocationSite site, DestructionPoint point, Function dtor) {}
@@ -329,7 +384,7 @@ public class DestructorInserter {
         Deque<BasicBlock> pending = new ArrayDeque<>(func.getBlocks());
         int processed = 0;
         while (!pending.isEmpty()) {
-            BasicBlock tail = instrumentOneBlock(pending.poll(), liveOut, splitId);
+            BasicBlock tail = instrumentOneBlock(func, pending.poll(), liveOut, splitId);
             if (tail != null) {
                 pending.add(tail);
             }
@@ -346,6 +401,7 @@ public class DestructorInserter {
      *         must enqueue the returned tail for further processing.
      */
     private BasicBlock instrumentOneBlock(
+        Function func,
         BasicBlock block,
         Map<BasicBlock, Set<AllocationSite>> liveOut,
         int[] splitId) {
@@ -359,7 +415,9 @@ public class DestructorInserter {
                 || deathStores.contains(inst)
                 || (containerBorrows != null && containerBorrows.instrumentedKey(inst) != null)
                 || !shouldInstrumentPutField(inst)
-                || (refCounts.ownedObjectField(inst) == null && !oldValueIsDead(inst, block, liveOut))) {
+                || (refCounts.ownedObjectField(inst) == null && !oldValueIsDead(inst, block, liveOut))
+                || (refCounts.ownedObjectField(inst) != null
+                    && firstConstructorStore(func, block, i, refCounts.ownedObjectField(inst)))) {
                 i++;
                 continue;
             }
@@ -413,7 +471,7 @@ public class DestructorInserter {
             Instruction x = block.getInstructions().get(k);
             switch (x.getOpcode()) {
                 case PUT_FIELD -> {
-                    if (key.equals(containerBorrows.keyOf(x))) return false;
+                    if (key.equals(containerBorrows.keyOf(x)) || key.equals(refCounts.ownedObjectField(x))) return false;
                 }
                 case SPECIAL_CALL -> {
                     if (!"java/lang/Object.<init>()V".equals(LlvmUtil.extractCalleeName(x))) return false;

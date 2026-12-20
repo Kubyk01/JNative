@@ -2553,8 +2553,9 @@ public class LlvmFunctionEmitter {
                 }
 
                 String allocReg = newAux("alloc");
-                sb.append("  ").append(allocReg)
-                        .append(" = call i8* @__jnative_obj_alloc(i64 ").append(sizeReg).append(")\n");
+                sb.append("  ").append(allocReg).append(" = call i8* @")
+                        .append(inst.isRegionAlloc() ? "__jnative_region_alloc" : "__jnative_obj_alloc")
+                        .append("(i64 ").append(sizeReg).append(")\n");
 
                 sb.append("  ").append(resultName).append(" = bitcast i8* ").append(allocReg)
                         .append(" to ").append(structType).append("*\n");
