@@ -1,5 +1,6 @@
 package io.github.kubyk01.application.service.optimizer;
 
+import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
@@ -338,19 +339,26 @@ public class ScalarReplacer {
                     if ((inst.getRcHold() < 0 && !inst.isStackAllocated()) || inst.getResult() == null) continue;
                     boolean array = inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray()
                             && !inst.isContainerOwnedArray() && inst.getOperands().size() == 2
-                            && inst.getOperands().get(1) instanceof Constant component
-                            && "java/lang/Object".equals(component.getValue());
+                            && inst.getOperands().get(1) instanceof Constant;
+                    boolean frameArray = array && "java/lang/Object".equals(
+                            ((Constant) inst.getOperands().get(1)).getValue());
                     boolean list = inst.getOpcode() == Opcode.NEW && inst.getOperands().size() == 1
                             && inst.getOperands().getFirst() instanceof Constant owner
                             && "java/util/ArrayList".equals(owner.getValue());
-                    if (array || list) {
+                    boolean holder = inst.getOpcode() == Opcode.NEW && inst.isRcCyclic() && !list
+                            && !inst.isRcWeak() && inst.getOperands().size() == 1
+                            && inst.getOperands().getFirst() instanceof Constant name && name.getValue() instanceof String;
+                    if (array || list || holder) {
+                        if (array && !frameArray && (!inst.isRcCyclic() || inst.isRcWeak())) continue;
                         // NEW's weak-target flag includes UNKNOWN from unrelated Reference stores.
                         // Prove every alias locally instead: no approved use publishes a weak reference.
                         if (loops == null) loops = computeLoopBlocks(f);
-                        if (!loops.contains(block) && localUsesOnly(f, inst)) {
+                        if (!loops.contains(block) && localUsesOnly(f, inst, holder ? module : null)) {
+                            // Private holders and typed arrays retain heap ownership without graph edges.
+                            inst.setRcCyclic(false);
+                            if (holder || (array && !frameArray)) continue;
                             inst.setStackAllocated(true);
                             inst.setPrivateList(list);
-                            inst.setRcCyclic(false);
                             inst.setRcHold(-1);
                             if (array) arrays++; else lists++;
                         }
@@ -362,16 +370,64 @@ public class ScalarReplacer {
                     String name = extractCalleeName(inst);
                     if (name == null || !name.endsWith(".iterator()Ljava/util/Iterator;")) continue;
                     if (loops == null) loops = computeLoopBlocks(f);
-                    if (loops.contains(block) || !localUsesOnly(f, inst)) continue;
+                    if (loops.contains(block) || !localUsesOnly(f, inst, null)) continue;
                     inst.setLocalIterator(true);
                     count++;
                 }
             }
+            if (lists + arrays != 0) {
+                compactHolds(f);
+                // Frame-owned arrays and lists still require an unwind record.
+                if (f.getRcHolds() == 0) f.setRcHolds(1);
+            }
+            reuseTemporaryHolds(f);
             return new Counts(count, lists, arrays);
         });
         System.out.println("Frame sites: iterators=" + counts.stream().mapToInt(Counts::iterators).sum()
                 + " lists=" + counts.stream().mapToInt(Counts::lists).sum()
                 + " arrays=" + counts.stream().mapToInt(Counts::arrays).sum());
+    }
+
+    static void reuseTemporaryHolds(Function f) {
+        BasicBlock block = f.getEntryBlock();
+        if (f.getRcHolds() < 2 || block == null || f.getBlocks().size() != 1
+                || !(block.getTerminator() instanceof ReturnTerminator)
+                || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) return;
+        // A field borrow, local copy or returned alias may outlive its owner's last explicit use.
+        Map<Value, Integer> last = new java.util.IdentityHashMap<>();
+        int[] writes = new int[f.getRcHolds()];
+        List<Instruction> body = block.getInstructions();
+        for (int i = 0; i < body.size(); i++) {
+            Instruction inst = body.get(i);
+            if (inst.getRcHold() >= 0) writes[inst.getRcHold()]++;
+            int end = switch (inst.getOpcode()) {
+                case EQ, NE, INSTANCEOF, ARRAYLENGTH -> i;
+                default -> Integer.MAX_VALUE;
+            };
+            for (Value v : inst.getOperands()) last.merge(v, end, Integer::max);
+        }
+        int slot = -1, until = -1;
+        boolean changed = false;
+        for (int i = 0; i < body.size(); i++) {
+            Instruction inst = body.get(i);
+            Value value = inst.getResult();
+            if (inst.getRcHold() < 0 || writes[inst.getRcHold()] != 1 || value == null
+                    || inst.isRcWeak() || inst.isStackAllocated() || inst.isRcManagedArray()
+                    || inst.isPolymorphicSignature() || terminatorUses(block.getTerminator(), value)) continue;
+            switch (inst.getOpcode()) {
+                case GET_STATIC, GET_FIELD, ALOAD, STATIC_CALL, SPECIAL_CALL, INTERFACE_CALL, VIRTUAL_CALL -> { }
+                default -> { continue; }
+            }
+            int end = last.getOrDefault(value, i);
+            if (end == Integer.MAX_VALUE || i <= until) continue;
+            if (slot < 0) slot = inst.getRcHold();
+            else {
+                inst.setRcHold(slot);
+                changed = true;
+            }
+            until = end;
+        }
+        if (changed) compactHolds(f);
     }
 
     // Exact ArrayList receivers only. Iterators, views, callbacks and exported buffers can outlive the frame.
@@ -394,7 +450,41 @@ public class ScalarReplacer {
         };
     }
 
-    private static boolean localUsesOnly(Function f, Instruction factory) {
+    // A constructor may initialize this holder, but cannot publish it or invoke user code.
+    static boolean privateConstructor(Module module, String name) {
+        if (name == null || !name.contains(".<init>(")) return false;
+        String symbol = LlvmRuntime.mangleCallable(name);
+        Function ctor = module.getFunction(symbol);
+        if (ctor == null || !symbol.equals(ctor.getName()) || ctor.isJniNative()
+                || module.getFunction("__jnative_" + symbol) != null
+                || ctor.getParameters().isEmpty() || ctor.getBlocks().size() != 1
+                || ctor.getEntryBlock() == null || !(ctor.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
+                || ret.getValue() != null || (ctor.getTryCatchRanges() != null && !ctor.getTryCatchRanges().isEmpty()))
+            return false;
+        Set<Value> self = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        self.add(ctor.getParameters().getFirst());
+        for (Instruction i : ctor.getEntryBlock().getInstructions()) {
+            List<Value> args = i.getOperands();
+            switch (i.getOpcode()) {
+                case NOP -> { }
+                case LOAD -> {
+                    if (i.getLocalIndex() == 0) self.add(i.getResult());
+                }
+                case SPECIAL_CALL -> {
+                    if (args.size() != 2 || !self.contains(args.getFirst())
+                            || !"java/lang/Object.<init>()V".equals(extractCalleeName(i))) return false;
+                }
+                case PUT_FIELD -> {
+                    if (args.size() != 3 || !self.contains(args.getFirst()) || self.contains(args.get(2))
+                            || i.isRcWeak()) return false;
+                }
+                default -> { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static boolean localUsesOnly(Function f, Instruction factory, Module holderModule) {
         Set<Value> aliases = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         aliases.add(factory.getResult());
         Set<Integer> slots = new HashSet<>();
@@ -441,7 +531,15 @@ public class ScalarReplacer {
                     if (!aliases.contains(args.getFirst())
                             || !java.util.Collections.disjoint(args.subList(1, args.size()), aliases)) return false;
                     if (factory.getOpcode() == Opcode.NEW) {
-                        if (!privateListCall(use)) return false;
+                        if (holderModule == null) {
+                            if (!privateListCall(use)) return false;
+                        } else if (use.getOpcode() == Opcode.SPECIAL_CALL) {
+                            String ctor = extractCalleeName(use);
+                            Object owner = ((Constant) factory.getOperands().getFirst()).getValue();
+                            if (ctor == null || !ctor.startsWith(owner + ".<init>(")
+                                    || !privateConstructor(holderModule, ctor)) return false;
+                        } else if (use.isRcWeak() || (use.getOpcode() != Opcode.GET_FIELD
+                                && use.getOpcode() != Opcode.PUT_FIELD)) return false;
                     } else if (use.getOpcode() != Opcode.ALOAD && use.getOpcode() != Opcode.ARRAYLENGTH
                             && !(use.getOpcode() == Opcode.ASTORE && use.isRcStore())) return false;
                     calls.add(use);

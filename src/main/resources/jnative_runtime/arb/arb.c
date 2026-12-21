@@ -1,9 +1,10 @@
 static JnArbShard jn_arb_shards[1u << JN_ARB_SHARD_BITS];
 JN_LINE(int64_t, jn_arb_birth_rank, 0);
 #define jn_arb_birth_rank (jn_arb_birth_rank_line.v)
-static JnArbReaders     jn_arb_readers[JN_ARB_READER_SLOTS];
-JN_LINE(int, jn_arb_writer, 0);
-#define jn_arb_writer (jn_arb_writer_line.v)
+// Nonnegative gates select a reader bank. Only topology writers close both banks.
+static JnArbReaders     jn_arb_readers[2 * JN_ARB_READER_SLOTS];
+JN_LINE(int, jn_arb_gate, 0);
+#define jn_arb_gate (jn_arb_gate_line.v)
 JN_LINE(jn_mutex_t, jn_arb_write_lock, JN_MUTEX_INITIALIZER);
 #define jn_arb_write_lock (jn_arb_write_lock_line.v)
 JN_LINE(jn_mutex_t, jn_arb_gate_lock, JN_MUTEX_INITIALIZER);
@@ -21,6 +22,8 @@ static __thread int     jn_arb_read_depth;
 static __thread int     jn_arb_writing;
 static __thread int     jn_arb_local_repair;
 static uint64_t jn_stat_arb_local, jn_stat_arb_global, jn_stat_arb_waits;
+static uint64_t jn_stat_arb_trylocks, jn_stat_arb_failed, jn_stat_arb_retries;
+static uint64_t jn_stat_arb_components, jn_stat_arb_component_nodes, jn_stat_arb_source_targets;
 // Local repair fallbacks: 0 trylock contention, 1 node limit, 2 dead not gone, 3 state/rank, 4 source.
 static uint64_t jn_stat_arb_fail[5];
 static jn_mutex_t       jn_arb_slow_lock = JN_MUTEX_INITIALIZER;
@@ -30,7 +33,7 @@ static JnArbNode**      jn_arb_slow;
 static size_t           jn_arb_slow_n;
 static size_t           jn_arb_slow_cap;
 static size_t           jn_arb_slow_head;
-static __thread void**  jn_arb_dead;
+static __thread JnDying* jn_arb_dead;
 static __thread size_t  jn_arb_dead_n;
 static __thread size_t  jn_arb_dead_cap;
 static __thread int     jn_arb_draining;
@@ -57,16 +60,22 @@ static void jn_arb_read_enter(void) {
     if (jn_arb_writing) return;
     if (jn_arb_read_depth++ > 0) return;
     if (jn_arb_slot < 0) jn_arb_slot = __atomic_fetch_add(&jn_arb_slot_counter, 1, __ATOMIC_RELAXED) & (JN_ARB_READER_SLOTS - 1);
-    JnArbReaders* r = &jn_arb_readers[jn_arb_slot];
+    int slot = jn_arb_slot & (JN_ARB_READER_SLOTS - 1);
     for (;;) {
-        __atomic_add_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) return;
-        jn_arb_drop_reader(r);
-        if (!__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) continue;
+        int bank = __atomic_load_n(&jn_arb_gate, __ATOMIC_SEQ_CST);
+        if (bank >= 0) {
+            jn_arb_slot = bank + slot;
+            JnArbReaders* r = &jn_arb_readers[jn_arb_slot];
+            __atomic_add_fetch(&r->n, 1, __ATOMIC_SEQ_CST);
+            // Do not dereference a mapping until admission is validated.
+            if (__atomic_load_n(&jn_arb_gate, __ATOMIC_SEQ_CST) == bank) return;
+            jn_arb_drop_reader(r);
+            continue;
+        }
         jn_mutex_lock(&jn_arb_gate_lock);
         if (jn_stats_on) __atomic_add_fetch(&jn_stat_arb_waits, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&jn_arb_gate_waiters, 1, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&jn_arb_writer, __ATOMIC_SEQ_CST)) pthread_cond_wait(&jn_arb_gate_cond, &jn_arb_gate_lock);
+        while (__atomic_load_n(&jn_arb_gate, __ATOMIC_SEQ_CST) < 0) pthread_cond_wait(&jn_arb_gate_cond, &jn_arb_gate_lock);
         __atomic_sub_fetch(&jn_arb_gate_waiters, 1, __ATOMIC_SEQ_CST);
         jn_mutex_unlock(&jn_arb_gate_lock);
     }
@@ -86,10 +95,9 @@ static void jn_arb_read_exit(void) {
     if (jn_arb_read_leave() && jn_arb_dead_n) jn_arb_drain();
 }
 
-static void jn_arb_write_enter(void) {
-    jn_mutex_lock(&jn_arb_write_lock);
-    __atomic_store_n(&jn_arb_writer, 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < JN_ARB_READER_SLOTS; i++) {
+// The write lock serializes bank reuse and the single condition-variable waiter.
+static void jn_arb_wait_readers(int bank) {
+    for (int i = bank; i < bank + JN_ARB_READER_SLOTS; i++) {
         for (unsigned spin = 0; __atomic_load_n(&jn_arb_readers[i].n, __ATOMIC_SEQ_CST); spin++) {
             if (spin < 32) {
                 jn_spin_pause(spin);
@@ -105,12 +113,18 @@ static void jn_arb_write_enter(void) {
             break;
         }
     }
+}
+
+static void jn_arb_write_enter(void) {
+    jn_mutex_lock(&jn_arb_write_lock);
+    int bank = __atomic_exchange_n(&jn_arb_gate, -1, __ATOMIC_SEQ_CST);
+    jn_arb_wait_readers(bank);
     jn_arb_writing = 1;
 }
 
 static void jn_arb_write_exit(void) {
     jn_arb_writing = 0;
-    __atomic_store_n(&jn_arb_writer, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&jn_arb_gate, 0, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&jn_arb_gate_waiters, __ATOMIC_SEQ_CST) != 0) {
         jn_mutex_lock(&jn_arb_gate_lock);
         pthread_cond_broadcast(&jn_arb_gate_cond);
@@ -130,8 +144,11 @@ static void jn_arb_node_unlock(JnArbNode* n) {
 }
 
 static int jn_arb_node_trylock(JnArbNode* n) {
-    return !__atomic_load_n(&n->lock, __ATOMIC_RELAXED)
+    JN_STAT_INC(jn_stat_arb_trylocks);
+    int acquired = !__atomic_load_n(&n->lock, __ATOMIC_RELAXED)
         && !__atomic_exchange_n(&n->lock, (uint8_t)1, __ATOMIC_ACQUIRE);
+    if (!acquired) JN_STAT_INC(jn_stat_arb_failed);
+    return acquired;
 }
 
 static JnArbShard* jn_arb_shard(uintptr_t h) {
@@ -678,15 +695,16 @@ static void jn_arb_ref_unlink(JnArbRef* ref) {
     jn_pool_free(&jn_arb_ref_pool, &jn_arb_ref_local, JN_ARB_REF_ID(ref));
 }
 
-static void jn_arb_defer_dead(void* obj) {
+static void jn_arb_defer_dead(void* obj, JnRcInfo* info) {
     if (jn_arb_dead_n == jn_arb_dead_cap) {
         size_t cap = jn_arb_dead_cap == 0 ? 64 : jn_arb_dead_cap * 2;
-        void** grown = (void**)realloc(jn_arb_dead, cap * sizeof(void*));
+        JnDying* grown = cap > jn_arb_dead_cap && cap <= SIZE_MAX / sizeof(*grown)
+            ? (JnDying*)realloc(jn_arb_dead, cap * sizeof(*grown)) : NULL;
         if (grown == NULL) __jnative_throw_out_of_memory_error_ctx("arborescent reclamation");
         jn_arb_dead = grown;
         jn_arb_dead_cap = cap;
     }
-    jn_arb_dead[jn_arb_dead_n++] = obj;
+    jn_arb_dead[jn_arb_dead_n++] = (JnDying){obj, info};
 }
 
 // The caller holds the node lock or exclusive graph access.
@@ -730,8 +748,8 @@ static void jn_arb_drain(void) {
     if (jn_arb_draining || jn_arb_read_depth != 0 || jn_arb_writing) return;
     jn_arb_draining = 1;
     while (jn_arb_dead_n != 0) {
-        void* obj = jn_arb_dead[--jn_arb_dead_n];
-        jn_rc_release_now(obj);
+        JnDying dead = jn_arb_dead[--jn_arb_dead_n];
+        jn_rc_release_known(dead.object, dead.info);
     }
     jn_arb_draining = 0;
 }
@@ -834,7 +852,7 @@ static void jn_arb_reattach_locked(JnArbNode* n) {
                 jn_arb_trace("reattach-dead", n, NULL);
                 n->state |= JN_ARB_DEAD;
                 jn_arb_node_unlock(n);
-                jn_arb_defer_dead(JN_ARB_OBJ(n->obj));
+                jn_arb_defer_dead(JN_ARB_OBJ(n->obj), NULL);
                 return;
             }
             if (!(n->state & JN_ARB_SLOW) &&
@@ -849,6 +867,7 @@ static void jn_arb_reattach_locked(JnArbNode* n) {
             if (cand == n) continue;
             if ((uintptr_t)cand < (uintptr_t)n) {
                 if (!jn_arb_node_trylock(cand)) {
+                    JN_STAT_INC(jn_stat_arb_retries);
                     restart = 1;
                     break;
                 }
@@ -892,6 +911,7 @@ static void jn_arb_lock_pair(JnArbNode* a, JnArbNode* b) {
 }
 
 static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
+    if (jn_classes) jn_class_event(src, JN_EDGE);
     if (jn_birth) {
         JnLife* life = jn_life_for(src, owner);
         if (life) __atomic_add_fetch(&life->edge_add, 1, __ATOMIC_RELAXED);
@@ -958,7 +978,7 @@ static void jn_arb_root_zero_locked(void* p, uint32_t* word, JnRcInfo* info) {
     JnArbNode* n = jn_arb_find_known(p, info);
     if (!n && word && jn_rc_claim_zero(p, word)) {
         n = jn_arb_find_known(p, info);
-        if (!n) jn_arb_defer_dead(p);
+        if (!n) jn_arb_defer_dead(p, info);
         else jn_rc_unretire(word);
     }
     if (n != NULL) {
@@ -999,24 +1019,11 @@ static void jn_arb_free_retired_locked(void) {
     while (jn_arb_retired_n != 0) jn_arb_node_free(jn_arb_retired[--jn_arb_retired_n]);
 }
 
-// Unmapped nodes cannot be acquired by new readers. Wait for each
-// pre-existing slot to quiesce individually, without stopping arrivals
-// on unrelated slots. Bound waiting on heavily shared slots.
+// New readers cannot acquire unmapped nodes. Drain only the pre-unmap epoch.
 static void jn_arb_reclaim_unmapped(void) {
     jn_mutex_lock(&jn_arb_write_lock);
-    for (int i = 0; i < JN_ARB_READER_SLOTS; i++) {
-        unsigned spins = 0;
-        while (__atomic_load_n(&jn_arb_readers[i].n, __ATOMIC_SEQ_CST)) {
-            if (++spins == 64) {
-                jn_mutex_unlock(&jn_arb_write_lock);
-                jn_arb_write_enter();
-                jn_arb_free_retired_locked();
-                jn_arb_write_exit();
-                return;
-            }
-            jn_spin_pause(spins);
-        }
-    }
+    int bank = __atomic_fetch_xor(&jn_arb_gate, JN_ARB_READER_SLOTS, __ATOMIC_SEQ_CST);
+    jn_arb_wait_readers(bank);
     jn_arb_free_retired_locked();
     jn_mutex_unlock(&jn_arb_write_lock);
 }
@@ -1396,8 +1403,10 @@ static void jn_arb_repair(JnArbNode* root) {
     for (size_t i = 0; i < loose.n; i++) {
         JnArbNode* l = loose.items[i];
         jn_arb_detach(l);
-        jn_arb_unmap(l);
-        jn_arb_defer_dead(JN_ARB_OBJ(l->obj));
+        void* obj = JN_ARB_OBJ(l->obj);
+        JnRcInfo* info = jn_rc_of(obj);
+        jn_arb_unmap_known(l, info);
+        jn_arb_defer_dead(obj, info);
         if (!(l->state & JN_ARB_SLOW)) {
             if (jn_arb_local_repair) jn_arb_retire_node(l);
             else jn_arb_node_free(l);
@@ -1444,15 +1453,15 @@ static int jn_arb_local_lock(JnArbNode** nodes, size_t* count, JnArbNode* node) 
 
 // Keep detached sources private until all readers of the old mappings
 // have quiesced. Destructors may reenter the graph, so drain afterwards.
-static __thread JnArbNode* jn_arb_sources[JN_RECON_CHUNK];
+static __thread struct { JnArbNode* node; JnRcInfo* info; } jn_arb_sources[JN_RECON_CHUNK];
 static __thread size_t jn_arb_sources_n;
 
 static void jn_arb_finish_sources(void) {
     if (!jn_arb_sources_n) return;
     if (jn_stats_on) __atomic_add_fetch(&jn_stat_arb_local, jn_arb_sources_n, __ATOMIC_RELAXED);
     while (jn_arb_sources_n) {
-        JnArbNode* root = jn_arb_sources[--jn_arb_sources_n];
-        jn_arb_defer_dead(JN_ARB_OBJ(root->obj));
+        JnArbNode* root = jn_arb_sources[--jn_arb_sources_n].node;
+        jn_arb_defer_dead(JN_ARB_OBJ(root->obj), jn_arb_sources[jn_arb_sources_n].info);
         jn_arb_retire_node(root);
     }
     jn_arb_reclaim_unmapped();
@@ -1463,7 +1472,8 @@ static void jn_arb_finish_sources(void) {
 // direct targets. Never block on another endpoint while holding the root.
 static int jn_arb_try_source_locked(JnArbNode* root, int queued) {
     if (!queued && jn_arb_sources_n == JN_RECON_CHUNK) return 0;
-    JnArbNode* nodes[JN_ARB_LOCAL_MAX] = {root};
+    JnArbNode* nodes[JN_ARB_LOCAL_MAX];
+    nodes[0] = root;
     size_t count = 1;
     int handled = 0;
     for (JnArbRef* r = JN_ARB_REF(root->outgoing); r; r = JN_ARB_REF(r->next_out)) {
@@ -1481,14 +1491,16 @@ static int jn_arb_try_source_locked(JnArbNode* root, int queued) {
         jn_arb_unmap_known(root, info);
         jn_arb_local_repair = 0;
         if (queued) {
-            jn_arb_defer_dead(obj);
+            jn_arb_defer_dead(obj, info);
             jn_arb_retire_node(root);
         } else {
-            jn_arb_sources[jn_arb_sources_n++] = root;
+            jn_arb_sources[jn_arb_sources_n].node = root;
+            jn_arb_sources[jn_arb_sources_n++].info = info;
         }
     }
     handled = 1;
 done:
+    if (jn_stats_on) __atomic_add_fetch(&jn_stat_arb_source_targets, count - 1, __ATOMIC_RELAXED);
     while (count > 1) jn_arb_node_unlock(nodes[--count]);
     return handled;
 }
@@ -1530,15 +1542,18 @@ static int jn_arb_try_component(JnArbNode* root) {
     }
     // Only the parent tree can become loose. Lock its incident edges and
     // the ancestor chains that adoption may rerank, including external parents.
-    JnArbNode* tree[JN_ARB_LOCAL_MAX] = {root};
+    JnArbNode* tree[JN_ARB_LOCAL_MAX];
+    tree[0] = root;
     size_t tree_n = 1;
     why = 1;
     for (size_t i = 0; i < tree_n; i++) {
         JnArbNode* v = tree[i];
         if (v->nrefs > jn_arb_local_limit) goto done;
         for (JnArbRef* r = JN_ARB_REF(v->incoming); r; r = JN_ARB_REF(r->next_in)) {
+            // Tree insertion already locked this parent and its entire path to root.
+            if (r->from == v->parent) continue;
             JnArbNode* from = JN_ARB_NODE(r->from);
-            for (size_t depth = 0; from; depth++) {
+            for (size_t depth = 0; from && from != root; depth++) {
                 if (depth == jn_arb_local_limit) goto done;
                 if (!jn_arb_local_lock(nodes, &count, from)) { why = count == jn_arb_local_limit; goto done; }
                 from = JN_ARB_NODE(from->parent);
@@ -1564,7 +1579,11 @@ static int jn_arb_try_component(JnArbNode* root) {
     jn_arb_local_repair = 0;
     handled = 1;
 done:
-    if (!handled && jn_stats_on) __atomic_add_fetch(&jn_stat_arb_fail[why], 1, __ATOMIC_RELAXED);
+    if (jn_stats_on) {
+        __atomic_add_fetch(&jn_stat_arb_components, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&jn_stat_arb_component_nodes, count, __ATOMIC_RELAXED);
+        if (!handled) __atomic_add_fetch(&jn_stat_arb_fail[why], 1, __ATOMIC_RELAXED);
+    }
     while (count) jn_arb_node_unlock(nodes[--count]);
     return handled;
 }
@@ -1667,21 +1686,18 @@ static void jn_arb_rebalance(void) {
     free(list.items);
 }
 
-static int jn_arb_static_release(void* p) {
-    uint32_t* word = jn_rc_word_locked(p);
-    if (word == NULL) return 1;
+static void jn_arb_static_release(void* p, JnRcRef* ref) {
     jn_arb_read_enter();
     int release = 0;
-    if (jn_arb_find(p) == NULL) {
-        release = jn_rc_claim_zero(p, word);
-        if (release && jn_arb_find(p) != NULL) {
-            jn_rc_unretire(word);
+    if (jn_arb_find_known(p, ref->info) == NULL) {
+        release = jn_rc_claim_zero(p, ref->word);
+        if (release && jn_arb_find_known(p, ref->info) != NULL) {
+            jn_rc_unretire(ref->word);
             release = 0;
         }
     }
-    if (release) jn_arb_defer_dead(p);
+    if (release) jn_arb_defer_dead(p, ref->info);
     jn_arb_read_exit();
-    return 0;
 }
 
 static void jn_arb_thread_exit(void) {

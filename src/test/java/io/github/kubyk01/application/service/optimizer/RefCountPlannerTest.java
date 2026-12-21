@@ -1,7 +1,9 @@
 package io.github.kubyk01.application.service.optimizer;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
+import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToGraph;
 import io.github.kubyk01.domain.ir.*;
 import java.util.Map;
@@ -38,6 +40,24 @@ class RefCountPlannerTest {
     }
 
     @Test
+    void publishingReceiverDisqualifiesPrivateConstructor() {
+        var module = new io.github.kubyk01.domain.ir.Module();
+        String name = "example/Item.<init>()V";
+        var ctor = new Function(LlvmRuntime.mangleCallable(name), Type.VOID);
+        ctor.addParameter(parameter);
+        ctor.addBlock(block);
+        ctor.setEntryBlock(block);
+        module.addFunction(ctor);
+        block.addInstruction(new Instruction(Opcode.SPECIAL_CALL).addOperand(parameter)
+                .addOperand(new Constant(type, "java/lang/Object.<init>()V")));
+        block.setTerminator(new ReturnTerminator(null));
+        assertTrue(ScalarReplacer.privateConstructor(module, name));
+        block.addInstruction(new Instruction(Opcode.PUT_STATIC).addOperand(new Constant(type, "example/Item.shared"))
+                .addOperand(parameter));
+        assertFalse(ScalarReplacer.privateConstructor(module, name));
+    }
+
+    @Test
     void parameterThroughLocalAndCastNeedsNoAdditionalRoot() {
         add(Opcode.STORE, parameter);
         var load = add(Opcode.LOAD, null);
@@ -57,5 +77,74 @@ class RefCountPlannerTest {
         plan(load.getResult());
         assertTrue(incoming.getRcHold() >= 0);
         assertEquals(1, method.getRcHolds());
+    }
+
+    @Test
+    void onlyProvenEmptyArrayCaptureCanDropCycleTracking() {
+        var graph = new PointsToGraph();
+        var planner = new RefCountPlanner(null, new DependencyResolver(), new AliasAnalysisResult(graph, Map.of()),
+                null, null, null, null, null);
+        var array = add(Opcode.NEW_ARRAY, new Constant(Type.INT, 0));
+        array.getResult().setType(Type.array(type));
+        var site = AllocationSite.of("testEmptyCapture", 0, "[Lexample/Item;", Type.array(type));
+        graph.putAllocationSite(site, array.getResult());
+        var cast = add(Opcode.CHECKCAST, array.getResult());
+        graph.add(cast.getResult(), site);
+        assertTrue(planner.closedCapture(cast.getResult()));
+        graph.add(parameter, site);
+        assertFalse(planner.closedCapture(parameter));
+        graph.add(cast.getResult(), AllocationSite.UNKNOWN);
+        assertFalse(planner.closedCapture(cast.getResult()));
+    }
+
+    @Test
+    void typedArrayKeepsItsHeapRootAndTracksCyclesIfPublished() {
+        var module = new io.github.kubyk01.domain.ir.Module();
+        module.addFunction(method);
+        method.addParameter(parameter);
+        method.addBlock(block);
+        method.setEntryBlock(block);
+        var array = add(Opcode.NEW_ARRAY, new Constant(Type.INT, 1));
+        array.addOperand(new Constant(type, "example/Item"));
+        array.getResult().setType(Type.array(type));
+        array.setRcManagedArray(true);
+        array.setRcCyclic(true);
+        array.setRcHold(0);
+        method.setRcHolds(1);
+        var store = new Instruction(Opcode.ASTORE).addOperand(array.getResult())
+                .addOperand(new Constant(Type.INT, 0)).addOperand(parameter);
+        store.setRcStore(true);
+        block.addInstruction(store);
+        block.setTerminator(new ReturnTerminator(parameter));
+        ScalarReplacer.planFrameAllocations(module, null);
+        assertFalse(array.isRcCyclic());
+        assertFalse(array.isStackAllocated());
+        assertEquals(0, array.getRcHold());
+        array.setRcCyclic(true);
+        block.addInstruction(new Instruction(Opcode.STATIC_CALL).addOperand(array.getResult()));
+        ScalarReplacer.planFrameAllocations(module, null);
+        assertTrue(array.isRcCyclic());
+    }
+
+    @Test
+    void onlyDisjointTemporaryHoldsShareSlots() {
+        var first = add(Opcode.STATIC_CALL, null);
+        var overlap = add(Opcode.STATIC_CALL, null);
+        add(Opcode.INSTANCEOF, first.getResult());
+        var later = add(Opcode.STATIC_CALL, null);
+        var returned = add(Opcode.STATIC_CALL, null);
+        method.addBlock(block);
+        method.setEntryBlock(block);
+        block.setTerminator(new ReturnTerminator(returned.getResult()));
+        first.setRcHold(0);
+        overlap.setRcHold(1);
+        later.setRcHold(2);
+        returned.setRcHold(3);
+        method.setRcHolds(4);
+        ScalarReplacer.reuseTemporaryHolds(method);
+        assertEquals(3, method.getRcHolds());
+        assertEquals(first.getRcHold(), later.getRcHold());
+        assertNotEquals(first.getRcHold(), overlap.getRcHold());
+        assertNotEquals(later.getRcHold(), returned.getRcHold());
     }
 }

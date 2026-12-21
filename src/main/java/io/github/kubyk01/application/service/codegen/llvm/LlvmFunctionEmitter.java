@@ -167,6 +167,8 @@ public class LlvmFunctionEmitter {
         trampolinePops.clear();
         blockExitRedirects.clear();
 
+        returnedFieldLoad = returnedFieldLoad(func);
+        forwardReturn = canForwardReturn(func);
         StringBuilder signature = new StringBuilder();
         signature.append("define ")
                 .append(LlvmTypeMapper.toLlvmType(func.getReturnType()))
@@ -181,6 +183,8 @@ public class LlvmFunctionEmitter {
         if (funcName.startsWith(LAZY_CLINIT_WRAPPER_PREFIX)
                 || funcName.endsWith(CLINIT_SUFFIX)) {
             signature.append(" noinline");
+        } else if (returnedFieldLoad != null || forwardReturn) {
+            signature.append(" inlinehint");
         }
         signature.append(" \"frame-pointer\"=\"all\" {\n");
 
@@ -190,8 +194,6 @@ public class LlvmFunctionEmitter {
 
         currentEntryBlock = func.getEntryBlock();
         heldInline.clear();
-        returnedFieldLoad = returnedFieldLoad(func);
-        forwardReturn = canForwardReturn(func);
         rcHoldCount = returnedFieldLoad == null && !forwardReturn ? func.getRcHolds() : 0;
         if (rcHoldCount == 0 && !isLeafReferenceStore(func)
                 && func.getBlocks().stream().flatMap(block -> block.getInstructions().stream())
@@ -799,27 +801,51 @@ public class LlvmFunctionEmitter {
                 && "i8*".equals(LlvmTypeMapper.toLlvmType(load.getResult().getType())) ? load : null;
     }
 
-    private static boolean canForwardReturn(Function f) {
+    static boolean canForwardReturn(Function f) {
         BasicBlock block = f.getEntryBlock();
         if (f.getRcHolds() < 1 || block == null || f.getBlocks().size() != 1
                 || block.getInstructions().isEmpty()
                 || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
                 || !(block.getTerminator() instanceof ReturnTerminator ret)) return false;
         List<Instruction> body = block.getInstructions();
-        Instruction call = body.getLast();
+        int tail = body.size() - 1;
+        while (tail > 0 && body.get(tail).getOpcode() == Opcode.NOP) tail--;
+        Instruction call = body.get(tail);
         if (call.getOpcode() != Opcode.VIRTUAL_CALL && call.getOpcode() != Opcode.INTERFACE_CALL
                 && call.getOpcode() != Opcode.STATIC_CALL && call.getOpcode() != Opcode.SPECIAL_CALL) return false;
         if (call.isPolymorphicSignature() || call.isRcStore() || call.isRcWeak()
                 || call.isRcManagedArray() || call.isStackAllocated() || call.getRcHold() < 0
                 || call.getResult() == null || call.getResult() != ret.getValue()
                 || !"i8*".equals(LlvmTypeMapper.toLlvmType(call.getResult().getType()))) return false;
-        // LOADs of untouched argument slots have the same lifetime as the
-        // parameters. No STORE, allocation or earlier call may intervene.
+        // Local reference copies preserve the caller's root. Reject arbitrary producers.
         Set<Value> args = Collections.newSetFromMap(new IdentityHashMap<>());
         args.addAll(f.getParameters());
-        for (int i = 0; i + 1 < body.size(); i++) {
+        Set<Integer> copies = new HashSet<>();
+        for (int i = 0; i < tail; i++) {
             Instruction load = body.get(i);
             if (load.getOpcode() == Opcode.NOP) continue;
+            if (load.getOpcode() == Opcode.STORE && load.getLocalIndex() >= 0
+                    && load.getOperands().size() == 1 && args.contains(load.getOperands().getFirst())
+                    && load.getRcHold() < 0 && !load.isRcWeak() && !load.isRcStore()
+                    && "i8*".equals(LlvmTypeMapper.toLlvmType(load.getOperands().getFirst().getType()))) {
+                copies.add(load.getLocalIndex());
+                if (load.getResult() != null) args.add(load.getResult());
+                continue;
+            }
+            if (load.getOpcode() == Opcode.LOAD && copies.contains(load.getLocalIndex())) {
+                if (load.getResult() == null || load.isRcWeak() || load.isRcStore() || load.isRcManagedArray()
+                        || !"i8*".equals(LlvmTypeMapper.toLlvmType(load.getResult().getType()))) return false;
+                args.add(load.getResult());
+                continue;
+            }
+            // A successful reference check preserves the caller's root and object identity.
+            if (load.getOpcode() == Opcode.CHECKCAST && !load.getOperands().isEmpty()
+                    && args.contains(load.getOperands().getFirst()) && load.getResult() != null
+                    && load.getRcHold() < 0 && !load.isRcWeak() && !load.isRcStore()
+                    && !load.isStackAllocated() && !load.isRcManagedArray()) {
+                args.add(load.getResult());
+                continue;
+            }
             if (!argumentLoad(f, load)) return false;
             args.add(load.getResult());
         }
