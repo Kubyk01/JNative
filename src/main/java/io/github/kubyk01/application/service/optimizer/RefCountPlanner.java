@@ -1713,6 +1713,8 @@ final class RefCountPlanner {
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() != null) functions.add(f);
         }
+        // Resolve weak loads before inferring which parameter owns a returned value.
+        List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         Map<String, List<Function>> waiting = new HashMap<>();
         ArrayDeque<Function> pending = new ArrayDeque<>(functions);
         while (!pending.isEmpty()) {
@@ -1726,7 +1728,6 @@ final class RefCountPlanner {
             List<Function> callers = waiting.remove(f.getName());
             if (callers != null) pending.addAll(callers);
         }
-        List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         collectStaticRoots(functions);
         collectFinalStatics(functions);
         writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
@@ -1887,6 +1888,13 @@ final class RefCountPlanner {
                 returned = argument;
                 continue;
             }
+            // A strong final field is rooted for the lifetime of its owner.
+            // This summary describes lifetime only, never pointer equality.
+            if (inst.getOpcode() == Opcode.GET_FIELD && isBorrowCandidate(inst) && isFinalFieldLoad(inst)) {
+                returned = inst.getOperands().getFirst();
+                if (!isReference(returned)) return -1;
+                continue;
+            }
             if (inst.getOpcode() == Opcode.LOAD) {
                 slot = inst.getLocalIndex();
                 if (slot < 0) return -1;
@@ -1906,7 +1914,7 @@ final class RefCountPlanner {
     }
 
     // Only direct calls may use this summary. A points-to hint cannot prove
-    // that an overriding method returns the same argument.
+    // that an overriding method borrows from the same argument.
     private Value borrowedArgument(Instruction call) {
         boolean stat = call.getOpcode() == Opcode.STATIC_CALL;
         if (returnedParameters.isEmpty() || call.isPolymorphicSignature()

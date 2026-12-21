@@ -27,6 +27,7 @@ import io.github.kubyk01.application.service.optimizer.ScalarReplacer;
 import io.github.kubyk01.domain.analyzer.AnalyzerResult;
 import io.github.kubyk01.domain.analyzer.ClinitScheduleEntry;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
+import io.github.kubyk01.domain.analyzer.aliasanalysis.AllocationSite;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.PointsToSet;
 import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
@@ -726,9 +727,11 @@ public class Orchestrator implements OrchestratorPort {
                             || inst.getOperands().isEmpty() || inst.isPolymorphicSignature()) continue;
                     Value receiver = inst.getOperands().getFirst();
                     if (inst.getReceiverHint() != null || receiver == null || !(receiver.getPointsTo() instanceof PointsToSet sites)
-                            || sites.isEmpty() || sites.containsUnknown()) continue;
+                            || sites.isEmpty()) continue;
                     String hint = null;
                     for (var site : sites) {
+                        // Unknown receivers always retain the vtable miss path. This is never an exact callee.
+                        if (site == AllocationSite.UNKNOWN) continue;
                         String name = site.getTypeName();
                         if (name == null || site.getType() == null || site.getType().isArray()
                                 || site.getType().isUnknown() || (hint != null && !hint.equals(name))) {

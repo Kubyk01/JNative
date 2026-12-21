@@ -144,6 +144,46 @@ class RefCountPlannerTest {
     }
 
     @Test
+    void nestedPrivateStorageKeepsCountsButSkipsGraphOnlyWhileConfined() {
+        var module = new io.github.kubyk01.domain.ir.Module();
+        module.addFunction(method);
+        method.addParameter(parameter);
+        method.addBlock(block);
+        method.setEntryBlock(block);
+        var child = add(Opcode.NEW_ARRAY, new Constant(Type.INT, 1));
+        child.addOperand(new Constant(type, "example/Item"));
+        child.getResult().setType(Type.array(type));
+        var parent = add(Opcode.NEW_ARRAY, new Constant(Type.INT, 1));
+        parent.addOperand(new Constant(type, "[Lexample/Item;"));
+        parent.getResult().setType(Type.array(child.getResult().getType()));
+        parent.setRcManagedArray(true);
+        child.setRcManagedArray(true);
+        child.setRcHold(0);
+        parent.setRcHold(1);
+        method.setRcHolds(2);
+        var link = new Instruction(Opcode.ASTORE).addOperand(parent.getResult())
+                .addOperand(new Constant(Type.INT, 0)).addOperand(child.getResult());
+        link.setRcStore(true);
+        block.addInstruction(link);
+        block.setTerminator(new ReturnTerminator(parameter));
+        var publish = new Instruction(Opcode.PUT_STATIC).addOperand(new Constant(type, "example/Item.shared"))
+                .addOperand(parent.getResult());
+        block.addInstruction(publish);
+        parent.setRcCyclic(true);
+        child.setRcCyclic(true);
+        ScalarReplacer.planFrameAllocations(module, null);
+        assertTrue(parent.isRcCyclic());
+        assertTrue(child.isRcCyclic());
+        block.getInstructions().remove(publish);
+        ScalarReplacer.planFrameAllocations(module, null);
+        assertFalse(parent.isRcCyclic());
+        assertFalse(child.isRcCyclic());
+        assertTrue(link.isRcStore());
+        assertEquals(0, child.getRcHold());
+        assertFalse(child.isStackAllocated());
+    }
+
+    @Test
     void typedArrayKeepsItsHeapRootAndTracksCyclesIfPublished() {
         var module = new io.github.kubyk01.domain.ir.Module();
         module.addFunction(method);
@@ -162,6 +202,9 @@ class RefCountPlannerTest {
         store.setRcStore(true);
         block.addInstruction(store);
         block.setTerminator(new ReturnTerminator(parameter));
+        ScalarReplacer.planFrameAllocations(module, null, java.util.List.of());
+        assertTrue(array.isRcCyclic());
+        assertEquals(0, array.getRcHold());
         ScalarReplacer.planFrameAllocations(module, null);
         assertFalse(array.isRcCyclic());
         assertFalse(array.isStackAllocated());

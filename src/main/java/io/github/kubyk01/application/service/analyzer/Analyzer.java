@@ -2326,7 +2326,32 @@ public class Analyzer {
         System.out.println("Resolved " + resolved + " virtual calls from allocation origins");
     }
 
-    // Give each caller its own allocation site before points-to and escape analysis.
+    // Restrict cloning to operations with no local state or hidden call metadata.
+    static boolean inlineableLeaf(Function f) {
+        BasicBlock block = f.getEntryBlock();
+        if (block == null || f.getBlocks().size() != 1 || block.getInstructions().size() > 8
+                || !(block.getTerminator() instanceof ReturnTerminator ret) || ret.getValue() == null
+                || !ret.getValue().getType().equals(f.getReturnType())) return false;
+        for (Instruction i : block.getInstructions()) {
+            if (i.isPolymorphicSignature() || i.isRcWeak() || i.isRcStore()) return false;
+            switch (i.getOpcode()) {
+                case NOP, ADD, SUB, MUL, AND, OR, XOR, SHL, SHR, USHR, EQ, NE, LT, LE, GT, GE, CAST -> {}
+                case GET_FIELD -> {
+                    if (i.getOperands().size() != 2 || !(i.getOperands().get(1) instanceof Constant field)
+                            || !(field.getValue() instanceof String)) return false;
+                }
+                case LOAD -> {
+                    if (i.getResult() == null || !i.getOperands().isEmpty()
+                            || f.getParameters().stream().noneMatch(p -> p.getIndex() == i.getLocalIndex()
+                                && p.getType().equals(i.getResult().getType()))) return false;
+                }
+                default -> { return false; }
+            }
+        }
+        return ret.getValue() instanceof Parameter || ret.getValue() instanceof Temporary;
+    }
+
+    // Give each caller its own allocation and field sites before points-to and escape analysis.
     private static void inlineAllocationFactories(Module module, DependencyResolver resolver) {
         Map<String, Function> factories = new HashMap<>();
         Set<String> signatures = new HashSet<>();
@@ -2334,15 +2359,17 @@ public class Analyzer {
             if (f.getEntryBlock() == null || f.getBlocks().size() != 1 || f.isJniNative()
                     || f.getOwnerClass() == null
                     || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
-                    || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
-                    || !(ret.getValue() instanceof Temporary t) || t.getDefiningInstruction() == null
-                    || (t.getDefiningInstruction().getOpcode() != Opcode.NEW
-                        && t.getDefiningInstruction().getOpcode() != Opcode.NEW_ARRAY)) continue;
+                    || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)) continue;
             List<Instruction> body = f.getEntryBlock().getInstructions();
             if (body.size() > 12 || module.getFunction("__jnative_" + f.getName()) != null) continue;
+            boolean leaf = inlineableLeaf(f);
+            Temporary t = ret.getValue() instanceof Temporary tmp ? tmp : null;
+            if (!leaf && (t == null || t.getDefiningInstruction() == null
+                    || (t.getDefiningInstruction().getOpcode() != Opcode.NEW
+                        && t.getDefiningInstruction().getOpcode() != Opcode.NEW_ARRAY))) continue;
             int constructors = 0;
             boolean valid = true;
-            for (Instruction i : body) {
+            if (!leaf) for (Instruction i : body) {
                 if (i.getOpcode() == Opcode.NOP || i == t.getDefiningInstruction()) continue;
                 if (i.getOpcode() == Opcode.SPECIAL_CALL && i.getOperands().size() >= 2
                         && i.getOperands().getFirst() == t && i.getResult() == null
@@ -2354,7 +2381,7 @@ public class Analyzer {
                     break;
                 }
             }
-            if (!valid || constructors != (t.getDefiningInstruction().getOpcode() == Opcode.NEW ? 1 : 0)) continue;
+            if (!leaf && (!valid || constructors != (t.getDefiningInstruction().getOpcode() == Opcode.NEW ? 1 : 0))) continue;
             ClassNode cls = resolver.getClassNode(f.getOwnerClass());
             if (cls == null || cls.isExternal() || cls.getMethods() == null) continue;
             for (MethodNode m : cls.getMethods()) {
@@ -2391,6 +2418,7 @@ public class Analyzer {
                     Function f = factories.get(LlvmRuntime.mangleMethod(owner, name, desc));
                     if (f == null || f == caller || !owner.equals(f.getOwnerClass())
                             || f.getParameters().size() + 1 != call.getOperands().size()) continue;
+                    if (!f.getReturnType().equals(call.getResult().getType())) continue;
                     MethodNode method = resolver.getMethodNode(owner, name, desc);
                     if (method == null || method.isStatic() != stat || method.isCallerSensitive()
                             || (method.getAccess() & (Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE)) != 0) continue;
@@ -2398,12 +2426,23 @@ public class Analyzer {
                     for (Parameter param : f.getParameters()) {
                         int k = param.getOrdinal();
                         if (k < 0 || k >= f.getParameters().size()) break;
-                        args.put(param, call.getOperands().get(!stat && k == 0 ? 0 : k + 1));
+                        Value actual = call.getOperands().get(!stat && k == 0 ? 0 : k + 1);
+                        // Cloning bypasses the ABI's argument narrowing conversions.
+                        if (actual == null || actual.getType() == null
+                                || ((param.getType().isPrimitive() || actual.getType().isPrimitive())
+                                && !param.getType().equals(actual.getType()))) break;
+                        args.put(param, actual);
                     }
                     if (args.size() != f.getParameters().size()) continue;
                     List<Instruction> copies = new ArrayList<>();
                     for (Instruction src : f.getEntryBlock().getInstructions()) {
                         if (src.getOpcode() == Opcode.NOP) continue;
+                        if (src.getOpcode() == Opcode.LOAD) {
+                            for (Parameter param : f.getParameters()) {
+                                if (param.getIndex() == src.getLocalIndex()) args.put(src.getResult(), args.get(param));
+                            }
+                            continue;
+                        }
                         Instruction copy = new Instruction(src.getOpcode());
                         copy.setParent(block);
                         for (Value v : src.getOperands()) copy.addOperand(v instanceof Constant ? v : args.get(v));
@@ -2420,6 +2459,8 @@ public class Analyzer {
                     it.remove();
                     for (Instruction copy : copies) it.add(copy);
                     call.setOpcode(Opcode.CAST);
+                    call.setExactCallee(null);
+                    call.setReceiverHint(null);
                     call.getOperands().clear();
                     call.addOperand(result);
                     it.add(call);
@@ -2427,7 +2468,7 @@ public class Analyzer {
                 }
             }
         }
-        System.out.println("Inlined " + inlined + " allocation factories before alias analysis");
+        System.out.println("Inlined " + inlined + " factories and leaf calls before alias analysis");
     }
 
     private static String extractCalleeConstant(Instruction inst, int operandIdx) {

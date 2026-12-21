@@ -3665,6 +3665,13 @@ static void jn_zct_note(void* p) {
         JN_STAT_INC(jn_stat_zct_recent_hits);
         return;
     }
+    // Managed arrays and objects share the header. Only reject here; enqueue still
+    // requires a resolved layout, tracking check and the original atomic transition.
+    _Static_assert(OBJECT_RC_OFFSET == JAVA_ARR_RC_OFFSET, "common RC header");
+    if (!jn_stats_on && !jn_check_on && jn_obj_in_heap(p)) {
+        uint32_t state = __atomic_load_n(jn_obj_rc_word(p), __ATOMIC_RELAXED);
+        if (state & (JN_RC_COUNT | JN_RC_ZCT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED)) return;
+    }
     JnRcRef r;
     if (!jn_rc_get(p, &r)) return;
     if (jn_classes) jn_class_event(p, JN_NOTE);

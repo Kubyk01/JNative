@@ -1586,13 +1586,29 @@ public class LlvmGlobalEmitter {
                     String receiver = inst.getReceiverHint();
                     String exact = inst.getExactCallee();
                     if (exact != null) receiver = exact.substring(0, exact.lastIndexOf('.'));
-                    if (receiver == null) continue;
-                    var actual = byClass.get(receiver);
+                    if (receiver == null && (inst.getOpcode() != Opcode.INTERFACE_CALL
+                            || inst.isPolymorphicSignature())) continue;
                     String callee = LlvmUtil.extractCalleeName(inst);
-                    if (actual == null || callee == null) continue;
+                    if (callee == null) continue;
                     int dot = callee.lastIndexOf('.');
                     if (dot < 1) continue;
                     String owner = callee.substring(0, dot), sig = callee.substring(dot + 1);
+                    // A prediction only selects a guard. The original interface lookup handles misses.
+                    if (receiver == null) {
+                        receiver = switch (owner) {
+                            case "java/util/List", "java/util/Collection", "java/lang/Iterable" -> "java/util/ArrayList";
+                            case "java/util/Iterator" -> "java/util/ArrayList$Itr";
+                            case "java/util/Map" -> "java/util/HashMap";
+                            case "java/util/Set" -> "java/util/HashSet";
+                            case "java/util/concurrent/ConcurrentMap" -> "java/util/concurrent/ConcurrentHashMap";
+                            case "java/lang/CharSequence" -> "java/lang/String";
+                            default -> null;
+                        };
+                        if (receiver == null || !byClass.containsKey(receiver)) continue;
+                        inst.setReceiverHint(receiver);
+                    }
+                    var actual = byClass.get(receiver);
+                    if (actual == null) continue;
                     if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
                         for (var table : actual.itables()) {
                             if (!table.iface().equals(owner)) continue;
