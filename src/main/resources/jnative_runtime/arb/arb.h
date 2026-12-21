@@ -99,6 +99,7 @@ typedef struct {
 
 typedef struct {
     jn_ref_t head;
+    jn_ref_t split;
     size_t   n;
 } JnPoolLocal;
 

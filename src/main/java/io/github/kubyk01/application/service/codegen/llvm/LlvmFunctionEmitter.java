@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.ssa.GraphUtils;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.codegen.llvm.speculative_optimisation.SpeculativeOptimization;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
@@ -271,7 +272,7 @@ public class LlvmFunctionEmitter {
         }
 
         sb.append("}\n\n");
-        return sb.toString();
+        return SpeculativeOptimization.emit(func, signature.toString(), sb.toString());
     }
 
     private static List<Integer> emissionOrder(List<BasicBlock> blocks, int entryIdx) {

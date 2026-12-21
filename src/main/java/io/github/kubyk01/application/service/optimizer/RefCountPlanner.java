@@ -1823,14 +1823,33 @@ final class RefCountPlanner {
 
     // Fluent methods can branch or throw, but every normal exit must return the same argument.
     static int commonReturnedParameter(Function f) {
+        Set<Integer> overwritten = new HashSet<>();
+        for (BasicBlock block : f.getBlocks()) {
+            for (Instruction inst : block.getInstructions()) {
+                if (inst.getOpcode() != Opcode.LOAD && inst.getLocalIndex() >= 0)
+                    overwritten.add(inst.getLocalIndex());
+            }
+        }
         int ordinal = -1;
         for (BasicBlock block : f.getBlocks()) {
             if (!(block.getTerminator() instanceof ReturnTerminator ret)) continue;
             Value value = ret.getValue();
             if (!isReference(value)) return -1;
+            int slot = -1;
+            if (value instanceof Temporary tmp) {
+                Instruction load = tmp.getDefiningInstruction();
+                if (load == null || load.getResult() != tmp || load.getOpcode() != Opcode.LOAD
+                        || load.isRcWeak() || load.isRcManagedArray() || load.getLocalIndex() < 0
+                        || overwritten.contains(load.getLocalIndex())) return -1;
+                slot = load.getLocalIndex();
+            }
             int index = -1;
             for (int i = 0; i < f.getParameters().size(); i++) {
-                if (f.getParameters().get(i) == value) { index = i; break; }
+                Parameter param = f.getParameters().get(i);
+                if (param == value || (slot >= 0 && param.getIndex() == slot && param.getType().equals(value.getType()))) {
+                    index = i;
+                    break;
+                }
             }
             if (index < 0 || (ordinal >= 0 && ordinal != index)) return -1;
             ordinal = index;
@@ -1950,10 +1969,16 @@ final class RefCountPlanner {
         // Dedicated SSA roots survive to exit if their definition cannot run twice.
         Set<Value> rooted = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Integer> rootedLocals = new HashSet<>();
+        BasicBlock previous = null;
         for (BasicBlock block : f.getBlocks()) {
             boolean singleVisit = noHandlers && !repeating.contains(block);
-            rooted.clear();
-            rootedLocals.clear();
+            // Dedicated holds dominate the next block only along a unique incoming edge.
+            if (!singleVisit || previous == null || block == f.getEntryBlock()
+                    || block.getPredecessors().size() != 1 || block.getPredecessors().getFirst() != previous) {
+                rooted.clear();
+                rootedLocals.clear();
+            }
+            previous = singleVisit ? block : null;
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
                 if (inst.getOpcode() == Opcode.LOAD && arguments.contains(inst.getLocalIndex())

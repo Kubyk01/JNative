@@ -238,7 +238,7 @@ public class ScalarReplacer {
     private static boolean localUses(Function f, BasicBlock owner, Instruction alloc,
                                      List<Instruction> uses, Set<Value> aliases, String destructor) {
         // Follow copies through JVM local slots only when all accesses to a
-        // slot belong to this block and it has a single defining store.
+        // slot belong to this block and every store writes the same object.
         Set<Integer> locals = new HashSet<>(), touched = new HashSet<>();
         for (Instruction i : owner.getInstructions()) {
             if (i == alloc) {
@@ -249,6 +249,12 @@ public class ScalarReplacer {
             int slot = i.getLocalIndex();
             boolean fresh = slot >= 0 && touched.add(slot);
             if (slot >= 0 && locals.contains(slot)) {
+                if (i.getOpcode() == Opcode.STORE && ops.size() == 1 && aliases.contains(ops.getFirst())
+                        && !i.isRcWeak() && !i.isRcStore()) {
+                    if (i.getResult() != null) aliases.add(i.getResult());
+                    uses.add(i);
+                    continue;
+                }
                 if (i.getOpcode() != Opcode.LOAD || !ops.isEmpty() || i.getResult() == null
                         || i.isRcWeak() || i.isRcStore()) return false;
                 aliases.add(i.getResult());
@@ -318,7 +324,16 @@ public class ScalarReplacer {
                 }
             }
             if (allocations != null) {
-                for (Instruction alloc : allocations) changed |= replaceObject(func, block, alloc);
+                for (Instruction alloc : allocations) {
+                    if (replaceObject(func, block, alloc)) {
+                        changed = true;
+                    } else if (!loopBlocks.contains(block) && alloc.getOperands().size() == 1) {
+                        // The same STACK proof applies when scalar replacement fails at a join.
+                        alloc.setStackAllocated(true);
+                        alloc.setRcHold(-1);
+                        changed = true;
+                    }
+                }
             }
         }
         cleanup(func);

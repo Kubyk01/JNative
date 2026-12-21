@@ -357,6 +357,7 @@ static void jn_pool_sweep(JnPool* p) {
 }
 
 static int jn_pool_refill(JnPool* p, JnPoolLocal* l) {
+    l->split = 0;
     jn_mutex_lock(&p->lock);
     JnPoolBatch* b = p->batches;
     if (b != NULL) {
@@ -431,13 +432,20 @@ static void jn_pool_free(JnPool* p, JnPoolLocal* l, jn_ref_t i) {
     jn_pool_unclaim(p, i, 1);
     l->head = i;
     l->n++;
+    // LIFO pushes preserve this boundary. Crossing it again replaces the saved ID.
+    if (l->n == JN_POOL_FREE_BATCH + 1) l->split = i;
     if (l->n < 2 * JN_POOL_FREE_BATCH) return;
-    jn_ref_t tail = l->head;
-    for (size_t k = 1; k < JN_POOL_FREE_BATCH; k++) {
-        jn_pool_claim(p, tail, 1);
-        jn_ref_t next = JN_POOL_NEXT(p, tail);
-        jn_pool_unclaim(p, tail, 1);
-        tail = next;
+    jn_ref_t tail = l->split;
+    l->split = 0;
+    if (!tail) {
+        // A refill can start above the boundary without a local push there.
+        tail = l->head;
+        for (size_t k = 1; k < JN_POOL_FREE_BATCH; k++) {
+            jn_pool_claim(p, tail, 1);
+            jn_ref_t next = JN_POOL_NEXT(p, tail);
+            jn_pool_unclaim(p, tail, 1);
+            tail = next;
+        }
     }
     jn_ref_t head = l->head;
     jn_pool_claim(p, tail, 1);
@@ -452,6 +460,7 @@ static void jn_pool_thread_exit(JnPool* p, JnPoolLocal* l) {
     if (l->head == 0) return;
     jn_pool_publish(p, l->head, l->n);
     l->head = 0;
+    l->split = 0;
     l->n = 0;
 }
 
@@ -1445,10 +1454,11 @@ __attribute__((constructor)) static void jn_arb_local_limit_init(void) {
     if (v > 0) jn_arb_local_limit = v < JN_ARB_LOCAL_MAX ? (size_t)v : JN_ARB_LOCAL_MAX;
 }
 static int jn_arb_local_lock(JnArbNode** nodes, size_t* count, JnArbNode* node) {
-    for (size_t i = 0; i < *count; i++) if (nodes[i] == node) return 1;
+    // One-based lock index stays valid until the entire reservation is released.
+    for (size_t i = 0; i < *count; i++) if (nodes[i] == node) return (int)i + 1;
     if (*count == jn_arb_local_limit || !jn_arb_node_trylock(node)) return 0;
     nodes[(*count)++] = node;
-    return 1;
+    return (int)*count;
 }
 
 // Keep detached sources private until all readers of the old mappings
@@ -1545,6 +1555,7 @@ static int jn_arb_try_component(JnArbNode* root) {
     JnArbNode* tree[JN_ARB_LOCAL_MAX];
     tree[0] = root;
     size_t tree_n = 1;
+    uint64_t verified = 0;
     why = 1;
     for (size_t i = 0; i < tree_n; i++) {
         JnArbNode* v = tree[i];
@@ -1553,11 +1564,18 @@ static int jn_arb_try_component(JnArbNode* root) {
             // Tree insertion already locked this parent and its entire path to root.
             if (r->from == v->parent) continue;
             JnArbNode* from = JN_ARB_NODE(r->from);
+            uint64_t path = 0;
             for (size_t depth = 0; from && from != root; depth++) {
                 if (depth == jn_arb_local_limit) goto done;
-                if (!jn_arb_local_lock(nodes, &count, from)) { why = count == jn_arb_local_limit; goto done; }
+                int slot = jn_arb_local_lock(nodes, &count, from);
+                if (!slot) { why = count == jn_arb_local_limit; goto done; }
+                // Only complete paths are reusable. All their parent links remain locked.
+                uint64_t bit = slot <= 64 ? UINT64_C(1) << (slot - 1) : 0;
+                if (verified & bit) break;
+                path |= bit;
                 from = JN_ARB_NODE(from->parent);
             }
+            verified |= path;
         }
         for (JnArbRef* r = JN_ARB_REF(v->outgoing); r; r = JN_ARB_REF(r->next_out)) {
             JnArbNode* to = JN_ARB_NODE(r->to);

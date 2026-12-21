@@ -40,6 +40,25 @@ class RefCountPlannerTest {
     }
 
     @Test
+    void everyExitMustReturnTheSameUntouchedArgument() {
+        method.addParameter(parameter);
+        method.addBlock(block);
+        method.setEntryBlock(block);
+        var other = new BasicBlock("other");
+        method.addBlock(other);
+        var load = add(Opcode.LOAD, null);
+        load.setLocalIndex(0);
+        block.setTerminator(new ReturnTerminator(load.getResult()));
+        other.setTerminator(new ReturnTerminator(parameter));
+        assertEquals(0, RefCountPlanner.commonReturnedParameter(method));
+        other.setTerminator(new ReturnTerminator(new Constant(type, null)));
+        assertEquals(-1, RefCountPlanner.commonReturnedParameter(method));
+        other.setTerminator(new ReturnTerminator(parameter));
+        add(Opcode.STORE, new Constant(type, null)).setLocalIndex(0);
+        assertEquals(-1, RefCountPlanner.commonReturnedParameter(method));
+    }
+
+    @Test
     void publishingReceiverDisqualifiesPrivateConstructor() {
         var module = new io.github.kubyk01.domain.ir.Module();
         String name = "example/Item.<init>()V";
@@ -55,6 +74,33 @@ class RefCountPlannerTest {
         block.addInstruction(new Instruction(Opcode.PUT_STATIC).addOperand(new Constant(type, "example/Item.shared"))
                 .addOperand(parameter));
         assertFalse(ScalarReplacer.privateConstructor(module, name));
+    }
+
+    @Test
+    void parameterCopySurvivesOnlyUniqueIncomingEdge() {
+        method.addParameter(parameter);
+        method.addBlock(block);
+        method.setEntryBlock(block);
+        add(Opcode.STORE, parameter);
+        var next = new BasicBlock("next");
+        method.addBlock(next);
+        block.setTerminator(new BranchTerminator(next));
+        var load = new Instruction(Opcode.LOAD);
+        load.setLocalIndex(1);
+        var result = new Temporary(type);
+        load.setResult(result);
+        result.setDefiningInstruction(load);
+        next.addInstruction(load);
+        next.setTerminator(new ReturnTerminator(result));
+        var aliases = new AliasAnalysisResult(new PointsToGraph(), Map.of());
+        var planner = new RefCountPlanner(null, new DependencyResolver(), aliases, null, null, null, null, null);
+        planner.markFunctionStores(method);
+        assertEquals(-1, load.getRcHold());
+        var other = new BasicBlock("other");
+        method.addBlock(other);
+        other.setTerminator(new BranchTerminator(next));
+        planner.markFunctionStores(method);
+        assertTrue(load.getRcHold() >= 0);
     }
 
     @Test

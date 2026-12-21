@@ -1179,7 +1179,7 @@ static int jn_obj_refill(unsigned c) {
     if (taken != NULL) {
         jn_mutex_unlock(&k->lock);
         if (jn_stats_on) __atomic_add_fetch(&jn_stat_cells_taken, (uint64_t)got * sz, __ATOMIC_RELAXED);
-        for (JnObjFree* f = taken; f != NULL; ) {
+        if (jn_pages_on) for (JnObjFree* f = taken; f != NULL; ) {
             jn_page_claim((uintptr_t)f, sz);
             f = f->next;
         }
@@ -1531,7 +1531,8 @@ static void jn_obj_publish(unsigned c, size_t count) {
     jn_obj_group_blocks(cells, n);
     for (size_t i = 0; i < n; i++) {
         int last = i + 1 == n || jn_obj_block_of((uintptr_t)cells[i + 1]) != jn_obj_block_of((uintptr_t)cells[i]);
-        jn_obj_set_next(cells[i], last ? NULL : cells[i + 1], sz);
+        // Local cells still own their page claims until the batched decrement below.
+        if (!last) cells[i]->next = cells[i + 1];
     }
     JnObjClass* k = &jn_obj_cls[c];
     jn_mutex_lock(&k->lock);
@@ -1544,9 +1545,8 @@ static void jn_obj_publish(unsigned c, size_t count) {
         JnObjBlock* b = &jn_obj_blocks[blk];
         if (b->n == 0) {
             b->tail = cells[j - 1];
-        } else {
-            jn_obj_set_next(cells[j - 1], b->head, sz);
         }
+        cells[j - 1]->next = b->head;
         b->head = cells[i];
         b->n += (uint32_t)(j - i);
         jn_chunk_free[(blk << JN_OBJ_BLOCK_SHIFT) / JN_HEAP_CHUNK] += (uint32_t)(j - i);
@@ -3035,7 +3035,7 @@ static void jn_rc_array_drop(void* p) {
     __atomic_store_n((uint32_t*)((char*)p + JAVA_ARR_RC_OFFSET), 0, __ATOMIC_RELAXED);
 }
 
-static JnRcInfo* jn_rc_info(void* key);
+static inline __attribute__((always_inline)) JnRcInfo* jn_rc_info(void* key);
 static int jn_rc_in_static(void* p);
 
 static int jn_rc_managed_array(void* p) {
@@ -3230,19 +3230,23 @@ static JnRcInfo* jn_rc_info_miss(void* key) {
     return jn_rc_info_slow(key);
 }
 
-static inline JnRcInfo* jn_rc_info(void* key) {
+static __attribute__((noinline)) JnRcInfo* jn_rc_fill_layout(void* key, size_t slot) {
+    JN_STAT_INC(jn_stat_layout_misses);
+    JnRcInfo* info = jn_rc_info_miss(key);
+    jn_rc_mcache[slot].info = info;
+    jn_rc_mcache[slot].key = key;
+    return info;
+}
+
+static inline __attribute__((always_inline)) JnRcInfo* jn_rc_info(void* key) {
     // Both vtables and array mirrors are stable class identities. A hit
     // avoids decoding the class of the key and following its cache pointer.
     if (key == NULL) return &jn_rc_plain;
     uintptr_t addr = (uintptr_t)key;
     size_t slot = ((addr >> 4) ^ (addr >> 12)) & (JN_RC_MCACHE - 1);
     JN_STAT_INC(jn_stat_layout_queries);
-    if (jn_rc_mcache[slot].key == key) return jn_rc_mcache[slot].info;
-    JN_STAT_INC(jn_stat_layout_misses);
-    JnRcInfo* info = jn_rc_info_miss(key);
-    jn_rc_mcache[slot].info = info;
-    jn_rc_mcache[slot].key = key;
-    return info;
+    if (__builtin_expect(jn_rc_mcache[slot].key == key, 1)) return jn_rc_mcache[slot].info;
+    return jn_rc_fill_layout(key, slot);
 }
 
 static JnRcInfo* jn_rc_info_slow(void* key) {
@@ -3274,7 +3278,7 @@ static JnRcInfo* jn_rc_info_slow(void* key) {
     return info;
 }
 
-static inline JnRcInfo* jn_rc_of(void* p) {
+static inline __attribute__((always_inline)) JnRcInfo* jn_rc_of(void* p) {
     if (p == NULL || jn_rc_in_static(p)) return NULL;
     void* vt = jn_obj_class(p);
     if (vt == NULL) return NULL;
@@ -4975,6 +4979,8 @@ void __jnative_rc_drop(void* p) {
     __jnative_rc_temp_dead(p);
 }
 
+static void jn_ref_release_owner(void* self, void* slot, void* v, JnRcInfo* info);
+
 static void jnative_rc_release_fields(void* obj) {
     jnative_rc_release_known_fields(obj, jn_rc_of(obj));
 }
@@ -4990,7 +4996,7 @@ static void jnative_rc_release_known_fields(void* obj, JnRcInfo* info) {
     for (int32_t i = 1; i <= n; i++) {
         void* slot = (char*)obj + info->fields[i];
         void* v = jn_ref_xchg(slot, NULL);
-        jn_ref_release_at(obj, slot, v);
+        jn_ref_release_owner(obj, slot, v, info);
     }
 }
 
@@ -5003,7 +5009,7 @@ static void jnative_rc_release_elements(void* arr) {
     jn_ref_t* slots = jn_arr_slots(arr);
     for (int32_t i = 0; i < len; i++) {
         void* v = jn_ref_xchg(&slots[i], NULL);
-        jn_ref_release(arr, v);
+        jn_ref_release_owner(arr, NULL, v, info);
     }
 }
 
@@ -5045,10 +5051,11 @@ static int jn_rc_is_immortal(void* v) {
     return word != NULL && (__atomic_load_n(word, __ATOMIC_ACQUIRE) & JN_RC_IMMORTAL) != 0;
 }
 
-static inline JnRcInfo* jn_ref_edge(void* self, void* slot, JnRcRef* rv) {
+static inline JnRcInfo* jn_ref_edge(void* self, void* slot, JnRcRef* rv, JnRcInfo* info) {
     if (self == NULL || !jn_rc_ref_tracked(rv)) return NULL;
+    if (info && jn_rc_in_static(self)) return NULL;
     JnRcRef rs;
-    if (!jn_rc_get(self, &rs) || !jn_rc_ref_tracked(&rs)) return NULL;
+    if (!jn_rc_get_known(self, info ? info : jn_rc_of(self), &rs) || !jn_rc_ref_tracked(&rs)) return NULL;
     // Only cyclic endpoints need an edge. Reuse the owner's resolved metadata.
     const int32_t* offsets = rs.info->acyclic;
     if (slot != NULL && offsets != NULL) {
@@ -5065,16 +5072,16 @@ static void jn_ref_acquire_at(void* self, void* slot, void* v) {
     JnRcRef rv;
     if (!jn_rc_get(v, &rv)) return;
     if (__atomic_load_n(rv.word, __ATOMIC_ACQUIRE) & JN_RC_IMMORTAL) return;
-    JnRcInfo* owner = jn_ref_edge(self, slot, &rv);
+    JnRcInfo* owner = jn_ref_edge(self, slot, &rv, NULL);
     if (owner) jn_arb_edge_add(self, v, owner, rv.info);
     else jn_rc_word_inc(v, rv.word);
 }
 
-static void jn_ref_release_at(void* self, void* slot, void* v) {
+static void jn_ref_release_owner(void* self, void* slot, void* v, JnRcInfo* info) {
     if (v == NULL || v == self) return;
     JnRcRef rv;
     if (!jn_rc_get(v, &rv)) return;
-    JnRcInfo* owner = jn_ref_edge(self, slot, &rv);
+    JnRcInfo* owner = jn_ref_edge(self, slot, &rv, info);
     if (__atomic_load_n(rv.word, __ATOMIC_ACQUIRE) & JN_RC_IMMORTAL) {
         if (owner) jn_arb_edge_remove(self, v, owner, rv.info);
         return;
@@ -5084,6 +5091,10 @@ static void jn_ref_release_at(void* self, void* slot, void* v) {
         if (jn_arb_edge_remove(self, v, owner, rv.info)) return;
     }
     jn_rc_dec_ref(v, &rv);
+}
+
+static void jn_ref_release_at(void* self, void* slot, void* v) {
+    jn_ref_release_owner(self, slot, v, NULL);
 }
 
 static void jn_ref_acquire(void* self, void* v) {
@@ -5205,7 +5216,7 @@ int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t d
             jn_rc_dec_ref(value, &ref);
         } else {
             // Transfer the source pin to a counted slot. A graph edge replaces the pin.
-            JnRcInfo* owner = jn_ref_edge(dest, &d[i], &ref);
+            JnRcInfo* owner = jn_ref_edge(dest, &d[i], &ref, NULL);
             if (owner) {
                 jn_arb_edge_add(dest, value, owner, ref.info);
                 jn_rc_dec_ref(value, &ref);
