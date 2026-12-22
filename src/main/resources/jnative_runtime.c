@@ -4039,6 +4039,13 @@ static void jn_recon_help(void) {
     if (join) jn_recon_leave(jn_recon_drain(0));
 }
 
+static int jn_defer_enabled;
+static unsigned jn_defer_count;
+static uint64_t jn_stat_defer_edges, jn_stat_defer_drops, jn_stat_defer_cancelled;
+static uint64_t jn_stat_defer_retries, jn_stat_defer_completed;
+static void jn_defer_drain(void);
+static void jn_defer_close(void);
+
 // The coordinator retains one worker reservation until the last slice has
 // completed. A helper may claim the last chunk before the worker wakes.
 // Never queue raw references independently of their sealed root snapshot.
@@ -4046,6 +4053,18 @@ static void jn_recon_help(void) {
 static pthread_t jn_reaper;
 static pthread_cond_t jn_reaper_ready = PTHREAD_COND_INITIALIZER;
 static int jn_reaper_started, jn_reaper_pending, jn_reaper_stop;
+static int jn_defer_pending;
+
+static void jn_defer_wake(unsigned threshold) {
+    if (__atomic_load_n(&jn_defer_count, __ATOMIC_RELAXED) < threshold ||
+        __atomic_load_n(&jn_defer_pending, __ATOMIC_RELAXED)) return;
+    jn_mutex_lock(&jn_hold_list_lock);
+    if (!jn_reaper_stop && !jn_reaper_pending) {
+        __atomic_store_n(&jn_defer_pending, 1, __ATOMIC_RELEASE);
+        pthread_cond_signal(&jn_reaper_ready);
+    }
+    jn_mutex_unlock(&jn_hold_list_lock);
+}
 
 #define JN_REAPER_HELPERS_MAX 7
 static pthread_t jn_reaper_helpers[JN_REAPER_HELPERS_MAX];
@@ -4100,24 +4119,27 @@ static void* jn_reaper_main(void* unused) {
     jn_obj_collector = 1;
     for (;;) {
         jn_mutex_lock(&jn_hold_list_lock);
-        while (!jn_reaper_pending && !jn_reaper_stop)
+        while (!jn_reaper_pending && !jn_reaper_stop && !__atomic_load_n(&jn_defer_pending, __ATOMIC_ACQUIRE))
             pthread_cond_wait(&jn_reaper_ready, &jn_hold_list_lock);
-        if (!jn_reaper_pending) {
+        if (!jn_reaper_pending && !__atomic_load_n(&jn_defer_pending, __ATOMIC_ACQUIRE)) {
             jn_mutex_unlock(&jn_hold_list_lock);
             break;
         }
+        int sweep = jn_reaper_pending;
         jn_reaper_pending = 0;
+        __atomic_store_n(&jn_defer_pending, 0, __ATOMIC_RELEASE);
         jn_mutex_unlock(&jn_hold_list_lock);
         if (jn_hold_self) jn_leave_native(jn_hold_self);
         size_t kept = 0;
-        while (jn_recon_open()) kept += jn_recon_drain(1);
+        if (sweep) while (jn_recon_open()) kept += jn_recon_drain(1);
+        if (__atomic_load_n(&jn_defer_count, __ATOMIC_ACQUIRE)) jn_defer_drain();
         // A sleeping worker cannot rely on a future Java call to flush TLS.
         jn_arb_forget_flush();
         jn_arb_free_retired();
         jn_arb_slow_flush();
         jn_zct_handoff(1);
         if (jn_hold_self) jn_enter_native(jn_hold_self);
-        jn_recon_leave(kept);
+        if (sweep) jn_recon_leave(kept);
     }
     __jnative_rc_thread_exit();
     return NULL;
@@ -4126,6 +4148,10 @@ static void* jn_reaper_main(void* unused) {
 static void jn_reaper_shutdown(void) {
     if (pthread_equal(pthread_self(), jn_reaper)) return;
     jn_mutex_lock(&jn_hold_list_lock);
+    if (__atomic_exchange_n(&jn_defer_enabled, 0, __ATOMIC_SEQ_CST)) {
+        jn_defer_close();
+        __atomic_store_n(&jn_defer_pending, 1, __ATOMIC_RELEASE);
+    }
     jn_reaper_stop = 1;
     pthread_cond_signal(&jn_reaper_ready);
     pthread_cond_broadcast(&jn_reaper_assist);
@@ -4140,9 +4166,7 @@ static void jn_reaper_shutdown(void) {
 static int jn_reaper_start_locked(void) {
     if (jn_reaper_stop) return 0;
     if (!jn_reaper_started) {
-        const char* mode = getenv("JNATIVE_ASYNC_RECON");
-        if ((mode && strcmp(mode, "0") == 0) ||
-            pthread_create(&jn_reaper, NULL, jn_reaper_main, NULL) != 0) {
+        if (pthread_create(&jn_reaper, NULL, jn_reaper_main, NULL) != 0) {
             jn_reaper_stop = 1;
             return 0;
         }
@@ -4157,6 +4181,7 @@ static int jn_reaper_start_locked(void) {
             pthread_cond_signal(&jn_reaper_ready);
             return 0;
         }
+        if (!jn_birth) __atomic_store_n(&jn_defer_enabled, 1, __ATOMIC_SEQ_CST);
     }
     return 1;
 }
@@ -4283,6 +4308,7 @@ static void jn_recon_step(JnHoldThread* self) {
 // interval, using the same snapshot handshake as a mutator.
 static void jn_idle_reconcile(void) {
 #if defined(__linux__) || defined(_WIN32)
+    jn_defer_wake(1);
     static uint64_t previous;
     static size_t last_batch;
     static unsigned delay, remaining;
@@ -4330,6 +4356,9 @@ static inline __attribute__((always_inline)) void jn_safepoint(JnHoldThread* t) 
 
 static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
     jn_idle_budget = 0;
+#if defined(__linux__) || defined(_WIN32)
+    jn_defer_wake(512);
+#endif
     if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) {
         // Producers help only under pressure. No second snapshot can be
         // published until all participants have left this one.
@@ -5074,13 +5103,135 @@ static inline JnRcInfo* jn_ref_edge(void* self, void* slot, JnRcRef* rv, JnRcInf
     return rs.info;
 }
 
+// One pending ownership per pair. Collisions and duplicate edges use the
+// synchronous path. A null source transfers an existing counted slot to us.
+enum { JN_DEFER_CAP = 4096 };
+typedef struct {
+    int lock, cancelled;
+    void *src, *dst;
+    JnRcRef owner, value;
+} JnDeferred;
+static JnDeferred jn_deferred[JN_DEFER_CAP];
+static uint64_t jn_defer_bits[JN_DEFER_CAP / 64];
+
+static void jn_defer_close(void) {
+    // Wait for producers that passed the enable check before the final scan.
+    for (size_t i = 0; i < JN_DEFER_CAP; ++i) {
+        jn_spin_lock(&jn_deferred[i].lock);
+        jn_spin_unlock(&jn_deferred[i].lock);
+    }
+}
+
+static size_t jn_defer_index(void* src, void* dst) {
+    return jnative_mix((uintptr_t)src ^ ((uintptr_t)dst << 1)) & (JN_DEFER_CAP - 1);
+}
+
+static void jn_defer_mark(size_t i) {
+    __atomic_fetch_or(&jn_defer_bits[i / 64], UINT64_C(1) << (i % 64), __ATOMIC_RELEASE);
+}
+
+static int jn_defer_offer(void* src, void* dst, JnRcInfo* owner, JnRcRef* value) {
+    if (!__atomic_load_n(&jn_defer_enabled, __ATOMIC_RELAXED) || jn_recon_active ||
+        jn_obj_collector || jn_arb_writing || jn_arb_read_depth ||
+        !jn_obj_in_heap(dst) || (src && !jn_obj_in_heap(src))) return 0;
+    JnRcRef from = {0};
+    if (src && !jn_rc_get_known(src, owner, &from)) return 0;
+    // Raw container storage and compiler-owned objects can bypass RC on free.
+    // Restrict transfer to objects already under zero-count reconciliation.
+    if (!(__atomic_load_n(value->word, __ATOMIC_ACQUIRE) & JN_RC_ZCT) ||
+        (src && !(__atomic_load_n(from.word, __ATOMIC_ACQUIRE) & JN_RC_ZCT))) return 0;
+    size_t i = jn_defer_index(src, dst);
+    JnDeferred* e = &jn_deferred[i];
+    if (__atomic_exchange_n(&e->lock, 1, __ATOMIC_ACQUIRE)) return 0;
+    if (e->dst || !__atomic_load_n(&jn_defer_enabled, __ATOMIC_SEQ_CST)) goto fallback;
+    if (src) {
+        if (jn_rc_word_inc(src, from.word) != 2) goto fallback;
+        if (jn_rc_word_inc(dst, value->word) != 2) {
+            jn_spin_unlock(&e->lock);
+            jn_rc_dec_ref(src, &from);
+            return 0;
+        }
+    } else {
+        uint32_t w = __atomic_load_n(value->word, __ATOMIC_ACQUIRE);
+        if (!(w & JN_RC_COUNT) || (w & (JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED))) goto fallback;
+    }
+    e->src = src;
+    e->dst = dst;
+    e->owner = from;
+    e->value = *value;
+    e->cancelled = 0;
+    if (src) JN_STAT_INC(jn_stat_defer_edges);
+    else JN_STAT_INC(jn_stat_defer_drops);
+    jn_defer_mark(i);
+    __atomic_add_fetch(&jn_defer_count, 1, __ATOMIC_RELEASE);
+    jn_spin_unlock(&e->lock);
+    return 1;
+fallback:
+    jn_spin_unlock(&e->lock);
+    return 0;
+}
+
+static int jn_defer_cancel(void* src, void* dst) {
+    if (!__atomic_load_n(&jn_defer_count, __ATOMIC_ACQUIRE)) return 0;
+    JnDeferred* e = &jn_deferred[jn_defer_index(src, dst)];
+    jn_spin_lock(&e->lock);
+    int found = e->src == src && e->dst == dst && !e->cancelled;
+    if (found) {
+        e->cancelled = 1;
+        JN_STAT_INC(jn_stat_defer_cancelled);
+    }
+    jn_spin_unlock(&e->lock);
+    return found;
+}
+
+static void jn_defer_drain(void) {
+    for (size_t k = 0; k < JN_DEFER_CAP / 64; ++k) {
+        uint64_t bits = __atomic_exchange_n(&jn_defer_bits[k], 0, __ATOMIC_ACQUIRE);
+        for (; bits; bits &= bits - 1) {
+            size_t i = k * 64 + __builtin_ctzll(bits);
+            JnDeferred* e = &jn_deferred[i];
+            jn_spin_lock(&e->lock);
+            void *src = e->src, *dst = e->dst;
+            JnRcRef from = e->owner, to = e->value;
+            int link = src && !e->cancelled;
+            jn_spin_unlock(&e->lock);
+
+            // Never hold a bucket while entering the graph. A concurrent
+            // overwrite can cancel even while the worker is linking.
+            const char* error = link ? jn_arb_try_edge_add(src, dst, from.info, to.info) : NULL;
+            jn_spin_lock(&e->lock);
+            if (error && !e->cancelled) {
+                // Keep both pins and retry on the next pass under memory pressure.
+                JN_STAT_INC(jn_stat_defer_retries);
+                jn_defer_mark(i);
+                jn_spin_unlock(&e->lock);
+                continue;
+            }
+            int undo = link && !error && e->cancelled;
+            e->dst = e->src = NULL;
+            __atomic_sub_fetch(&jn_defer_count, 1, __ATOMIC_RELEASE);
+            jn_spin_unlock(&e->lock);
+            if (undo) jn_arb_edge_remove(src, dst, from.info, to.info);
+            jn_rc_dec_ref(dst, &to);
+            if (src) jn_rc_dec_ref(src, &from);
+            JN_STAT_INC(jn_stat_defer_completed);
+        }
+    }
+}
+
+static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcRef* value) {
+    if (jn_defer_offer(src, dst, owner, value)) return;
+    const char* error = jn_arb_try_edge_add(src, dst, owner, value->info);
+    if (error) __jnative_throw_out_of_memory_error_ctx(error);
+}
+
 static void jn_ref_acquire_at(void* self, void* slot, void* v) {
     if (v == NULL || v == self) return;
     JnRcRef rv;
     if (!jn_rc_get(v, &rv)) return;
     if (__atomic_load_n(rv.word, __ATOMIC_ACQUIRE) & JN_RC_IMMORTAL) return;
     JnRcInfo* owner = jn_ref_edge(self, slot, &rv, NULL);
-    if (owner) jn_arb_edge_add(self, v, owner, rv.info);
+    if (owner) jn_arb_edge_add(self, v, owner, &rv);
     else jn_rc_word_inc(v, rv.word);
 }
 
@@ -5089,6 +5240,7 @@ static void jn_ref_release_owner(void* self, void* slot, void* v, JnRcInfo* info
     JnRcRef rv;
     if (!jn_rc_get(v, &rv)) return;
     JnRcInfo* owner = jn_ref_edge(self, slot, &rv, info);
+    if (owner && jn_defer_cancel(self, v)) return;
     if (__atomic_load_n(rv.word, __ATOMIC_ACQUIRE) & JN_RC_IMMORTAL) {
         if (owner) jn_arb_edge_remove(self, v, owner, rv.info);
         return;
@@ -5097,6 +5249,7 @@ static void jn_ref_release_owner(void* self, void* slot, void* v, JnRcInfo* info
         jn_rc_touch(rv.word);
         if (jn_arb_edge_remove(self, v, owner, rv.info)) return;
     }
+    if (!owner && !info && jn_defer_offer(NULL, v, NULL, &rv)) return;
     jn_rc_dec_ref(v, &rv);
 }
 
@@ -5225,7 +5378,7 @@ int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t d
             // Transfer the source pin to a counted slot. A graph edge replaces the pin.
             JnRcInfo* owner = jn_ref_edge(dest, &d[i], &ref, NULL);
             if (owner) {
-                jn_arb_edge_add(dest, value, owner, ref.info);
+                jn_arb_edge_add(dest, value, owner, &ref);
                 jn_rc_dec_ref(value, &ref);
             }
         }
@@ -8773,6 +8926,11 @@ static void* jn_stats_thread(void* arg) {
             }
             fprintf(stderr, "RCCLASS_END t=%llu dropped=%llu\n", (unsigned long long)elapsed, JN_READ_STAT(jn_class_dropped));
         }
+        fprintf(stderr, "RCSTATS deferred_edges=%llu deferred_drops=%llu cancelled_edges=%llu"
+                " deferred_retries=%llu deferred_completed=%llu deferred_pending=%llu\n",
+                JN_READ_STAT(jn_stat_defer_edges), JN_READ_STAT(jn_stat_defer_drops),
+                JN_READ_STAT(jn_stat_defer_cancelled), JN_READ_STAT(jn_stat_defer_retries),
+                JN_READ_STAT(jn_stat_defer_completed), JN_READ_STAT(jn_defer_count));
         fprintf(stderr, "RCSTATS layout_queries=%llu layout_misses=%llu zct_notes=%llu zct_tail_hits=%llu"
                 " zct_recent_hits=%llu zct_already=%llu zct_added=%llu trylocks=%llu failed=%llu reattach_retries=%llu"
                 " components=%llu component_nodes=%llu source_targets=%llu\n",

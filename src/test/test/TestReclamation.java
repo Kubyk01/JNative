@@ -1,11 +1,12 @@
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 
-/** Run as a native executable with JN_RC_CHECK=1 and both values of JNATIVE_ASYNC_RECON. */
+/** Run natively with JN_RC_CHECK=1 to stress background reconciliation and deferred mutations. */
 public final class TestReclamation {
     private static volatile Node published;
     private static volatile Node rescued;
     private static volatile Throwable failure;
+    private static volatile Node[] shared;
 
     private static final class Node {
         final int id;
@@ -43,6 +44,17 @@ public final class TestReclamation {
         if ((id & 255) == 0) throw new Unwind(root);
     }
 
+    private static void overwrite(Node root) {
+        Node[] slots = {root, root, root.next, null};
+        System.arraycopy(slots, 0, slots, 1, 3);
+        slots[0] = null;
+        slots[1] = root.next.next;
+        slots[1] = null;
+        if (slots[2] != root || slots[3] != root.next) throw new AssertionError("Lost duplicate edge");
+        verify(slots[2]);
+        shared = slots;
+    }
+
     private static void exercise(int base) {
         try {
             for (int i = 0; i < 20000 && failure == null; i++) {
@@ -53,6 +65,11 @@ public final class TestReclamation {
                     rescued = ex.root;
                 }
                 Node root = published;
+                overwrite(root);
+                Node[] other = shared;
+                other[0] = root;
+                other[0] = null;
+                verify(other[2]);
                 WeakReference<Node> weak = new WeakReference<>(root);
                 Node[] local = new Node[] {root, root.next};
                 if (weak.get() != root || local[1] != root.next) throw new AssertionError("Lost live root");
@@ -73,6 +90,7 @@ public final class TestReclamation {
         verify(rescued);
         verify(published);
         published = rescued = null;
+        shared = null;
         System.out.println("Reclamation checks passed");
     }
 }

@@ -146,7 +146,7 @@ The embedded runtime omits `lib/src.zip`, `lib/ct.sym` and `lib/jvm.lib` by defa
 
 On Windows, set the environment variable `JN_RC_STATS` to a positive interval in seconds to print live allocation counts, usable bytes, queued zero-count objects, reconciliation activity and cycle-tracking node counts to stderr. These counters cover JNative's managed heap. Leave the variable unset during latency measurements.
 
-Windows and Linux use a background worker to reconcile zero-count objects. Set `JNATIVE_ASYNC_RECON=0` in the executable's environment to perform this work synchronously. Threads still acknowledge root snapshots at each safepoint.
+On Windows and Linux, a background worker reconciles zero-count objects and processes eligible graph updates and reference-count decrements by default. Lifetime tracing keeps mutations synchronous. If the worker cannot start, application threads handle reconciliation. Threads still acknowledge root snapshots at safepoints.
 
 Windows selectors reuse their WSAPoll buffers. Set `JNATIVE_IOCP=1` before starting the executable to use Winsock socket notifications on a completion port. This requires Windows SDK headers with socket notification support and an OS that exports `ProcessSocketNotifications`. Use this mode only when each socket belongs to a single selector, as described in [Microsoft's socket notification documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications). Unsupported registrations or an unavailable API trigger a fallback to WSAPoll.
 

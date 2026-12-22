@@ -919,7 +919,7 @@ static void jn_arb_lock_pair(JnArbNode* a, JnArbNode* b) {
     }
 }
 
-static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
+static const char* jn_arb_try_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
     if (jn_classes) jn_class_event(src, JN_EDGE);
     if (jn_birth) {
         JnLife* life = jn_life_for(src, owner);
@@ -930,7 +930,7 @@ static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* val
     JnArbNode* d = s == NULL ? NULL : jn_arb_node(dst, value);
     if (d == NULL) {
         jn_arb_read_exit();
-        __jnative_throw_out_of_memory_error_ctx("arborescent node");
+        return "arborescent node";
     }
     jn_arb_lock_pair(s, d);
     JnArbRef* ref = jn_arb_ref_find(s, d);
@@ -942,7 +942,7 @@ static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* val
             jn_arb_node_unlock(d);
             jn_arb_node_unlock(s);
             jn_arb_read_exit();
-            __jnative_throw_out_of_memory_error_ctx("arborescent referrers");
+            return "arborescent referrers";
         }
         jn_arb_ref_link(ref, s, d);
         // Link a new child while both endpoints are already locked.
@@ -953,6 +953,7 @@ static void jn_arb_edge_add(void* src, void* dst, JnRcInfo* owner, JnRcInfo* val
     jn_arb_node_unlock(d);
     jn_arb_node_unlock(s);
     jn_arb_read_exit();
+    return NULL;
 }
 
 static int jn_arb_edge_remove(void* src, void* dst, JnRcInfo* owner, JnRcInfo* value) {
