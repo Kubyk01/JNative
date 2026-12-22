@@ -2000,6 +2000,8 @@ public class LlvmFunctionEmitter {
                 final String funcPtrCastFinal = funcPtrCast;
                 final String predicted = inst.getExactCallee() == null ? globalEmitter.guardedTarget(inst, funcType) : null;
                 final String expected = predicted == null ? null : globalEmitter.getVtableName(inst.getReceiverHint());
+                final var polymorphic = inst.getExactCallee() == null && predicted == null
+                        ? globalEmitter.polymorphicTargets(inst, funcType) : List.<LlvmGlobalEmitter.LambdaTarget>of();
                 emitCall(sb, retType, inst.getResult(), resultName, ranges, (callSb, resultReg) -> {
                     StringBuilder argList = new StringBuilder();
                     for (int i = 0; i < argsForCall.size(); i++) {
@@ -2013,7 +2015,7 @@ public class LlvmFunctionEmitter {
                         argList.append(LlvmTypeMapper.toLlvmType(paramType)).append(" ").append(val);
                     }
                     emitDispatch(inst, callSb, resultReg, LlvmTypeMapper.toLlvmType(retType),
-                            vtableStruct, expected, lookup, funcPtrCastFinal, predicted, argList);
+                            vtableStruct, expected, lookup, funcPtrCastFinal, predicted, polymorphic, argList);
                 });
                 break;
             }
@@ -3983,33 +3985,42 @@ public class LlvmFunctionEmitter {
         return true;
     }
 
+    private void emitGuardChain(StringBuilder out, String result, String type, String vtable,
+                                List<LlvmGlobalEmitter.LambdaTarget> targets, StringBuilder lookup,
+                                String indirect, String suffix) {
+        String call = "call " + type + " ";
+        String join = newLabel("guard_end");
+        StringBuilder inputs = new StringBuilder();
+        for (var target : targets) {
+            String match = newAux("guard_match"), hit = newLabel("guard_hit"), next = newLabel("guard_next");
+            String value = result == null ? null : newAux("guard_value");
+            out.append("  ").append(match).append(" = icmp eq %JNativeVTable* ").append(vtable)
+                    .append(", ").append(target.vtable()).append("\n  br i1 ").append(match)
+                    .append(", label %").append(hit).append(", label %").append(next)
+                    .append("\n").append(hit).append(":\n  ").append(value == null ? "" : value + " = ")
+                    .append(call).append(target.adaptor()).append(suffix)
+                    .append("  br label %").append(join).append("\n").append(next).append(":\n");
+            inputs.append("[ ").append(value).append(", %").append(hit).append(" ], ");
+        }
+        String fallback = newLabel("guard_fallback");
+        String other = result == null ? null : newAux("guard_other");
+        out.append("  br label %").append(fallback).append("\n").append(fallback).append(":\n")
+                .append(lookup).append("  ").append(other == null ? "" : other + " = ").append(call).append(indirect)
+                .append(suffix).append("  br label %").append(join).append("\n").append(join).append(":\n");
+        if (result != null) out.append("  ").append(result).append(" = phi ").append(type).append(" ").append(inputs)
+                .append("[ ").append(other).append(", %").append(fallback).append(" ]\n");
+    }
+
     private void emitDispatch(Instruction site, StringBuilder out, String result, String type, String vtable,
                               String expected, StringBuilder lookup,
-                              String indirect, String predicted, StringBuilder args) {
+                              String indirect, String predicted,
+                              List<LlvmGlobalEmitter.LambdaTarget> polymorphic, StringBuilder args) {
         String call = "call " + type + " ";
         String suffix = "(" + args + ")\n";
         if (site.getOpcode() == Opcode.INTERFACE_CALL && "i8*".equals(type)) {
             var targets = globalEmitter.biFunctions(site);
             if (!targets.isEmpty()) {
-                String join = newLabel("mapper_end");
-                StringBuilder inputs = new StringBuilder();
-                for (var target : targets) {
-                    String match = newAux("mapper_match"), hit = newLabel("mapper_hit"), next = newLabel("mapper_next");
-                    String value = newAux("mapper_value");
-                    out.append("  ").append(match).append(" = icmp eq %JNativeVTable* ").append(vtable)
-                            .append(", ").append(target.vtable()).append("\n  br i1 ").append(match)
-                            .append(", label %").append(hit).append(", label %").append(next)
-                            .append("\n").append(hit).append(":\n  ").append(value).append(" = ")
-                            .append(call).append(target.adaptor()).append(suffix)
-                            .append("  br label %").append(join).append("\n").append(next).append(":\n");
-                    inputs.append("[ ").append(value).append(", %").append(hit).append(" ], ");
-                }
-                String fallback = newLabel("mapper_fallback"), other = newAux("mapper_other");
-                out.append("  br label %").append(fallback).append("\n").append(fallback).append(":\n")
-                        .append(lookup).append("  ").append(other).append(" = ").append(call).append(indirect)
-                        .append(suffix).append("  br label %").append(join).append("\n").append(join).append(":\n");
-                if (result != null) out.append("  ").append(result).append(" = phi i8* ").append(inputs)
-                        .append("[ ").append(other).append(", %").append(fallback).append(" ]\n");
+                emitGuardChain(out, result, type, vtable, targets, lookup, indirect, suffix);
                 return;
             }
         }
@@ -4029,6 +4040,10 @@ public class LlvmFunctionEmitter {
                         .append(", %").append(fallback).append(" ]\n");
                 return;
             }
+        }
+        if (!polymorphic.isEmpty()) {
+            emitGuardChain(out, result, type, vtable, polymorphic, lookup, indirect, suffix);
+            return;
         }
         if (predicted == null || expected == null) {
             out.append(lookup);

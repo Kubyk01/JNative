@@ -144,9 +144,9 @@ Builds a native executable. With `--no-compile`, JNative writes the compilation 
 
 The embedded runtime omits `lib/src.zip`, `lib/ct.sym` and `lib/jvm.lib` by default. Pass `-Djnative.embedDevelopmentFiles=true` before `-jar` if the application reads these files. To embed a smaller module set, set `-Djnative.runtimeImageHome=<path>` to a compatible jlink image for the same target and JDK version. Include modules required by reflection and service loading. Analysis still uses the full target JDK.
 
-On Windows, set the environment variable `JN_RC_STATS` to a positive interval in seconds to print live allocation counts, usable bytes, queued zero-count objects, reconciliation activity and cycle-tracking node counts to stderr. These counters cover JNative's managed heap. Leave the variable unset during latency measurements.
+On Windows, set the environment variable `JN_RC_STATS` to a positive interval in seconds to print live allocation counts, usable bytes, queued zero-count objects, reconciliation activity and cycle collection counts to stderr. These counters cover JNative's managed heap. Leave the variable unset during latency measurements.
 
-On Windows and Linux, a background worker reconciles zero-count objects and processes eligible graph updates and reference-count decrements by default. Lifetime tracing keeps mutations synchronous. If the worker cannot start, application threads handle reconciliation. Threads still acknowledge root snapshots at safepoints.
+On Windows and Linux, a background worker reconciles zero-count objects and collects dead cycles. If the worker cannot start, application threads handle reconciliation. Threads still acknowledge root snapshots at safepoints.
 
 Windows selectors reuse their WSAPoll buffers. Set `JNATIVE_IOCP=1` before starting the executable to use Winsock socket notifications on a completion port. This requires Windows SDK headers with socket notification support and an OS that exports `ProcessSocketNotifications`. Use this mode only when each socket belongs to a single selector, as described in [Microsoft's socket notification documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-processsocketnotifications). Unsupported registrations or an unavailable API trigger a fallback to WSAPoll.
 
@@ -254,17 +254,18 @@ JNative uses static escape and lifetime analysis to classify each allocation sit
 
 The compiler computes strongly connected components of the allocation graph. It excludes proven weak edges and keeps potential strong cycles, including cycles between different instances created at the same allocation site. The runtime treats soft referents as strong. The build log reports excluded local sites and classes whose fields only need ordinary reference counting. Set `-Djnative.explainComponents=true` to also compute diagnostic graphs with selected edges omitted.
 
-The runtime tries to repair components of up to 32 nodes under endpoint locks. For a root with no incoming edges it can lock just the root and its immediate targets. Larger or contended repairs can still take the graph writer lock. Unmapped nodes are recycled after existing readers leave.
+References between potentially cyclic objects are ordinary counts. Objects that may belong to a dead cycle become candidates. After each zero-count sweep, a cycle pass walks the objects reachable from the candidates and frees those referenced only by each other and absent from every thread root snapshot. On Windows and Linux this runs on the background worker. If the worker cannot start, and on other platforms, the last thread leaving the sweep runs it. Most passes skip objects that already survived one. A full pass runs periodically, when old candidates accumulate, and when the process is idle.
 
 With `JN_RC_STATS=1`, compare changes in these counters over equal request counts and again during idle time.
 
 | Counter | Meaning |
 |---|---|
-| `arb_local` | Queue entries handled locally, including entries that no longer need repair |
-| `arb_global` | Queue entries passed to the graph writer |
-| `arb_gate_slow` | Reader entries reaching the writer gate slow path |
-| `repairs`, `repair_nodes`, `repair_freed` | Full repair traversals, nodes visited and nodes reclaimed by those traversals |
-| `queued` | Current shared repair queue length, excluding thread-local batches |
+| `cycle_rounds`, `cycle_full` | Cycle passes, and how many of them were full passes |
+| `cycle_visited` | Objects examined by those passes |
+| `cycle_freed` | Objects reclaimed as members of, or reachable only from, dead cycles |
+| `cycle_pending` | Candidates waiting for the next pass |
+
+With `JN_RC_LIFETIME=1` and `JN_RC_STATS=1`, `foreign_inc` counts references taken by a thread other than the allocating one, and `cyclic_freed` counts freed objects of potentially cyclic types.
 
 ## Building
 

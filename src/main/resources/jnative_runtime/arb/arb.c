@@ -44,7 +44,7 @@ static int jn_arb_info_tracked(JnRcInfo* info) {
 
 static int jn_arb_tracked(void* p) {
     JnRcRef r;
-    return jn_rc_get(p, &r) && jn_rc_ref_tracked(&r);
+    return jn_rc_get(p, &r) && jn_rc_ref_cyclic(&r);
 }
 
 static inline void jn_arb_drop_reader(JnArbReaders* r) {

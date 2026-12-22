@@ -728,19 +728,24 @@ public class Orchestrator implements OrchestratorPort {
                     Value receiver = inst.getOperands().getFirst();
                     if (inst.getReceiverHint() != null || receiver == null || !(receiver.getPointsTo() instanceof PointsToSet sites)
                             || sites.isEmpty()) continue;
-                    String hint = null;
+                    var hints = new java.util.TreeSet<String>();
                     for (var site : sites) {
                         // Unknown receivers always retain the vtable miss path. This is never an exact callee.
                         if (site == AllocationSite.UNKNOWN) continue;
                         String name = site.getTypeName();
                         if (name == null || site.getType() == null || site.getType().isArray()
-                                || site.getType().isUnknown() || (hint != null && !hint.equals(name))) {
-                            hint = null;
+                                || site.getType().isUnknown()) {
+                            hints.clear();
                             break;
                         }
-                        hint = name;
+                        hints.add(name);
+                        if (hints.size() > Instruction.MAX_RECEIVER_HINTS) {
+                            hints.clear();
+                            break;
+                        }
                     }
-                    inst.setReceiverHint(hint);
+                    if (hints.size() == 1) inst.setReceiverHint(hints.first());
+                    else inst.setReceiverHints(List.copyOf(hints));
                 }
             }
         }

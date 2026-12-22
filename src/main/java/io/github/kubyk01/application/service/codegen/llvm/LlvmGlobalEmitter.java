@@ -1570,29 +1570,96 @@ public class LlvmGlobalEmitter {
     private final Map<Instruction, ResolvedFn> guardedTargets = new java.util.IdentityHashMap<>();
 
     String guardedTarget(Instruction inst, String signature) {
-        ResolvedFn fn = guardedTargets.get(inst);
+        return directTarget(guardedTargets.get(inst), signature);
+    }
+
+    private String directTarget(ResolvedFn fn, String signature) {
         if (fn == null || !fn.type().equals(signature)) return null;
         Function body = module.getFunction(fn.name());
         return body != null && body.getEntryBlock() != null && fn.name().equals(body.getName())
                 ? "@" + fn.name() : null;
     }
 
+    private record PolymorphicTarget(String receiver, ResolvedFn fn) {}
+    private final Map<Instruction, List<PolymorphicTarget>> polymorphicTargets = new java.util.IdentityHashMap<>();
+
+    List<LambdaTarget> polymorphicTargets(Instruction inst, String signature) {
+        List<LambdaTarget> out = new ArrayList<>();
+        for (PolymorphicTarget target : polymorphicTargets.getOrDefault(inst, List.of())) {
+            String fn = directTarget(target.fn(), signature);
+            String table = getVtableName(target.receiver());
+            if (fn != null && table != null) out.add(new LambdaTarget(table, fn));
+        }
+        return out;
+    }
+
+    private ResolvedFn resolveReceiverSlot(Instruction inst, String owner, String sig, ClassVtableResolution actual) {
+        if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
+            for (var table : actual.itables()) {
+                if (!table.iface().equals(owner)) continue;
+                Integer slot = table.layout().slotBySignature.get(sig);
+                return slot == null ? null : table.fns()[slot];
+            }
+        } else if (inst.getOpcode() == Opcode.VIRTUAL_CALL) {
+            VtableLayout declared = classLayouts.get(owner);
+            Integer slot = declared == null ? null : declared.slotBySignature.get(sig);
+            if (slot != null && slot.equals(actual.layout().slotBySignature.get(sig))) return actual.vtable()[slot];
+        }
+        return null;
+    }
+
+    private List<String> fewImplementers(String owner, Set<String> concrete, Set<String> lambdaInterfaces) {
+        if (lambdaInterfaces.contains(owner)) return List.of();
+        List<String> found = new ArrayList<>();
+        for (String sub : resolver.getSubclasses(owner)) {
+            ClassNode node = resolver.getClassNode(sub);
+            if (node == null || !concrete.contains(sub)
+                    || java.lang.reflect.Modifier.isAbstract(node.getAccess())) continue;
+            if (found.size() == Instruction.MAX_RECEIVER_HINTS) return List.of();
+            found.add(sub);
+        }
+        Collections.sort(found);
+        return found;
+    }
+
     private void indexGuardedTargets(List<ClassNode> classes, List<ClassVtableResolution> resolutions) {
         Map<String, ClassVtableResolution> byClass = new HashMap<>();
         for (int i = 0; i < classes.size(); i++) byClass.put(classes.get(i).getName(), resolutions.get(i));
+        Set<String> lambdaInterfaces = new HashSet<>();
+        for (LambdaInfo info : lambdaRegistry.values()) {
+            lambdaInterfaces.add(info.samInterface);
+            if (info.superInterfaces != null) lambdaInterfaces.addAll(info.superInterfaces);
+        }
+        Map<String, List<String>> implementers = new HashMap<>();
         for (Function function : module.getFunctions()) {
             for (var block : function.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
                     String receiver = inst.getReceiverHint();
                     String exact = inst.getExactCallee();
                     if (exact != null) receiver = exact.substring(0, exact.lastIndexOf('.'));
-                    if (receiver == null && (inst.getOpcode() != Opcode.INTERFACE_CALL
-                            || inst.isPolymorphicSignature())) continue;
+                    if (receiver == null && inst.getReceiverHints().isEmpty()
+                            && (inst.getOpcode() != Opcode.INTERFACE_CALL || inst.isPolymorphicSignature())) continue;
                     String callee = LlvmUtil.extractCalleeName(inst);
                     if (callee == null) continue;
                     int dot = callee.lastIndexOf('.');
                     if (dot < 1) continue;
                     String owner = callee.substring(0, dot), sig = callee.substring(dot + 1);
+                    if (receiver == null) {
+                        List<String> receivers = inst.getReceiverHints();
+                        if (receivers.isEmpty()) receivers = implementers.computeIfAbsent(owner,
+                                o -> fewImplementers(o, byClass.keySet(), lambdaInterfaces));
+                        List<PolymorphicTarget> targets = new ArrayList<>();
+                        for (String candidate : receivers) {
+                            var table = byClass.get(candidate);
+                            ResolvedFn fn = table == null ? null : resolveReceiverSlot(inst, owner, sig, table);
+                            if (fn != null) targets.add(new PolymorphicTarget(candidate, fn));
+                        }
+                        if (!targets.isEmpty()) {
+                            polymorphicTargets.put(inst, targets);
+                            continue;
+                        }
+                        if (inst.getOpcode() != Opcode.INTERFACE_CALL) continue;
+                    }
                     // A prediction only selects a guard. The original interface lookup handles misses.
                     if (receiver == null) {
                         receiver = switch (owner) {
@@ -1609,19 +1676,8 @@ public class LlvmGlobalEmitter {
                     }
                     var actual = byClass.get(receiver);
                     if (actual == null) continue;
-                    if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
-                        for (var table : actual.itables()) {
-                            if (!table.iface().equals(owner)) continue;
-                            Integer slot = table.layout().slotBySignature.get(sig);
-                            if (slot != null) guardedTargets.put(inst, table.fns()[slot]);
-                            break;
-                        }
-                    } else if (inst.getOpcode() == Opcode.VIRTUAL_CALL) {
-                        VtableLayout declared = classLayouts.get(owner);
-                        Integer slot = declared == null ? null : declared.slotBySignature.get(sig);
-                        if (slot != null && slot.equals(actual.layout().slotBySignature.get(sig)))
-                            guardedTargets.put(inst, actual.vtable()[slot]);
-                    }
+                    ResolvedFn fn = resolveReceiverSlot(inst, owner, sig, actual);
+                    if (fn != null) guardedTargets.put(inst, fn);
                 }
             }
         }
