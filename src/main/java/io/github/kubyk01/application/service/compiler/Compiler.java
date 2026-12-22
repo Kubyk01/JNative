@@ -1507,6 +1507,7 @@ public class Compiler implements CompilerPort {
             Path use = profilePath("jnative.pgoUse");
             if (generate != null) command.add("-fprofile-generate=" + generate);
             if (use != null) command.add("-fprofile-use=" + use);
+            if (use != null && task.kind == SourceKind.C) command.add("-DJN_PGO");
         }
         command.add("-g");
         command.add("-fno-omit-frame-pointer");

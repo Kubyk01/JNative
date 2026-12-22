@@ -103,7 +103,7 @@ public class ScalarReplacer {
         });
     }
 
-    private static void compactHolds(Function func) {
+    public static void compactHolds(Function func) {
         if (func.getRcHolds() == 0) return;
         Map<Integer, Integer> dense = new HashMap<>();
         for (BasicBlock block : func.getBlocks()) {

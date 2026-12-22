@@ -197,6 +197,7 @@ public class LlvmFunctionEmitter {
 
         currentEntryBlock = func.getEntryBlock();
         heldInline.clear();
+        if (returnedFieldLoad == null && !forwardReturn) FrameShrinker.dropDeadHolds(func);
         rcHoldCount = returnedFieldLoad == null && !forwardReturn ? func.getRcHolds() : 0;
         if (rcHoldCount == 0 && !isLeafReferenceStore(func)
                 && func.getBlocks().stream().flatMap(block -> block.getInstructions().stream())
@@ -673,6 +674,12 @@ public class LlvmFunctionEmitter {
                 }
                 case STORE -> emitPlainHold(sb, inst, inst.getOperands().getFirst());
                 case GET_FIELD, ALOAD, GET_STATIC -> { }
+                case VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL -> {
+                    String callee = LlvmUtil.extractCalleeName(inst);
+                    if (inst.isPolymorphicSignature() || callee == null || callee.startsWith("__jnative_")) {
+                        if (!heldInline.contains(inst)) emitHold(sb, inst, inst.getResult());
+                    } else emitPlainHold(sb, inst, inst.getResult());
+                }
                 default -> {
                     if (!(inst.isPolymorphicSignature() && heldInline.contains(inst))) emitHold(sb, inst, inst.getResult());
                 }
@@ -729,6 +736,41 @@ public class LlvmFunctionEmitter {
         String hp = newAux("rc_hp");
         sb.append("  ").append(hp).append(" = getelementptr i8*, i8** %jn_holds, i64 ").append(inst.getRcHold()).append("\n");
         return hp;
+    }
+
+    private void emitTypeCheck(StringBuilder sb, String result, String obj, String typeName, String typeInfo) {
+        List<String> exact = globalEmitter.getExactVtables(typeName);
+        if (exact.isEmpty()) {
+            sb.append("  ").append(result).append(" = call i1 @__jnative_instanceof(i8* ").append(obj)
+                    .append(", i8** ").append(typeInfo).append(")\n");
+            return;
+        }
+        String start = newLabel("iof_start"), check = newLabel("iof_check"), done = newLabel("iof_done");
+        String isNull = newAux("iof_null"), slot = newAux("iof_slot"), raw = newAux("iof_raw");
+        String wide = newAux("iof_wide"), addr = newAux("iof_addr");
+        sb.append("  br label %").append(start).append("\n").append(start).append(":\n")
+                .append("  ").append(isNull).append(" = icmp eq i8* ").append(obj).append(", null\n")
+                .append("  br i1 ").append(isNull).append(", label %").append(done).append(", label %").append(check).append("\n")
+                .append(check).append(":\n")
+                .append("  ").append(slot).append(" = bitcast i8* ").append(obj).append(" to i32*\n")
+                .append("  ").append(raw).append(" = load i32, i32* ").append(slot).append("\n")
+                .append("  ").append(wide).append(" = zext i32 ").append(raw).append(" to i64\n")
+                .append("  ").append(addr).append(" = shl i64 ").append(wide).append(", 4\n");
+        String match = null;
+        for (String vtable : exact) {
+            String same = newAux("iof_same");
+            sb.append("  ").append(same).append(" = icmp eq i64 ").append(addr)
+                    .append(", ptrtoint (%JNativeVTable* ").append(vtable).append(" to i64)\n");
+            if (match != null) {
+                String either = newAux("iof_either");
+                sb.append("  ").append(either).append(" = or i1 ").append(match).append(", ").append(same).append("\n");
+                same = either;
+            }
+            match = same;
+        }
+        sb.append("  br label %").append(done).append("\n").append(done).append(":\n")
+                .append("  ").append(result).append(" = phi i1 [ false, %").append(start).append(" ], [ ")
+                .append(match).append(", %").append(check).append(" ]\n");
     }
 
     private boolean emitHold(StringBuilder sb, Instruction inst, Value value) {
@@ -895,7 +937,7 @@ public class LlvmFunctionEmitter {
                 if (def.getResult() == tmp && def.getRcHold() >= 0
                         && ((def.getOpcode() == Opcode.NEW && heldInline.contains(def))
                         || (def.getOpcode() == Opcode.NEW_ARRAY && def.isRcManagedArray()))) {
-                    return "  call void @__jnative_rc_return_born(i8** %jn_holds, i8* " + ret + ")\n";
+                    return "  call void @__jnative_rc_return_born(i8** %jn_holds, i32 " + rcHoldCount + ", i8* " + ret + ")\n";
                 }
             }
         }
@@ -2904,9 +2946,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(resultName).append(" = call i1 @__jnative_instanceof(i8* ")
                             .append(objRef).append(", i8** null)\n");
                 } else {
-                    sb.append("  ").append(resultName).append(" = call i1 @__jnative_instanceof(i8* ")
-                            .append(objRef).append(", i8** ")
-                            .append(typeInfoName).append(")\n");
+                    emitTypeCheck(sb, resultName, objRef, typeName, typeInfoName);
                 }
                 break;
             }
@@ -2939,8 +2979,7 @@ public class LlvmFunctionEmitter {
                 String okLbl   = newLabel("check_ok");
 
                 sb.append("  ").append(isNull).append(" = icmp eq i8* ").append(objRef).append(", null\n");
-                sb.append("  ").append(isInst).append(" = call i1 @__jnative_instanceof(i8* ")
-                        .append(objRef).append(", i8** ").append(typeInfoName).append(")\n");
+                emitTypeCheck(sb, isInst, objRef, typeName, typeInfoName);
                 sb.append("  ").append(okComb).append(" = or i1 ").append(isNull)
                         .append(", ").append(isInst).append("\n");
                 sb.append("  br i1 ").append(okComb)

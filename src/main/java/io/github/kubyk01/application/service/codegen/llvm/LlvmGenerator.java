@@ -1585,6 +1585,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (epollWait) sb.append("  %blocked = call i8* @__jnative_block_begin()\n");
             sb.append("  %r = call ").append(nativeRet).append(" %fn(").append(args).append(")\n");
             if (epollWait) sb.append("  call void @__jnative_block_end(i8* %blocked)\n");
+            if ("i8*".equals(ret)) sb.append("  call void @__jnative_rc_temp_dead(i8* %r)\n");
             if (boolRet) {
                 sb.append("  %b = icmp ne i8 %r, 0\n");
                 sb.append("  ret i1 %b\n");

@@ -1089,7 +1089,7 @@ extern void    __jnative_rc_drop(void* p);
 extern void    __jnative_rc_temp_dead(void* p);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
-extern void    __jnative_rc_return_born(void** holds, void* ret);
+extern void    __jnative_rc_return_born(void** holds, int32_t n, void* ret);
 extern int32_t __jnative_rc_native_enter(void);
 extern void    __jnative_referent_store(void* ref, void* value);
 extern int32_t __jnative_referent_is_soft(void* ref);

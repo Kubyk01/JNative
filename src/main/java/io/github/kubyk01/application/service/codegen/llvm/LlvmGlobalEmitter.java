@@ -823,6 +823,12 @@ public class LlvmGlobalEmitter {
         return structNames.getOrDefault(className, LlvmTypeMapper.toLlvmStruct(className));
     }
 
+    private final Map<String, List<String>> exactVtables = new ConcurrentHashMap<>();
+
+    List<String> getExactVtables(String className) {
+        return exactVtables.getOrDefault(className, List.of());
+    }
+
     public String getTypeInfoName(String className) {
         return typeInfoNames.get(className);
     }
@@ -3363,6 +3369,7 @@ public class LlvmGlobalEmitter {
         allClasses.sort(Comparator.comparing(ClassNode::getName));
 
         Map<String, Set<String>> instancesOf = new HashMap<>();
+        Set<String> abstractVtables = new HashSet<>();
 
         // First pass: for every non-external class C (interfaces included), add C's
         // own vtable to instancesOf[S] for every S in C's supertype closure. This
@@ -3373,6 +3380,7 @@ public class LlvmGlobalEmitter {
             if (cls.isExternal()) continue;
             if (vtableNames.get(cls.getName()) == null) continue;
             typedClasses.add(cls);
+            if ((cls.getAccess() & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0) abstractVtables.add(vtableNames.get(cls.getName()));
         }
         List<Set<String>> supertypeSets = LlvmUtil.parallelMapOrdered(typedClasses, scheduler, cls -> {
             Set<String> supertypes = new LinkedHashSet<>();
@@ -3450,6 +3458,9 @@ public class LlvmGlobalEmitter {
                 sorted.remove(ownVtable);
                 sorted.addFirst(ownVtable);
             }
+
+            List<String> exact = sorted.stream().filter(v -> !abstractVtables.contains(v)).toList();
+            if (!exact.isEmpty() && exact.size() <= 2) exactVtables.put(className, exact);
 
             sb.append(typeInfoName).append(" = constant [")
                 .append(sorted.size() + 1).append(" x i8*] [");
@@ -5550,7 +5561,7 @@ public class LlvmGlobalEmitter {
         }
         sb.append("  call void @").append(origFuncName)
             .append("(").append(argsCsv).append(")\n");
-        if (counted) sb.append("  call void @__jnative_rc_return_born(i8** %root, i8* %obj)\n");
+        if (counted) sb.append("  call void @__jnative_rc_return_born(i8** %root, i32 1, i8* %obj)\n");
         sb.append("  ret i8* %obj\n");
         sb.append("}\n\n");
         return sb.toString();
