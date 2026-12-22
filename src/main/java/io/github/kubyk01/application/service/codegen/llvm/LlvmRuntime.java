@@ -311,7 +311,7 @@ public class LlvmRuntime {
         return """
             %JNativeIfaceMapEntry = type { i32, i8** }
             %JNativeIfaceMap      = type { i32, %JNativeIfaceMapEntry* }
-            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8* }
+            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8*, i64 }
             """;
     }
 

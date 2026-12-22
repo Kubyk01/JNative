@@ -264,24 +264,47 @@ typedef struct {
     struct ReflectionClass* caller;
 } JnCallerWalk;
 
+extern uint64_t __jnative_image_offset(uintptr_t p);
+
+static struct ReflectionClass* caller_class_at(uintptr_t pc) {
+    static uint64_t cache[1024];
+    uint64_t offset = __jnative_image_offset(pc);
+    if (offset >> 32) offset = 0;
+    uint64_t* slot = &cache[(offset * 0x9E3779B97F4A7C15ull) >> 54];
+    uint64_t hit = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (offset != 0 && hit >> 32 == offset)
+        return (uint32_t)hit == 0 ? NULL : (struct ReflectionClass*)(pc - offset + (uint32_t)hit);
+    const char* sym = NULL;
+    struct ReflectionClass* cls = NULL;
+    if (!__jnative_function_at_address(pc, &sym, &cls) || !is_java_frame_symbol(sym)) cls = NULL;
+    // A wrapper can represent different active initializers at the same address.
+    else if (has_prefix(sym, JNATIVE_LAZY_CLINIT_PREFIX)) return class_for_active_clinit();
+    else if (is_service_frame_symbol(sym)) cls = NULL;
+    else if (!cls) cls = class_for_symbol(sym);
+    uint64_t mirror = cls != NULL ? __jnative_image_offset((uintptr_t)cls) : 0;
+    if (offset != 0 && mirror >> 32 == 0 && (mirror != 0) == (cls != NULL))
+        __atomic_store_n(slot, offset << 32 | mirror, __ATOMIC_RELAXED);
+    return cls;
+}
+
 static _Unwind_Reason_Code jn_caller_frame(struct _Unwind_Context* ctx, void* data) {
     JnCallerWalk* walk = data;
     if (walk->depth++ >= JNATIVE_MAX_FRAMES) return _URC_END_OF_STACK;
-    const char* sym = NULL;
-    struct ReflectionClass* cls = NULL;
-    if (!__jnative_function_at_address(_Unwind_GetIP(ctx), &sym, &cls)
-            || !is_java_frame_symbol(sym)) return _URC_NO_REASON;
-    // A wrapper can represent different active initializers at the same address.
-    if (has_prefix(sym, JNATIVE_LAZY_CLINIT_PREFIX)) cls = class_for_active_clinit();
-    else if (is_service_frame_symbol(sym)) return _URC_NO_REASON;
-    else if (!cls) cls = class_for_symbol(sym);
-    if (!cls) return _URC_NO_REASON;
-    walk->caller = cls;
-    return _URC_END_OF_STACK;
+    walk->caller = caller_class_at(_Unwind_GetIP(ctx));
+    return walk->caller != NULL ? _URC_END_OF_STACK : _URC_NO_REASON;
 }
 
 __attribute__((noinline))
 static struct ReflectionClass* find_first_java_caller(void) {
+    // Generated code and the runtime keep frame pointers. System libraries may not.
+    uintptr_t* frame = __builtin_frame_address(0);
+    for (int depth = 0; depth < JNATIVE_MAX_FRAMES && __jnative_image_offset(frame[1]) != 0; depth++) {
+        struct ReflectionClass* cls = caller_class_at(frame[1]);
+        if (cls != NULL) return cls;
+        uintptr_t* next = (uintptr_t*)frame[0];
+        if (next <= frame || ((uintptr_t)next & 7) != 0) break;
+        frame = next;
+    }
     JnCallerWalk walk = {0};
     _Unwind_Backtrace(jn_caller_frame, &walk);
     return walk.caller;

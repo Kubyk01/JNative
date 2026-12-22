@@ -5003,6 +5003,57 @@ void __jnative_rc_thread_attach(void) {
 
 void __jnative_rc_thread_exit(void);
 
+#if defined(__linux__)
+static void jn_drop_file_pages(uintptr_t lo, uintptr_t hi, int pagemap) {
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    lo = (lo + page - 1) & ~(page - 1);
+    hi &= ~(page - 1);
+    uint64_t entries[512];
+    uintptr_t start = 0;
+    while (lo < hi) {
+        size_t n = (hi - lo) / page < 512 ? (hi - lo) / page : 512;
+        ssize_t got = pread(pagemap, entries, n * 8, (off_t)(lo / page * 8));
+        if (got != (ssize_t)(n * 8)) break;
+        for (size_t i = 0; i < n; i++, lo += page) {
+            int file = (entries[i] >> 63 & 1) && (entries[i] >> 61 & 1);
+            if (file && start == 0) start = lo;
+            if (!file && start != 0) {
+                madvise((void*)start, lo - start, MADV_DONTNEED);
+                start = 0;
+            }
+        }
+    }
+    if (start != 0) madvise((void*)start, lo - start, MADV_DONTNEED);
+}
+
+static int jn_drop_startup_segment(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0') return 0;
+    int pagemap = *(int*)data;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        uintptr_t hi = lo + (uintptr_t)ph->p_memsz;
+        if (ph->p_type == PT_GNU_RELRO || (ph->p_type == PT_LOAD && !(ph->p_flags & PF_W)))
+            jn_drop_file_pages(lo, hi, pagemap);
+    }
+    return 1;
+}
+
+void __jnative_release_startup_memory(void) {
+    int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pagemap >= 0) {
+        dl_iterate_phdr(jn_drop_startup_segment, &pagemap);
+        close(pagemap);
+    }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+#else
+void __jnative_release_startup_memory(void) {}
+#endif
+
 void __jnative_main_exit(void) {
     __atomic_store_n(&jn_main_exiting, 1, __ATOMIC_RELEASE);
     __jnative_rc_thread_exit();
@@ -5202,25 +5253,60 @@ void* __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self)
     return old;
 }
 
-void __jnative_rc_store_ref(void* slot, void* value, void* self) {
-    if (!value) {
-        void* old = jn_ref_xchg(slot, NULL);
-        if (old) jn_ref_release_at(self, slot, old);
-        return;
-    }
-    jn_ref_t enc = jn_encode(value);
-    if (__atomic_load_n((jn_ref_t*)slot, __ATOMIC_RELAXED) == enc) {
-        jn_ref_t expected = enc;
-        if (__atomic_compare_exchange_n((jn_ref_t*)slot, &expected, enc, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
-    }
+#if defined(__x86_64__) || defined(__aarch64__)
+#define JN_REF_SLOW __attribute__((noinline,preserve_most))
+#else
+#define JN_REF_SLOW __attribute__((noinline))
+#endif
+
+static JN_REF_SLOW void jn_store_acquire_slow(void* self, void* slot, void* value) {
     jn_ref_acquire_at(self, slot, value);
-    void* old = jn_ref_xchg(slot, value);
+}
+
+static __attribute__((noinline)) void jn_store_release_slow(void* self, void* slot, void* old) {
     jn_ref_release_at(self, slot, old);
+}
+
+static inline __attribute__((always_inline)) void jn_store_acquire(void* self, void* slot, void* value) {
+    if (value == self) return;
+    if (__builtin_expect(jn_obj_in_heap(value) && jn_birth == NULL, 1)) {
+        uint32_t* word = jn_obj_rc_word(value);
+        uint32_t w = __atomic_load_n(word, __ATOMIC_RELAXED);
+        while (__builtin_expect((w & (JN_RC_COUNT | JN_RC_ZCT)) && !(w & (JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED))
+                && (w & JN_RC_COUNT) != JN_RC_COUNT, 1)) {
+            if (__atomic_compare_exchange_n(word, &w, (w + 1) | JN_RC_INCD, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+        }
+    } else if (jn_rc_in_static(value)) return;
+    jn_store_acquire_slow(self, slot, value);
+}
+
+static inline __attribute__((always_inline)) void jn_store_release(void* self, void* slot, void* old) {
+    if (old == NULL || old == self) return;
+    if (__builtin_expect(jn_obj_in_heap(old) && jn_birth == NULL && !jn_recon_active, 1)) {
+        uint32_t* word = jn_obj_rc_word(old);
+        uint32_t w = __atomic_load_n(word, __ATOMIC_RELAXED);
+        while ((w & JN_RC_ZCT) && (w & JN_RC_COUNT) && !(w & (JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED))) {
+            if (__atomic_compare_exchange_n(word, &w, (w - 1) | JN_RC_TOUCHED, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+        }
+    } else if (jn_rc_in_static(old)) return;
+    jn_store_release_slow(self, slot, old);
+}
+
+void __jnative_rc_store_ref(void* slot, void* value, void* self) {
+    if (value != NULL) {
+        jn_ref_t enc = jn_encode(value);
+        if (__atomic_load_n((jn_ref_t*)slot, __ATOMIC_RELAXED) == enc) {
+            jn_ref_t expected = enc;
+            if (__atomic_compare_exchange_n((jn_ref_t*)slot, &expected, enc, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+        }
+        jn_store_acquire(self, slot, value);
+    }
+    jn_store_release(self, slot, jn_ref_xchg(slot, value));
 }
 
 void __jnative_rc_store_fresh(void* slot, void* value, void* self) {
     if (value == NULL) return;
-    jn_ref_acquire_at(self, slot, value);
+    jn_store_acquire(self, slot, value);
     jn_ref_put(slot, value);
 }
 
@@ -6369,11 +6455,30 @@ static uintptr_t function_start(uintptr_t pc) {
 #endif
 }
 
-int64_t __jnative_function_row(uintptr_t pc) {
+static int64_t function_row_lookup(uintptr_t pc) {
     jn_once(&function_index_once, build_function_index);
     uintptr_t start = function_start(pc);
     const FunctionIndexSortedEntry* e = function_index_lookup(start ? start : pc);
     return e && (!start || function_pc(e) == start) ? (int64_t)e->row : -1;
+}
+
+uint64_t __jnative_image_offset(uintptr_t p) {
+    return jnative_static_low != 0 && p >= jnative_static_low && p < jnative_static_high
+        ? p - jnative_static_low + 1 : 0;
+}
+
+int64_t __jnative_function_row(uintptr_t pc) {
+    static uint64_t cache[4096];
+    if (jnative_static_low == 0) return function_row_lookup(pc);
+    if (pc < jnative_static_low || pc >= jnative_static_high) return -1;
+    uint64_t offset = pc - jnative_static_low;
+    if (offset >> 32) return function_row_lookup(pc);
+    uint64_t* slot = &cache[(offset * 0x9E3779B97F4A7C15ull) >> 52];
+    uint64_t hit = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (hit != 0 && hit >> 32 == offset) return (int64_t)(uint32_t)hit - 1;
+    int64_t row = function_row_lookup(pc);
+    __atomic_store_n(slot, offset << 32 | (uint32_t)(row + 1), __ATOMIC_RELAXED);
+    return row;
 }
 
 int __jnative_function_at_address(uintptr_t pc,

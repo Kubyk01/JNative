@@ -612,6 +612,7 @@ struct JNativeVTable {
     JNativeIfaceMap* ifacemap;
     const char*      name;
     void*            rc_cache;
+    int64_t          type_id;
 };
 
 /* ========================================================================

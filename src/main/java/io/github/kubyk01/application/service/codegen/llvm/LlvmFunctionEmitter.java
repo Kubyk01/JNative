@@ -739,15 +739,16 @@ public class LlvmFunctionEmitter {
     }
 
     private void emitTypeCheck(StringBuilder sb, String result, String obj, String typeName, String typeInfo) {
-        List<String> exact = globalEmitter.getExactVtables(typeName);
-        if (exact.isEmpty()) {
+        LlvmGlobalEmitter.TypeTest test = globalEmitter.getTypeTest(typeName);
+        if (test == null) {
             sb.append("  ").append(result).append(" = call i1 @__jnative_instanceof(i8* ").append(obj)
                     .append(", i8** ").append(typeInfo).append(")\n");
             return;
         }
         String start = newLabel("iof_start"), check = newLabel("iof_check"), done = newLabel("iof_done");
         String isNull = newAux("iof_null"), slot = newAux("iof_slot"), raw = newAux("iof_raw");
-        String wide = newAux("iof_wide"), addr = newAux("iof_addr");
+        String wide = newAux("iof_wide"), addr = newAux("iof_addr"), vtable = newAux("iof_vt");
+        String field = newAux("iof_field"), id = newAux("iof_id");
         sb.append("  br label %").append(start).append("\n").append(start).append(":\n")
                 .append("  ").append(isNull).append(" = icmp eq i8* ").append(obj).append(", null\n")
                 .append("  br i1 ").append(isNull).append(", label %").append(done).append(", label %").append(check).append("\n")
@@ -756,11 +757,26 @@ public class LlvmFunctionEmitter {
                 .append("  ").append(raw).append(" = load i32, i32* ").append(slot).append("\n")
                 .append("  ").append(wide).append(" = zext i32 ").append(raw).append(" to i64\n")
                 .append("  ").append(addr).append(" = shl i64 ").append(wide).append(", 4\n");
-        String match = null;
-        for (String vtable : exact) {
+        if (test.only() != null) {
             String same = newAux("iof_same");
             sb.append("  ").append(same).append(" = icmp eq i64 ").append(addr)
-                    .append(", ptrtoint (%JNativeVTable* ").append(vtable).append(" to i64)\n");
+                    .append(", ptrtoint (%JNativeVTable* ").append(test.only()).append(" to i64)\n")
+                    .append("  br label %").append(done).append("\n").append(done).append(":\n")
+                    .append("  ").append(result).append(" = phi i1 [ false, %").append(start).append(" ], [ ")
+                    .append(same).append(", %").append(check).append(" ]\n");
+            return;
+        }
+        sb.append("  ").append(vtable).append(" = inttoptr i64 ").append(addr).append(" to %JNativeVTable*\n")
+                .append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ").append(vtable)
+                .append(", i32 0, i32 4\n")
+                .append("  ").append(id).append(" = load i64, i64* ").append(field).append("\n");
+        String match = null, offset = null;
+        for (int i = 0; i < test.ranges().length; i += 2) {
+            int low = test.ranges()[i], high = test.ranges()[i + 1];
+            offset = newAux("iof_off");
+            String same = newAux("iof_in");
+            sb.append("  ").append(offset).append(" = add i64 ").append(id).append(", ").append(high).append("\n")
+                    .append("  ").append(same).append(" = icmp ule i64 ").append(offset).append(", ").append(high - low).append("\n");
             if (match != null) {
                 String either = newAux("iof_either");
                 sb.append("  ").append(either).append(" = or i1 ").append(match).append(", ").append(same).append("\n");
@@ -768,9 +784,28 @@ public class LlvmFunctionEmitter {
             }
             match = same;
         }
+        String last = check, outside = "";
+        if (test.bits() != null) {
+            String type = "[" + ((test.ranges()[1] - test.ranges()[0]) / 8 + 1) + " x i8]";
+            String index = newAux("iof_idx"), cell = newAux("iof_cell"), bits = newAux("iof_bits");
+            String narrow = newAux("iof_narrow"), shift = newAux("iof_shift"), moved = newAux("iof_moved"), bit = newAux("iof_bit");
+            last = newLabel("iof_bitmap");
+            outside = ", [ false, %" + check + " ]";
+            sb.append("  br i1 ").append(match).append(", label %").append(last).append(", label %").append(done).append("\n")
+                    .append(last).append(":\n")
+                    .append("  ").append(index).append(" = lshr i64 ").append(offset).append(", 3\n")
+                    .append("  ").append(cell).append(" = getelementptr ").append(type).append(", ").append(type).append("* ")
+                    .append(test.bits()).append(", i64 0, i64 ").append(index).append("\n")
+                    .append("  ").append(bits).append(" = load i8, i8* ").append(cell).append("\n")
+                    .append("  ").append(narrow).append(" = trunc i64 ").append(offset).append(" to i8\n")
+                    .append("  ").append(shift).append(" = and i8 ").append(narrow).append(", 7\n")
+                    .append("  ").append(moved).append(" = lshr i8 ").append(bits).append(", ").append(shift).append("\n")
+                    .append("  ").append(bit).append(" = trunc i8 ").append(moved).append(" to i1\n");
+            match = bit;
+        }
         sb.append("  br label %").append(done).append("\n").append(done).append(":\n")
-                .append("  ").append(result).append(" = phi i1 [ false, %").append(start).append(" ], [ ")
-                .append(match).append(", %").append(check).append(" ]\n");
+                .append("  ").append(result).append(" = phi i1 [ false, %").append(start).append(" ]").append(outside)
+                .append(", [ ").append(match).append(", %").append(last).append(" ]\n");
     }
 
     private boolean emitHold(StringBuilder sb, Instruction inst, Value value) {

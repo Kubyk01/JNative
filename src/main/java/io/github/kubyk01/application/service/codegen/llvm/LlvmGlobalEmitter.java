@@ -823,10 +823,78 @@ public class LlvmGlobalEmitter {
         return structNames.getOrDefault(className, LlvmTypeMapper.toLlvmStruct(className));
     }
 
-    private final Map<String, List<String>> exactVtables = new ConcurrentHashMap<>();
+    record TypeTest(int[] ranges, String bits, String only) {
+    }
 
-    List<String> getExactVtables(String className) {
-        return exactVtables.getOrDefault(className, List.of());
+    private static final Set<String> ARRAY_SUPERTYPES = Set.of("java/lang/Object", "java/lang/Cloneable", "java/io/Serializable");
+    private final Map<String, TypeTest> typeTests = new ConcurrentHashMap<>();
+    private Map<String, Integer> typeIds;
+
+    TypeTest getTypeTest(String className) {
+        return typeTests.get(className);
+    }
+
+    private synchronized Map<String, Integer> typeIds() {
+        if (typeIds != null) return typeIds;
+        Map<String, ClassNode> classes = new TreeMap<>();
+        for (ClassNode cls : resolver.getClassMap().values()) {
+            if (!cls.isExternal() && !cls.isInterface() && !cls.getName().startsWith("[")) classes.put(cls.getName(), cls);
+        }
+        Map<String, List<ClassNode>> children = new HashMap<>();
+        for (ClassNode cls : classes.values()) {
+            String parent = cls.getSuperName();
+            children.computeIfAbsent(parent != null && classes.containsKey(parent) ? parent : "", k -> new ArrayList<>()).add(cls);
+        }
+        Comparator<ClassNode> order = Comparator.comparing((ClassNode cls) -> String.join(",", new TreeSet<>(cls.getInterfaces())))
+                .thenComparing(ClassNode::getName);
+        children.values().forEach(list -> list.sort(order.reversed()));
+        Map<String, Integer> ids = new HashMap<>();
+        Deque<ClassNode> pending = new ArrayDeque<>(children.getOrDefault("", List.of()));
+        while (!pending.isEmpty()) {
+            ClassNode cls = pending.pop();
+            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.put(cls.getName(), ids.size() + 1);
+            children.getOrDefault(cls.getName(), List.of()).forEach(pending::push);
+        }
+        lambdaRegistry.values().stream()
+                .filter(info -> info.lambdaClassName != null)
+                .sorted(Comparator.comparing((LambdaInfo info) -> info.superInterfaces == null ? "" : String.join(",", new TreeSet<>(info.superInterfaces)))
+                        .thenComparing(info -> info.lambdaClassName))
+                .forEach(info -> ids.putIfAbsent(info.lambdaClassName, ids.size() + 1));
+        return typeIds = ids;
+    }
+
+    private String buildTypeTest(String className, List<String> vtables, Map<String, Integer> idOfVtable) {
+        int[] ids = new int[vtables.size()];
+        for (int i = 0; i < ids.length; i++) {
+            Integer id = idOfVtable.get(vtables.get(i));
+            if (id == null) return "";
+            ids[i] = id;
+        }
+        if (ids.length == 0) return "";
+        if (ids.length == 1) {
+            typeTests.put(className, new TypeTest(null, null, vtables.getFirst()));
+            return "";
+        }
+        Arrays.sort(ids);
+        List<Integer> bounds = new ArrayList<>(List.of(ids[0]));
+        for (int i = 1; i < ids.length; i++) {
+            if (ids[i] == ids[i - 1] + 1) continue;
+            bounds.add(ids[i - 1]);
+            bounds.add(ids[i]);
+        }
+        int high = ids[ids.length - 1];
+        bounds.add(high);
+        if (bounds.size() <= 4) {
+            typeTests.put(className, new TypeTest(bounds.stream().mapToInt(Integer::intValue).toArray(), null, null));
+            return "";
+        }
+        byte[] bits = new byte[(high - ids[0]) / 8 + 1];
+        for (int id : ids) bits[(high - id) >> 3] |= (byte) (1 << ((high - id) & 7));
+        String name = "@__jnative_type_bits_" + LlvmTypeMapper.sanitizeIdentifier(className);
+        typeTests.put(className, new TypeTest(new int[]{ids[0], high}, name, null));
+        StringBuilder sb = new StringBuilder(name).append(" = constant [").append(bits.length).append(" x i8] c\"");
+        for (byte b : bits) sb.append(String.format("\\%02X", b & 0xff));
+        return sb.append("\"\n").toString();
     }
 
     public String getTypeInfoName(String className) {
@@ -1704,7 +1772,7 @@ public class LlvmGlobalEmitter {
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
                 .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(", i8* null }, align 16\n");
+                .append(ifaceNameRef).append(", i8* null, i64 0 }, align 16\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1830,7 +1898,8 @@ public class LlvmGlobalEmitter {
                 .append(methodsName).append(" to i8**),\n")
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                 .append("  i8* ").append(classNameRef).append(",\n")
-                .append("  i8* null\n")
+                .append("  i8* null,\n")
+                .append("  i64 ").append(-typeIds().getOrDefault(className, 0)).append("\n")
                 .append("}, align 16\n");
 
             vtableNames.put(className, vtableName);
@@ -2266,7 +2335,8 @@ public class LlvmGlobalEmitter {
                     .append(methodsName).append(" to i8**),\n")
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                     .append("  i8* ").append(lambdaNameRef).append(",\n")
-                    .append("  i8* null\n")
+                    .append("  i8* null,\n")
+                    .append("  i64 ").append(-typeIds().getOrDefault(lambdaClassName, 0)).append("\n")
                     .append("}, align 16\n");
 
             vtableLengths.put(lambdaClassName, methodLen);
@@ -3441,6 +3511,11 @@ public class LlvmGlobalEmitter {
         // Previously the generator put the alphabetically-first subtype vtable
         // there, which caused find_class_by_vtable() to mis-identify an object
         // of class MemberName as an instance of the interface java.lang.reflect.Member.
+        Map<String, Integer> idOfVtable = new HashMap<>();
+        typeIds().forEach((name, id) -> {
+            String vtable = vtableNames.get(name);
+            if (vtable != null) idOfVtable.put(vtable, id);
+        });
         for (ClassNode cls : allClasses) {
             if (cls.isExternal()) continue;
             if (cls.getName().startsWith("[")) continue;
@@ -3460,7 +3535,7 @@ public class LlvmGlobalEmitter {
             }
 
             List<String> exact = sorted.stream().filter(v -> !abstractVtables.contains(v)).toList();
-            if (!exact.isEmpty() && exact.size() <= 2) exactVtables.put(className, exact);
+            if (!ARRAY_SUPERTYPES.contains(className)) sb.append(buildTypeTest(className, exact, idOfVtable));
 
             sb.append(typeInfoName).append(" = constant [")
                 .append(sorted.size() + 1).append(" x i8*] [");
