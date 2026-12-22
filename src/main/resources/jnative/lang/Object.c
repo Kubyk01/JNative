@@ -256,10 +256,17 @@ void *__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void *obj) {
      *
      * Both checks are O(1) after the registry hash tables are built.
      */
-    struct ReflectionClass *arr_cls = find_class_object_in_registry(first_word);
-    if (arr_cls != NULL) return (void *)arr_cls;
-
-    return (void *)find_class_by_vtable(first_word);
+    static __thread void *keys[512];
+    static __thread void *classes[512];
+    size_t slot = (((uintptr_t)first_word >> 4) ^ ((uintptr_t)first_word >> 13)) & 511;
+    if (first_word != NULL && keys[slot] == first_word) return classes[slot];
+    void *cls = find_class_object_in_registry(first_word);
+    if (cls == NULL) cls = find_class_by_vtable(first_word);
+    if (cls != NULL) {
+        classes[slot] = cls;
+        keys[slot] = first_word;
+    }
+    return cls;
 }
 
 // public native int hashCode();

@@ -378,14 +378,6 @@ public class LazyClinitInstrumenter {
         wrapper.addBlock(exit);
         wrapper.setEntryBlock(entry);
 
-        /* JVMS 5.5 step 5: superclass initialization precedes this class's. */
-        if (superWrapperName != null) {
-            Instruction superCall = new Instruction(Opcode.STATIC_CALL);
-            superCall.addOperand(new Constant(
-                Type.reference(superWrapperName), superWrapperName));
-            entry.addInstruction(superCall);
-        }
-
         /* Shared String constant carrying the internal class name. */
         Constant nameConst = new Constant(Type.reference("java/lang/String"), className);
 
@@ -412,6 +404,15 @@ public class LazyClinitInstrumenter {
         entry.addInstruction(flagCmp);
 
         entry.setTerminator(new CondBranchTerminator(flagCond, exit, slow));
+
+        /* JVMS 5.5 step 5: superclass initialization precedes this class's.
+         * A published flag implies it, so the fast path skips it. */
+        if (superWrapperName != null) {
+            Instruction superCall = new Instruction(Opcode.STATIC_CALL);
+            superCall.addOperand(new Constant(
+                Type.reference(superWrapperName), superWrapperName));
+            slow.addInstruction(superCall);
+        }
 
         /* slow: %r = __jnative_clinit_enter(name) */
         Instruction enterCall = new Instruction(Opcode.STATIC_CALL);

@@ -1076,8 +1076,21 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         "__jnative_fn_java_lang_Double_doubleToRawLongBits__D_J",
         "__jnative_fn_java_lang_Double_longBitsToDouble__J_D");
 
+    // Natives that only touch memory or immortal class metadata. They keep the
+    // safepoint of a native call, so spin loops still acknowledge, but need no frame.
+    private static final java.util.regex.Pattern FRAMELESS_NATIVES = java.util.regex.Pattern.compile(
+        "__jnative_fn_(?:jdk_internal_misc_Unsafe_(?:(?:get|put|compareAndSet|compareAndExchange)"
+            + "(?:Int|Long|Byte|Short|Char|Float|Double|Boolean)(?:Volatile|Acquire|Release|Opaque|Plain)?"
+            + "|putOrdered(?:Int|Long))__.*"
+            + "|java_lang_Class_isInstance__Ljava_lang_Object__Z"
+            + "|java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z"
+            + "|java_lang_Object_getClass___Ljava_lang_Class_"
+            + "|java_lang_Object_hashCode___I"
+            + "|java_lang_System_identityHashCode__Ljava_lang_Object__I)");
+
     private static String[] wrapNativeCalls(String body, String externs) {
         Map<String, String[]> sigs = new HashMap<>();
+        Set<String> frameless = new HashSet<>();
         for (String line : externs.split("\n")) {
             String l = line.trim();
             String head = l.startsWith("declare ") ? "declare " : l.startsWith("define weak ") ? "define weak " : null;
@@ -1092,6 +1105,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (params.contains("...")) continue;
             if (LEAF_NATIVES.contains(l.substring(at + 2, open))) continue;
             sigs.put(l.substring(at + 2, open), new String[]{l.substring(head.length(), at).trim(), params});
+            // A weak definition is a stub that throws, not the native itself.
+            if ("declare ".equals(head) && FRAMELESS_NATIVES.matcher(l.substring(at + 2, open)).matches())
+                frameless.add(l.substring(at + 2, open));
         }
         if (sigs.isEmpty()) return new String[]{body, externs};
         StringBuilder out = new StringBuilder(body.length() + 64);
@@ -1138,12 +1154,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             String wrapped = NATIVE_WRAP_PREFIX + name.substring(NATIVE_PREFIX.length());
             wrappers.append("define linkonce_odr hidden ").append(ret).append(" @").append(wrapped)
                 .append("(").append(formals).append(") {\n");
-            wrappers.append("  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
+            boolean light = frameless.contains(name);
+            wrappers.append(light ? "  call void @__jnative_rc_poll()\n" : "  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
             boolean isVoid = "void".equals(ret);
             wrappers.append("  ").append(isVoid ? "" : "%jn_r = ").append("call ").append(ret).append(" @").append(name)
                 .append("(").append(actuals).append(")\n");
             String retRef = "null";
-            if (!isVoid && ret.endsWith("*")) {
+            if (!light && !isVoid && ret.endsWith("*")) {
                 if ("i8*".equals(ret)) {
                     retRef = "%jn_r";
                 } else {
@@ -1151,7 +1168,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     retRef = "%jn_rp";
                 }
             }
-            wrappers.append("  call void @__jnative_rc_native_exit(i32 %jn_nf, i8* ").append(retRef).append(")\n");
+            if (!light) wrappers.append("  call void @__jnative_rc_native_exit(i32 %jn_nf, i8* ").append(retRef).append(")\n");
             wrappers.append(isVoid ? "  ret void\n" : "  ret " + ret + " %jn_r\n").append("}\n");
         }
         return new String[]{out.toString(), wrappers.toString()};

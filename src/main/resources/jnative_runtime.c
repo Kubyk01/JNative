@@ -1189,9 +1189,25 @@ static int jn_obj_refill(unsigned c) {
     if (taken != NULL) {
         jn_mutex_unlock(&k->lock);
         if (jn_stats_on) __atomic_add_fetch(&jn_stat_cells_taken, (uint64_t)got * sz, __ATOMIC_RELAXED);
-        if (jn_pages_on) for (JnObjFree* f = taken; f != NULL; ) {
-            jn_page_claim((uintptr_t)f, sz);
-            f = f->next;
+        if (jn_pages_on) {
+            // One claim restores a page before its links are read. The rest of its run is added at once.
+            size_t cur = SIZE_MAX;
+            uint32_t more = 0;
+            for (JnObjFree* f = taken; f != NULL; f = f->next) {
+                size_t first = ((uintptr_t)f - jn_obj_lo) / JN_HEAP_PAGE;
+                size_t last = ((uintptr_t)f + sz - 1 - jn_obj_lo) / JN_HEAP_PAGE;
+                for (size_t pg = first; pg <= last; pg++) {
+                    if (pg == cur) {
+                        more++;
+                        continue;
+                    }
+                    if (more) jn_page_add(cur, more);
+                    jn_page_add(pg, 1);
+                    cur = pg;
+                    more = 0;
+                }
+            }
+            if (more) jn_page_add(cur, more);
         }
         jn_obj_local[c] = taken;
         jn_obj_local_n[c] = got;
@@ -2397,107 +2413,6 @@ static __thread JNativeRetired* jnative_retired;
 static __thread int             jnative_retired_n;
 static __thread int             jnative_retired_cap;
 
-typedef struct {
-    uintptr_t* a;
-    uintptr_t* b;
-    int32_t*   count;
-    size_t     cap;
-    size_t     n;
-} JnBorrowMap;
-
-static __thread JnBorrowMap jnative_borrow_owners;
-static __thread JnBorrowMap jnative_borrow_pairs;
-
-static size_t jn_bm_slot(JnBorrowMap* m, uintptr_t a, uintptr_t b) {
-    size_t mask = m->cap - 1;
-    size_t i = (size_t)((jnative_mix(a) ^ (jnative_mix(b) * 31u)) & mask);
-    while (m->a[i] != 0 && (m->a[i] != a || m->b[i] != b)) i = (i + 1) & mask;
-    return i;
-}
-
-static int jn_bm_grow(JnBorrowMap* m) {
-    size_t cap = m->cap == 0 ? 64 : m->cap * 2;
-    uintptr_t* na = (uintptr_t*)calloc(cap, sizeof(uintptr_t));
-    uintptr_t* nb = (uintptr_t*)calloc(cap, sizeof(uintptr_t));
-    int32_t* nc = (int32_t*)calloc(cap, sizeof(int32_t));
-    if (na == NULL || nb == NULL || nc == NULL) {
-        free(na);
-        free(nb);
-        free(nc);
-        return 0;
-    }
-    JnBorrowMap old = *m;
-    m->a = na;
-    m->b = nb;
-    m->count = nc;
-    m->cap = cap;
-    m->n = 0;
-    for (size_t i = 0; i < old.cap; i++) {
-        if (old.a[i] == 0) continue;
-        size_t j = jn_bm_slot(m, old.a[i], old.b[i]);
-        m->a[j] = old.a[i];
-        m->b[j] = old.b[i];
-        m->count[j] = old.count[i];
-        m->n++;
-    }
-    free(old.a);
-    free(old.b);
-    free(old.count);
-    return 1;
-}
-
-static void jn_bm_free(JnBorrowMap* m) {
-    free(m->a);
-    free(m->b);
-    free(m->count);
-    memset(m, 0, sizeof(*m));
-}
-
-static int32_t jn_bm_get(JnBorrowMap* m, uintptr_t a, uintptr_t b) {
-    if (m->cap == 0) return 0;
-    size_t i = jn_bm_slot(m, a, b);
-    return m->a[i] == 0 ? 0 : m->count[i];
-}
-
-static int jn_bm_add(JnBorrowMap* m, uintptr_t a, uintptr_t b) {
-    if ((m->n + 1) * 2 > m->cap && !jn_bm_grow(m)) return 0;
-    size_t i = jn_bm_slot(m, a, b);
-    if (m->a[i] == 0) {
-        m->a[i] = a;
-        m->b[i] = b;
-        m->count[i] = 0;
-        m->n++;
-    }
-    m->count[i]++;
-    return 1;
-}
-
-static void jn_bm_remove(JnBorrowMap* m, uintptr_t a, uintptr_t b) {
-    if (m->cap == 0) return;
-    size_t mask = m->cap - 1;
-    size_t i = jn_bm_slot(m, a, b);
-    if (m->a[i] == 0) return;
-    if (--m->count[i] > 0) return;
-    m->a[i] = 0;
-    m->b[i] = 0;
-    m->n--;
-    size_t j = i;
-    for (;;) {
-        j = (j + 1) & mask;
-        if (m->a[j] == 0) break;
-        size_t home = (size_t)((jnative_mix(m->a[j]) ^ (jnative_mix(m->b[j]) * 31u)) & mask);
-        int between = i <= j ? (home > i && home <= j) : (home > i || home <= j);
-        if (between) continue;
-        m->a[i] = m->a[j];
-        m->b[i] = m->b[j];
-        m->count[i] = m->count[j];
-        m->a[j] = 0;
-        m->b[j] = 0;
-        m->count[j] = 0;
-        i = j;
-    }
-}
-
 typedef struct JnRetiredNode {
     void*                 array;
     struct JnRetiredNode* next;
@@ -2581,22 +2496,25 @@ static void jnative_free_retired_of(void* owner) {
     }
 }
 
+static int jnative_borrowed(void* owner) {
+    for (int i = jnative_borrow_n - 1; i >= 0; i--) if (jnative_borrows[i].owner == owner) return 1;
+    return 0;
+}
+
+static void jnative_free_retired_unborrowed(void* owner) {
+    JnRetiredMap* m = &jnative_retired_map;
+    if (m->n != 0 && m->keys[jn_rm_slot(m, (uintptr_t)owner)] != 0 && !jnative_borrowed(owner))
+        jnative_free_retired_of(owner);
+}
+
 static void jnative_drop_borrows_below(uintptr_t frame, int inclusive) {
     while (jnative_borrow_n > 0) {
         JNativeBorrow* top = &jnative_borrows[jnative_borrow_n - 1];
         if (!(top->frame < frame || (inclusive && top->frame == frame))) break;
         void* owner = top->owner;
-        jn_bm_remove(&jnative_borrow_owners, (uintptr_t)owner, 0);
-        jn_bm_remove(&jnative_borrow_pairs, (uintptr_t)owner, top->frame);
         jnative_borrow_n--;
-        if (jnative_retired_n != 0 && jn_bm_get(&jnative_borrow_owners, (uintptr_t)owner, 0) == 0) {
-            jnative_free_retired_of(owner);
-        }
+        jnative_free_retired_unborrowed(owner);
     }
-}
-
-static int jnative_borrowed(void* owner) {
-    return jnative_borrow_n != 0 && jn_bm_get(&jnative_borrow_owners, (uintptr_t)owner, 0) > 0;
 }
 
 static void jnative_defer_until_death(void* owner, void* array) {
@@ -2617,18 +2535,15 @@ __attribute__((noinline)) void __jnative_borrow_enter(void* owner) {
     if (owner == NULL) return;
     uintptr_t frame = JN_CALLER_FRAME();
     jnative_drop_borrows_below(frame, 0);
-    if (jn_bm_get(&jnative_borrow_pairs, (uintptr_t)owner, frame) > 0) return;
+    // Borrows of older frames sit below, so only the top entries can match.
+    for (int i = jnative_borrow_n - 1; i >= 0 && jnative_borrows[i].frame == frame; i--)
+        if (jnative_borrows[i].owner == owner) return;
     if (jnative_borrow_n == jnative_borrow_cap) {
         int cap = jnative_borrow_cap == 0 ? 16 : jnative_borrow_cap * 2;
         JNativeBorrow* grown = (JNativeBorrow*)realloc(jnative_borrows, (size_t)cap * sizeof(JNativeBorrow));
         if (grown == NULL) return;
         jnative_borrows = grown;
         jnative_borrow_cap = cap;
-    }
-    if (!jn_bm_add(&jnative_borrow_owners, (uintptr_t)owner, 0)) return;
-    if (!jn_bm_add(&jnative_borrow_pairs, (uintptr_t)owner, frame)) {
-        jn_bm_remove(&jnative_borrow_owners, (uintptr_t)owner, 0);
-        return;
     }
     jnative_borrows[jnative_borrow_n].owner = owner;
     jnative_borrows[jnative_borrow_n].frame = frame;
@@ -2687,8 +2602,7 @@ void __jnative_release_array_field(void* owner, void* array) {
 }
 
 static void jnative_release_retired(void* owner) {
-    int borrowed = jnative_borrowed(owner);
-    if (jnative_retired_n != 0 && !borrowed) jnative_free_retired_of(owner);
+    jnative_free_retired_unborrowed(owner);
     if (__atomic_load_n(&jnative_death_live, __ATOMIC_ACQUIRE) == 0) return;
     size_t b = (size_t)(jnative_mix((uintptr_t)owner) & (JN_DEATH_BUCKETS - 1));
     if (__atomic_load_n(&jnative_death[b], __ATOMIC_ACQUIRE) == NULL) return;
@@ -2708,6 +2622,7 @@ static void jnative_release_retired(void* owner) {
         }
     }
     jn_spin_unlock(lock);
+    int borrowed = found != NULL && jnative_borrowed(owner);
     while (found != NULL) {
         JNativeDeathNode* next = found->next;
         if (borrowed) jnative_retire(owner, found->array);
@@ -3725,6 +3640,13 @@ static void jn_rc_dec_now(void* p) {
 
 static void jn_zct_note(void* p) {
     JN_STAT_INC(jn_stat_zct_notes);
+    // Managed arrays and objects share the header. Only reject here; enqueue still
+    // requires a resolved layout, tracking check and the original atomic transition.
+    _Static_assert(OBJECT_RC_OFFSET == JAVA_ARR_RC_OFFSET, "common RC header");
+    if (!jn_stats_on && !jn_check_on && jn_obj_in_heap(p)) {
+        uint32_t state = __atomic_load_n(jn_obj_rc_word(p), __ATOMIC_RELAXED);
+        if (state & (JN_RC_COUNT | JN_RC_ZCT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED)) return;
+    }
     // The local tail cannot be reconciled until handoff resets jn_zct_n.
     if (jn_zct_n && jn_zct[jn_zct_n - 1] == p) {
         JN_STAT_INC(jn_stat_zct_tail_hits);
@@ -3734,13 +3656,6 @@ static void jn_zct_note(void* p) {
     if (index < jn_zct_n && jn_zct[index] == p) {
         JN_STAT_INC(jn_stat_zct_recent_hits);
         return;
-    }
-    // Managed arrays and objects share the header. Only reject here; enqueue still
-    // requires a resolved layout, tracking check and the original atomic transition.
-    _Static_assert(OBJECT_RC_OFFSET == JAVA_ARR_RC_OFFSET, "common RC header");
-    if (!jn_stats_on && !jn_check_on && jn_obj_in_heap(p)) {
-        uint32_t state = __atomic_load_n(jn_obj_rc_word(p), __ATOMIC_RELAXED);
-        if (state & (JN_RC_COUNT | JN_RC_ZCT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED)) return;
     }
     JnRcRef r;
     if (!jn_rc_get(p, &r)) return;
@@ -4441,10 +4356,9 @@ static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t);
 static inline __attribute__((always_inline)) void jn_safepoint(JnHoldThread* t) {
     jn_safepoint_ack(t);
     if (jn_recon_active) return;
-    // Coalesce idle scheduler polls only. Never defer an epoch handshake
-    // or a full local batch, even in a tight loop on a single mutator.
+    // Coalesce scheduler polls only. Never defer an epoch handshake.
+    // A full batch waits for at most one budget of safepoints.
     if (__builtin_expect(jn_idle_budget != 0, 1)
-        && jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) < JN_ZCT_BATCH
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED)) {
         --jn_idle_budget;
         return;
@@ -4455,15 +4369,16 @@ static inline __attribute__((always_inline)) void jn_safepoint(JnHoldThread* t) 
 static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
     jn_idle_budget = 0;
 #if defined(__linux__) || defined(_WIN32)
-    jn_defer_wake(512);
+    if (!JN_LAZY_CYCLES) jn_defer_wake(512);
 #endif
     if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) {
         // Producers help only under pressure. No second snapshot can be
         // published until all participants have left this one.
-        if ((!__atomic_load_n(&jn_recon_async, __ATOMIC_RELAXED)
-             || jn_zct_n >= JN_ZCT_BATCH
-             || __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= 2 * JN_ZCT_BATCH)
-            && jn_recon_open()) jn_recon_help();
+        if (!__atomic_load_n(&jn_recon_async, __ATOMIC_RELAXED)
+            || jn_zct_n >= JN_ZCT_BATCH
+            || __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= 2 * JN_ZCT_BATCH) {
+            if (jn_recon_open()) jn_recon_help();
+        } else jn_idle_budget = 15;
         return;
     }
     if (__atomic_load_n(&jn_recon_target, __ATOMIC_RELAXED) != 0
@@ -4824,6 +4739,24 @@ static inline void jn_frame_return(void** holds, void* ret, int born) {
     jn_safepoint_ack(t);
 }
 
+void __jnative_rc_poll(void) {
+    JnHoldThread* t = jn_hold_self;
+    if (t == NULL) return;
+    if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(t);
+    jn_safepoint_ack(t);
+}
+
+// A frameless method has no safepoint after loading its result. Publish the
+// result before acknowledging, with the pin a native caller expects.
+void __jnative_rc_leaf_return(void* ret) {
+    JnHoldThread* t = jn_hold_thread();
+    if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(t);
+    jn_hold_set(&t->ret, ret);
+    if (jn_hold_frame_n > 0 && jn_hold_frames[jn_hold_frame_n - 1].native)
+        jn_hold_pin(&jn_hold_frames[jn_hold_frame_n - 1], ret);
+    jn_safepoint_ack(t);
+}
+
 void __jnative_rc_frame_exit(void** holds, int32_t n, void* ret) {
     (void)n;
     jn_frame_return(holds, ret, 0);
@@ -4915,8 +4848,6 @@ void __jnative_rc_thread_exit(void) {
     free(jnative_borrows);
     jnative_borrows = NULL;
     jnative_borrow_cap = 0;
-    jn_bm_free(&jnative_borrow_owners);
-    jn_bm_free(&jnative_borrow_pairs);
     jn_ebr_thread_exit();
     jn_arb_thread_exit();
     // Graph teardown can itself enqueue zero-count references.
@@ -7363,9 +7294,9 @@ int __jnative_is_class_mirror(const void* ptr) {
     if (ptr == NULL) return 0;
     // The generated mirror registry is immutable. Cache both outcomes
     // without dereferencing arbitrary pointers supplied by native callers.
-    static __thread const void* keys[256];
-    static __thread uint8_t values[256];
-    size_t i = (((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 12)) & 255;
+    static __thread const void* keys[1024];
+    static __thread uint8_t values[1024];
+    size_t i = (((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 14)) & 1023;
     if (keys[i] == ptr) return values[i];
     jn_once(&jnative_mirror_set_once, jnative_build_mirror_set);
     size_t bucket =

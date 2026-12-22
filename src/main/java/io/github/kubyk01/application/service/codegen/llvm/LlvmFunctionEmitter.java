@@ -30,6 +30,7 @@ import io.github.kubyk01.domain.ir.ThrowTerminator;
 import io.github.kubyk01.domain.ir.TryCatchRange;
 import io.github.kubyk01.domain.ir.Type;
 import io.github.kubyk01.domain.ir.Value;
+import io.github.kubyk01.util.LlvmUtil;
 import io.github.kubyk01.util.parserC.ParserC;
 import io.github.kubyk01.util.parserC.ParserC.NativeMethodInfo;
 import lombok.RequiredArgsConstructor;
@@ -105,6 +106,7 @@ public class LlvmFunctionEmitter {
     private int rcHoldCount;
     private Instruction returnedFieldLoad;
     private boolean forwardReturn;
+    private boolean frameless;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -212,10 +214,26 @@ public class LlvmFunctionEmitter {
             int idx = blocks.indexOf(currentEntryBlock);
             if (idx >= 0) entryIdx = idx;
         }
+        Map<BasicBlock, BasicBlock> cold = rcHoldCount > 0 ? FrameShrinker.coldFrames(func) : null;
+        frameless = cold != null;
+        int holds = rcHoldCount;
         List<String> bodies = new ArrayList<>(Collections.nCopies(blocks.size(), null));
         for (int i : emissionOrder(blocks, entryIdx)) {
-            bodies.set(i, emitBlock(blocks.get(i), i == entryIdx));
+            BasicBlock region = frameless ? cold.get(blocks.get(i)) : null;
+            rcHoldCount = frameless && region == null ? 0 : holds;
+            String body = emitBlock(blocks.get(i), i == entryIdx);
+            if (region != null) {
+                String frame = "%jn_holds_" + blocks.indexOf(region);
+                body = body.replace("%jn_holds", frame);
+                if (region == blocks.get(i)) {
+                    int label = body.indexOf('\n') + 1;
+                    body = body.substring(0, label) + "  " + frame + " = call i8** @__jnative_rc_frame_enter(i32 "
+                            + holds + ")\n" + body.substring(label);
+                }
+            }
+            bodies.set(i, body);
         }
+        if (frameless) rcHoldCount = 0;
 
         StringBuilder sb = new StringBuilder();
         sb.append(signature);
@@ -255,6 +273,8 @@ public class LlvmFunctionEmitter {
             sb.append("  %jn_holds = call i8** @__jnative_rc_frame_enter(i32 ").append(rcHoldCount).append(")\n");
         } else if (forwardReturn) {
             sb.append("  %jn_forward = call i8** @__jnative_rc_forward_enter()\n");
+        } else if (frameless && !isHeapType(func.getReturnType())) {
+            sb.append("  call void @__jnative_rc_poll()\n");
         }
         for (String alloc : pendingFrameAllocations) {
             sb.append(alloc);
@@ -853,9 +873,19 @@ public class LlvmFunctionEmitter {
         return call.getOperands().stream().allMatch(v -> v instanceof Constant || args.contains(v));
     }
 
+    private static boolean isHeapType(Type type) {
+        return type != null && (type.isReference() || type.isArray());
+    }
+
     private String rcExit(StringBuilder sb, Value retVal) {
         if (forwardReturn && retVal != null)
             return "  call void @__jnative_rc_forward(i8** %jn_forward, i8* " + getLlvmValue(sb, retVal) + ")\n";
+        if (frameless) {
+            if (retVal == null || !isHeapType(retVal.getType())) return "";
+            if (retVal instanceof Constant) return "  call void @__jnative_rc_poll()\n";
+            return "  call void @__jnative_rc_leaf_return(i8* "
+                    + castValueToType(sb, getLlvmValue(sb, retVal), retVal.getType(), Type.reference("java/lang/Object")) + ")\n";
+        }
         if (rcHoldCount == 0) return "";
         String ret = "null";
         if (retVal != null && retVal.getType() != null && (retVal.getType().isReference() || retVal.getType().isArray())) {
@@ -2257,6 +2287,19 @@ public class LlvmFunctionEmitter {
                 final String jniClassRef = isJni && calleeForCall.getOwnerClass() != null
                         ? globalEmitter.getRefClassGlobalName(calleeForCall.getOwnerClass())
                         : null;
+                String initialized = ranges.isEmpty() && LlvmUtil.isLazyClinitWrapper(mangledCallee)
+                        && calleeFunc != null && calleeFunc.getOwnerClass() != null
+                        && !calleeFunc.getOwnerClass().isEmpty() && !feedsPhi(getBasicBlock(inst))
+                        ? newLabel("clinit_done") : null;
+                if (initialized != null) {
+                    String flag = newAux("clinit_flag"), done = newAux("clinit_ok"), run = newLabel("clinit_run");
+                    sb.append("  ").append(flag).append(" = load atomic i32, i32* @")
+                            .append(LlvmTypeMapper.lazyClinitFlagGlobal(calleeFunc.getOwnerClass())).append(" acquire, align 4\n")
+                            .append("  ").append(done).append(" = icmp ne i32 ").append(flag).append(", 0\n")
+                            .append("  br i1 ").append(done).append(", label %").append(initialized)
+                            .append(", label %").append(run).append(", !prof !{!\"branch_weights\", i32 100000, i32 1}\n")
+                            .append(run).append(":\n");
+                }
                 emitCall(sb, retTypeForCall, inst.getResult(), resultName, ranges, (callSb, resultReg) -> {
                     StringBuilder argList = new StringBuilder();
                     if (isJni) {
@@ -2289,6 +2332,8 @@ public class LlvmFunctionEmitter {
                                 .append(" @").append(mangledCalleeFinal).append("(").append(argList).append(")\n");
                     }
                 });
+                if (initialized != null)
+                    sb.append("  br label %").append(initialized).append("\n").append(initialized).append(":\n");
                 break;
             }
 
@@ -3169,6 +3214,12 @@ public class LlvmFunctionEmitter {
                 || line.startsWith("switch ")
                 || line.startsWith("indirectbr ")
                 || line.startsWith("resume ");
+    }
+
+    // Splitting such a block would change the predecessor label its PHI names.
+    private static boolean feedsPhi(BasicBlock block) {
+        return block.getTerminator() != null && block.getTerminator().getTargets().stream()
+                .anyMatch(b -> b.getInstructions().stream().anyMatch(i -> i.getOpcode() == Opcode.PHI));
     }
 
     private static BasicBlock getBasicBlock(Instruction inst) {

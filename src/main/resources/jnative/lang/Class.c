@@ -125,19 +125,29 @@ static int class_implements_interface(struct ReflectionClass* cls,
 static void** lookup_type_info(struct ReflectionClass* cls) {
     if (!cls || !cls->cname) return NULL;
     // Class mirrors and the generated type tables live for the process lifetime.
-    static __thread struct ReflectionClass* keys[256];
-    static __thread void** values[256];
-    uintptr_t key = (uintptr_t)cls;
-    size_t i = ((key >> 4) ^ (key >> 12)) & 255;
-    if (keys[i] == cls) return values[i];
+    enum { SLOTS = 16384, PROBES = 16 };
+    static struct { struct ReflectionClass* key; void** value; } table[SLOTS];
+    static void* absent[1];
+    size_t start = (size_t)((((uintptr_t)cls >> 4) * 0x9E3779B97F4A7C15ull) >> 50);
+    for (size_t p = 0, i = start; p < PROBES; p++, i = (i + 1) & (SLOTS - 1)) {
+        struct ReflectionClass* key = __atomic_load_n(&table[i].key, __ATOMIC_ACQUIRE);
+        if (key == NULL) break;
+        if (key != cls) continue;
+        void** value = __atomic_load_n(&table[i].value, __ATOMIC_ACQUIRE);
+        if (value == NULL) break;
+        return value == absent ? NULL : value;
+    }
     char symbol[512];
     jnative_type_info_name(cls->cname, symbol, sizeof(symbol));
     void* handle = jn_dlsym_default;
     if (!handle) return NULL;
     void** type_info = (void**)jn_dlsym_default(symbol);
-    if (type_info != NULL) {
-        values[i] = type_info;
-        keys[i] = cls;
+    for (size_t p = 0, i = start; p < PROBES; p++, i = (i + 1) & (SLOTS - 1)) {
+        struct ReflectionClass* key = NULL;
+        if (!__atomic_compare_exchange_n(&table[i].key, &key, cls, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+            && key != cls) continue;
+        __atomic_store_n(&table[i].value, type_info != NULL ? type_info : absent, __ATOMIC_RELEASE);
+        break;
     }
     return type_info;
 }
