@@ -530,8 +530,12 @@ static void* thread_entry(void* arg) {
 
 void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void) {
     ThreadState* s = tls_state;
-    if (!s) s = ensure_main_thread();
-    return s ? s->java_thread : NULL;
+    if (s) return s->java_thread;
+    int32_t frame = __jnative_rc_native_enter();
+    s = ensure_main_thread();
+    void* thread = s ? s->java_thread : NULL;
+    __jnative_rc_native_exit(frame, thread);
+    return thread;
 }
 
 void __jnative_fn_java_lang_Thread_setCurrentThread__Ljava_lang_Thread__V(void* t) {
