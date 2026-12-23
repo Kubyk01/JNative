@@ -265,6 +265,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     for (int i = group.start(); i < group.end(); i++) {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
+                        emitter.setUnwinding(!targetPlatform.isWindows());
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();

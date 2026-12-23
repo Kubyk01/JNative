@@ -104,6 +104,8 @@ public class LlvmFunctionEmitter {
 
     private int tmpCounter = 0;
     private boolean framed;
+    @lombok.Setter
+    private boolean unwinding;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -183,7 +185,13 @@ public class LlvmFunctionEmitter {
                 || funcName.endsWith(CLINIT_SUFFIX)) {
             signature.append(" noinline");
         }
-        signature.append(" \"frame-pointer\"=\"all\" {\n");
+        signature.append(" \"frame-pointer\"=\"all\"");
+        if (unwinding) {
+            signature.append(" uwtable");
+            if (func.getTryCatchRanges() != null && !func.getTryCatchRanges().isEmpty())
+                signature.append(" personality i8* bitcast (i32 (...)* @__gcc_personality_v0 to i8*)");
+        }
+        signature.append(" {\n");
 
         for (int i = 0; i < params.size(); i++) {
             valueMapper.setValue(params.get(i), "%param_" + i);
@@ -235,7 +243,7 @@ public class LlvmFunctionEmitter {
 
         List<TryCatchRange> ranges = func.getTryCatchRanges();
         if (ranges != null) {
-            for (int i = 0; i < ranges.size(); i++) {
+            for (int i = 0; i < ranges.size() && !unwinding; i++) {
                 sb.append("  %jmp_buf_").append(i).append(" = alloca [")
                         .append(JMP_BUF_SIZE).append(" x i8], align 16\n");
             }
@@ -265,7 +273,8 @@ public class LlvmFunctionEmitter {
         }
 
         sb.append("}\n\n");
-        return SpeculativeOptimization.emit(func, signature.toString(), sb.toString());
+        String text = unwinding && !catchLabelByRangeSet.isEmpty() ? TryInvokes.rewrite(sb.toString()) : sb.toString();
+        return SpeculativeOptimization.emit(func, signature.toString(), text);
     }
 
     private static List<Integer> emissionOrder(List<BasicBlock> blocks, int entryIdx) {
@@ -356,6 +365,7 @@ public class LlvmFunctionEmitter {
 
     private void findCaughtLocals(List<BasicBlock> blocks) {
         caughtLocals.clear();
+        if (unwinding) return;
         Set<Integer> stored = new HashSet<>();
         for (BasicBlock block : blocks) {
             if (effectiveRangesFor(block).isEmpty()) continue;
@@ -577,7 +587,7 @@ public class LlvmFunctionEmitter {
 
         List<TryCatchRange> trampolineRanges = trampolinePops.get(block);
         if (trampolineRanges != null) {
-            sb.repeat("  call void @__jnative_pop_catch()\n", trampolineRanges.size());
+            if (!unwinding) sb.repeat("  call void @__jnative_pop_catch()\n", trampolineRanges.size());
             Terminator trampTerm = block.getTerminator();
             if (trampTerm != null) {
                 sb.append(emitTerminator(trampTerm, List.of(), Collections.emptyMap()));
@@ -595,18 +605,17 @@ public class LlvmFunctionEmitter {
         String bodyLabel;
         if (isEntry && !ranges.isEmpty()) {
             bodyLabel = newLabel("body");
-            RangeKey key = new RangeKey(ranges);
-            String catchLabel = catchLabelByRangeSet.get(key);
-            if (catchLabel == null) {
-                catchLabel = newLabel("catch_dispatch");
-                catchLabelByRangeSet.put(key, catchLabel);
-                StringBuilder cb = new StringBuilder();
-                emitCatchDispatchBody(cb, catchLabel, ranges);
-                catchBodyByRangeSet.put(key, cb);
+            String catchLabel = catchLabel(ranges);
+            if (unwinding) {
+                String mark = tryMark(sb, catchLabel);
+                sb.append("  call void @__jnative_try_mark(i8* ").append(mark).append(")\n")
+                        .append("  br label %").append(bodyLabel).append("\n");
+            } else {
+                emitRegionArm(sb, ranges, catchLabel, bodyLabel);
             }
-            emitRegionArm(sb, ranges, catchLabel, bodyLabel);
             sb.append(bodyLabel).append(":\n");
         }
+        if (unwinding && !ranges.isEmpty()) sb.append(TryInvokes.BEGIN).append(catchLabel(ranges)).append("\n");
 
         if (term != null) {
             for (BasicBlock succ : term.getTargets()) {
@@ -678,7 +687,7 @@ public class LlvmFunctionEmitter {
             }
 
             if (isReturn || (hasOutsideNormalSucc && !hasInsideNormalSucc)) {
-                sb.repeat("  call void @__jnative_pop_catch()\n", ranges.size());
+                if (!unwinding) sb.repeat("  call void @__jnative_pop_catch()\n", ranges.size());
             } else if (hasOutsideNormalSucc && hasInsideNormalSucc) {
                 Map<BasicBlock, BasicBlock> redirects = blockExitRedirects.get(block);
                 if (redirects != null && !redirects.isEmpty()) {
@@ -703,7 +712,30 @@ public class LlvmFunctionEmitter {
                         .append(" ").append(zero).append("\n");
             }
         }
+        if (unwinding && !ranges.isEmpty()) sb.append(TryInvokes.END).append("\n");
         return sb.toString();
+    }
+
+    private String catchLabel(List<TryCatchRange> ranges) {
+        RangeKey key = new RangeKey(ranges);
+        String label = catchLabelByRangeSet.get(key);
+        if (label == null) {
+            label = newLabel("catch_dispatch");
+            catchLabelByRangeSet.put(key, label);
+            StringBuilder body = new StringBuilder();
+            emitCatchDispatchBody(body, label, ranges);
+            catchBodyByRangeSet.put(key, body);
+        }
+        return label;
+    }
+
+    private String tryMark(StringBuilder sb, String catchLabel) {
+        String slot = "%mark_" + catchLabel;
+        String declaration = "  " + slot + " = alloca [4 x i64], align 8\n";
+        if (!pendingSlotDeclarations.contains(declaration)) pendingSlotDeclarations.add(declaration);
+        String ptr = newAux("try_mark");
+        sb.append("  ").append(ptr).append(" = bitcast [4 x i64]* ").append(slot).append(" to i8*\n");
+        return ptr;
     }
 
     private final Set<Instruction> heldInline = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -4281,8 +4313,14 @@ public class LlvmFunctionEmitter {
                                        List<TryCatchRange> ranges) {
         sb.append(catchLabel).append(":\n");
         String exc = newAux("caught_exc");
-        sb.append("  ").append(exc)
-                .append(" = call i8* @__jnative_get_exception_object()\n");
+        if (unwinding) {
+            sb.append("  ").append(newAux("landing")).append(" = landingpad { i8*, i32 } cleanup\n");
+            String mark = tryMark(sb, catchLabel);
+            sb.append("  ").append(exc).append(" = call i8* @__jnative_try_landed(i8* ").append(mark).append(")\n");
+        } else {
+            sb.append("  ").append(exc)
+                    .append(" = call i8* @__jnative_get_exception_object()\n");
+        }
 
         int k = ranges.size();
         String[] missLabels = new String[k];
@@ -4292,7 +4330,7 @@ public class LlvmFunctionEmitter {
             TryCatchRange r = ranges.get(i);
             if (i > 0) {
                 sb.append(missLabels[i - 1]).append(":\n");
-                sb.append("  call void @__jnative_pop_catch()\n");
+                if (!unwinding) sb.append("  call void @__jnative_pop_catch()\n");
             }
             String hitBlk = newLabel("chit");
             String ti = r.type != null ? globalEmitter.getTypeInfoName(r.type) : null;
@@ -4308,12 +4346,12 @@ public class LlvmFunctionEmitter {
                 sb.append("  br label %").append(hitBlk).append("\n");
             }
             sb.append(hitBlk).append(":\n");
-            sb.repeat("  call void @__jnative_pop_catch()\n", k - i);
+            if (!unwinding) sb.repeat("  call void @__jnative_pop_catch()\n", k - i);
             BasicBlock handler = handlerBlockByRange.get(r);
             sb.append("  br label %").append(llvmLabel(handler)).append("\n");
         }
         sb.append(missLabels[k - 1]).append(":\n");
-        sb.append("  call void @__jnative_pop_catch()\n");
+        if (!unwinding) sb.append("  call void @__jnative_pop_catch()\n");
         sb.append("  call void @__jnative_throw_exception(i8* ").append(exc).append(")\n");
         sb.append("  unreachable\n");
     }

@@ -5972,14 +5972,23 @@ void __jnative_monitor_notify(void* obj, int all) {
  *  Catch context stack
  * ====================================================================== */
 
+static void* clinit_stack_top(void);
+
 typedef struct CatchContext {
     void*    type_info;
     void*    jmp_buf_ptr;
-    uint64_t id;
     int      rc_depth;
     void**   rc_top;
     void*    region;
+    void*    clinit;
 } CatchContext;
+
+typedef struct {
+    void** top;
+    void*  region;
+    void*  clinit;
+    int64_t depth;
+} JnTryMark;
 
 #define CATCH_STACK_INITIAL 64
 
@@ -5991,7 +6000,6 @@ static JN_TLS void*        current_exception = NULL;
 static void** jn_exc_slot(void) {
     return &current_exception;
 }
-static JN_TLS uint64_t     jnative_catch_id_counter = 1;
 
 static inline CatchContext* current_catch_ctx(void) {
     return catch_depth > 0 ? &catch_stack[catch_depth - 1] : NULL;
@@ -6011,10 +6019,10 @@ void __jnative_push_catch(void* jmp_buf_ptr, void* type_info) {
     CatchContext* ctx = &catch_stack[catch_depth++];
     ctx->type_info   = type_info;
     ctx->jmp_buf_ptr = jmp_buf_ptr;
-    ctx->id          = jnative_catch_id_counter++;
     ctx->rc_depth    = jn_hold_frame_n;
     ctx->rc_top      = jn_hold_top;
     ctx->region      = jn_region_cur;
+    ctx->clinit      = clinit_stack_top();
 }
 
 void __jnative_pop_catch(void) {
@@ -6038,24 +6046,26 @@ typedef struct ClinitEntry {
     jn_cond_t done_cond;
 } ClinitEntry;
 
-static void mark_abandoned_clinits(CatchContext* target);
+static void mark_abandoned_clinits(void* keep);
+
+static void jn_catch_restore(void** top, int depth, void* region) {
+    jn_region_unwind(region);
+    jn_rc_unwind();
+    if (jn_hold_self == NULL) return;
+    jn_leave_native(jn_hold_self);
+    __jnative_rc_hold(&jn_hold_self->ret, current_exception);
+    while (jn_hold_frame_n > depth) {
+        if (jn_hold_frames[jn_hold_frame_n - 1].top == top) break;
+        jn_hold_pop_record();
+    }
+    jn_hold_cut(top ? top : jn_hold_self->first->slots);
+    __atomic_store_n(&jn_quiet, 0, __ATOMIC_RELAXED);
+}
 
 static JN_NORETURN void jn_catch_longjmp(void* buf) {
     CatchContext* ctx = current_catch_ctx();
-    jn_region_unwind(ctx->region);
-    jn_rc_unwind();
-    if (jn_hold_self != NULL) {
-        jn_leave_native(jn_hold_self);
-        __jnative_rc_hold(&jn_hold_self->ret, current_exception);
-        while (jn_hold_frame_n > ctx->rc_depth) {
-            JnHoldFrame* f = &jn_hold_frames[jn_hold_frame_n - 1];
-            if (f->top == ctx->rc_top && !(f->flags & JN_FRAME_NATIVE)) break;
-            jn_hold_pop_record();
-        }
-        jn_hold_cut(ctx->rc_top ? ctx->rc_top : jn_hold_self->first->slots);
-        if (jn_native_top()) jn_hold_pin(&jn_hold_frames[jn_hold_frame_n - 1], current_exception);
-        __atomic_store_n(&jn_quiet, 0, __ATOMIC_RELAXED);
-    }
+    mark_abandoned_clinits(ctx->clinit);
+    jn_catch_restore(ctx->rc_top, ctx->rc_depth, ctx->region);
 #ifdef _WIN64
     ((_JUMP_BUFFER*)buf)->Frame = 0;
 #endif
@@ -6079,10 +6089,50 @@ static uint32_t clinit_hash(const char* name) {
 typedef struct ClinitFrame {
     char*               name;
     struct ClinitFrame* prev;
-    uint64_t            recorded_ctx_id;
 } ClinitFrame;
 
 static JN_TLS ClinitFrame* tls_clinit_stack = NULL;
+
+static void* clinit_stack_top(void) {
+    return tls_clinit_stack;
+}
+
+void __jnative_try_mark(JnTryMark* m) {
+    m->top = jn_hold_top;
+    m->region = jn_region_cur;
+    m->clinit = tls_clinit_stack;
+    m->depth = jn_hold_frame_n;
+}
+
+void* __jnative_try_landed(JnTryMark* m) {
+    mark_abandoned_clinits(m->clinit);
+    jn_catch_restore(m->top, (int)m->depth, m->region);
+    return current_exception;
+}
+
+#ifdef _WIN32
+static void jn_raise(void) {
+    CatchContext* ctx = current_catch_ctx();
+    if (ctx) jn_catch_longjmp(ctx->jmp_buf_ptr);
+}
+#else
+static JN_TLS struct _Unwind_Exception jn_unwinding;
+
+static _Unwind_Reason_Code jn_unwind_step(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
+                                          struct _Unwind_Exception* object, struct _Unwind_Context* context,
+                                          void* thrower) {
+    (void)version; (void)cls; (void)object; (void)thrower;
+    if (actions & _UA_END_OF_STACK) return _URC_FATAL_PHASE2_ERROR;
+    CatchContext* ctx = current_catch_ctx();
+    if (ctx && (uintptr_t)_Unwind_GetCFA(context) > (uintptr_t)ctx->jmp_buf_ptr) jn_catch_longjmp(ctx->jmp_buf_ptr);
+    return _URC_NO_REASON;
+}
+
+static __attribute__((noinline)) void jn_raise(void) {
+    memset(&jn_unwinding, 0, sizeof(jn_unwinding));
+    _Unwind_ForcedUnwind(&jn_unwinding, jn_unwind_step, NULL);
+}
+#endif
 
 static void clinit_stack_push(const char* name) {
     if (name == NULL) return;
@@ -6091,8 +6141,6 @@ static void clinit_stack_push(const char* name) {
     f->name = strdup(name);
     if (f->name == NULL) { free(f); return; }
     f->prev = tls_clinit_stack;
-    CatchContext* cc = current_catch_ctx();
-    f->recorded_ctx_id = (cc != NULL) ? cc->id : 0;
     tls_clinit_stack = f;
     jn_region_off++;
 }
@@ -6191,8 +6239,8 @@ void __jnative_clinit_exit(void* name_str) {
     jn_mutex_unlock(&clinit_lock);
 }
 
-static void mark_abandoned_clinits(CatchContext* target) {
-    if (target == NULL || tls_clinit_stack == NULL) return;
+static void mark_abandoned_clinits(void* keep) {
+    if (tls_clinit_stack == keep) return;
     const char* exc_msg = NULL;
     if (current_exception != NULL) {
         void* msg_obj = JN_FIELD_REF(current_exception, JN_OFF(Throwable_detailMessage));
@@ -6201,9 +6249,8 @@ static void mark_abandoned_clinits(CatchContext* target) {
         }
     }
     jn_mutex_lock(&clinit_lock);
-    while (tls_clinit_stack != NULL) {
+    while (tls_clinit_stack != NULL && tls_clinit_stack != keep) {
         ClinitFrame* f = tls_clinit_stack;
-        if (target->id > f->recorded_ctx_id) break;
         ClinitEntry* e = clinit_lookup(f->name);
         if (e != NULL && e->state == CLINIT_STATE_IN_PROGRESS) {
             e->state               = CLINIT_STATE_FAILED;
@@ -7119,15 +7166,8 @@ static void* __jnative_make_class_cast_exception(const char* caller) {
         "vtable_java_lang_ClassCastException", buf);
 }
 
-static void* __jnative_make_arithmetic_exception(const char* caller) {
-    char buf[512];
-    char demangled[256];
-    if (caller != NULL) {
-        __jnative_demangle(caller, demangled, sizeof(demangled));
-        snprintf(buf, sizeof(buf), "Arithmetic error in %s", demangled);
-    } else snprintf(buf, sizeof(buf), "Arithmetic error");
-    return __jnative_make_exception_object(
-        "vtable_java_lang_ArithmeticException", buf);
+static void* __jnative_make_arithmetic_exception(void) {
+    return __jnative_make_exception_object("vtable_java_lang_ArithmeticException", "/ by zero");
 }
 
 /* ========================================================================
@@ -7313,11 +7353,7 @@ void __jnative_throw_exception_ctx(void* exc, const char* caller) {
         _exit(1);
     }
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) {
-        mark_abandoned_clinits(ctx);
-        jn_catch_longjmp(ctx->jmp_buf_ptr);
-    }
+    jn_raise();
     __jnative_log_unhandled_exception(exc, NULL, caller, NULL);
 }
 
@@ -7326,11 +7362,7 @@ void __jnative_throw_null_pointer_exception_ctx(const char* caller,
                                                 const char* var_desc) {
     void* npe = __jnative_make_null_pointer_exception(caller, var_desc);
     current_exception = npe;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) {
-        mark_abandoned_clinits(ctx);
-        jn_catch_longjmp(ctx->jmp_buf_ptr);
-    }
+    jn_raise();
     __jnative_log_unhandled_exception(npe, "java.lang.NullPointerException",
                                       caller, var_desc);
 }
@@ -7339,8 +7371,7 @@ __attribute__((noreturn))
 void __jnative_throw_array_index_out_of_bounds_ctx(const char* caller) {
     void* exc = __jnative_make_array_index_out_of_bounds_exception(caller);
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) { mark_abandoned_clinits(ctx); jn_catch_longjmp(ctx->jmp_buf_ptr); }
+    jn_raise();
     __jnative_log_unhandled_exception(exc,
         "java.lang.ArrayIndexOutOfBoundsException", caller, NULL);
 }
@@ -7349,18 +7380,16 @@ __attribute__((noreturn))
 void __jnative_throw_class_cast_exception_ctx(const char* caller) {
     void* exc = __jnative_make_class_cast_exception(caller);
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) { mark_abandoned_clinits(ctx); jn_catch_longjmp(ctx->jmp_buf_ptr); }
+    jn_raise();
     __jnative_log_unhandled_exception(exc,
         "java.lang.ClassCastException", caller, NULL);
 }
 
 __attribute__((noreturn))
 void __jnative_throw_arithmetic_exception_ctx(const char* caller) {
-    void* exc = __jnative_make_arithmetic_exception(caller);
+    void* exc = __jnative_make_arithmetic_exception();
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) { mark_abandoned_clinits(ctx); jn_catch_longjmp(ctx->jmp_buf_ptr); }
+    jn_raise();
     __jnative_log_unhandled_exception(exc,
         "java.lang.ArithmeticException", caller, NULL);
 }
@@ -7396,11 +7425,7 @@ void __jnative_throw_io_ctx(const char* extra, const char* caller) {
         _exit(1);
     }
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) {
-        mark_abandoned_clinits(ctx);
-        jn_catch_longjmp(ctx->jmp_buf_ptr);
-    }
+    jn_raise();
     __jnative_log_unhandled_exception(exc, "java.io.IOException", caller, extra);
 }
 
@@ -7449,8 +7474,7 @@ void __jnative_throw_clone_not_supported_exception_ctx(const char* caller) {
         _exit(1);
     }
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) { mark_abandoned_clinits(ctx); jn_catch_longjmp(ctx->jmp_buf_ptr); }
+    jn_raise();
     __jnative_log_unhandled_exception(exc,
         "java.lang.CloneNotSupportedException", caller, NULL);
 }
@@ -7485,8 +7509,7 @@ void __jnative_throw_out_of_memory_error_ctx(const char* caller) {
         _exit(1);
     }
     current_exception = exc;
-    CatchContext* ctx = current_catch_ctx();
-    if (ctx) { mark_abandoned_clinits(ctx); jn_catch_longjmp(ctx->jmp_buf_ptr); }
+    jn_raise();
     __jnative_log_unhandled_exception(exc, "java.lang.OutOfMemoryError",
                                       caller, NULL);
 }

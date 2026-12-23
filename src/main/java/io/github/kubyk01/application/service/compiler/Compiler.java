@@ -1513,6 +1513,7 @@ public class Compiler implements CompilerPort {
         }
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
+        if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
 
         List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
         // User flags and cross toolchains may resolve paths relative to the caller.
