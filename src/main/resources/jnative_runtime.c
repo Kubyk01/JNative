@@ -824,6 +824,86 @@ static __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
 
 static int jn_extend_heap_tables(size_t offset, size_t bytes);
 
+#define JN_HUGE_PAGE ((uintptr_t)2 << 20)
+
+#if defined(__linux__)
+static int jn_read_setting(const char* path, char* out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    out[n > 0 ? n : 0] = '\0';
+    return n > 0;
+}
+
+static int jn_huge_pages(void) {
+    static int known;
+    int state = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (state == 0) {
+        char mode[64], size[32];
+        state = jn_read_setting("/sys/kernel/mm/transparent_hugepage/enabled", mode, sizeof(mode))
+            && strstr(mode, "[never]") == NULL
+            && jn_read_setting("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", size, sizeof(size))
+            && strtoull(size, NULL, 10) == JN_HUGE_PAGE ? 1 : 2;
+        __atomic_store_n(&known, state, __ATOMIC_RELAXED);
+    }
+    return state == 1;
+}
+
+// Replaces a mapped range with an equal copy on huge pages. No other thread may run yet.
+static void jn_huge_copy(uintptr_t lo, uintptr_t hi, int prot) {
+    size_t n = hi - lo;
+    char* raw = (char*)mmap(NULL, n + JN_HUGE_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == (char*)MAP_FAILED) return;
+    char* copy = (char*)(((uintptr_t)raw + JN_HUGE_PAGE - 1) & ~(JN_HUGE_PAGE - 1));
+    if (madvise(copy, n, MADV_HUGEPAGE) == 0) {
+        memcpy(copy, (void*)lo, n);
+        if (mprotect(copy, n, prot) == 0) mremap(copy, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, (void*)lo);
+    }
+    munmap(raw, n + JN_HUGE_PAGE);
+}
+
+#define JN_HOT_CODE ((uintptr_t)16 << 20)
+
+// The linker places hot functions first. The first huge page usually also
+// holds the end of the read-only data, which then becomes executable too.
+static int jn_huge_code(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    (void)data;
+    if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0') return 0;
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), before_lo = 0, before_hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        uintptr_t lo = ((uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr) & ~(page - 1);
+        uintptr_t hi = ((uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr + (uintptr_t)ph->p_memsz + page - 1) & ~(page - 1);
+        if (!(ph->p_flags & PF_X)) {
+            before_lo = ph->p_flags & PF_W ? 0 : lo;
+            before_hi = ph->p_flags & PF_W ? 0 : hi;
+            continue;
+        }
+        uintptr_t from = lo & ~(JN_HUGE_PAGE - 1);
+        if (from < lo && (before_hi != lo || before_lo > from)) from += JN_HUGE_PAGE;
+        uintptr_t to = hi & ~(JN_HUGE_PAGE - 1);
+        if (to > from + JN_HOT_CODE) to = from + JN_HOT_CODE;
+        if (to > from) jn_huge_copy(from, to, PROT_READ | PROT_EXEC);
+        return 1;
+    }
+    return 1;
+}
+
+__attribute__((constructor(101))) static void jn_huge_start(void) {
+    if (jn_huge_pages()) dl_iterate_phdr(jn_huge_code, NULL);
+}
+
+static void jn_huge_heap(uintptr_t lo, size_t bytes) {
+    if (jn_huge_pages()) madvise((void*)lo, bytes, MADV_HUGEPAGE);
+}
+#else
+static int jn_huge_pages(void) { return 0; }
+static void jn_huge_heap(uintptr_t lo, size_t bytes) { (void)lo; (void)bytes; }
+#endif
+
 static uintptr_t jn_heap_chunk_locked(void) {
     if (jn_free_chunks_n > 0) return jn_free_chunks[--jn_free_chunks_n];
     if (jn_heap_bump + JN_HEAP_CHUNK > jn_large_lo) return 0;
@@ -832,10 +912,7 @@ static uintptr_t jn_heap_chunk_locked(void) {
         if (jn_heap_committed + step > jn_large_lo) step = jn_large_lo - jn_heap_committed;
         if (step == 0 || !jn_extend_heap_tables(jn_heap_committed - jn_obj_lo, step)
             || !jn_vm_commit((void*)jn_heap_committed, (size_t)step)) return 0;
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        // Let Linux use larger translations for dense heap pages without changing the sweep policy.
-        (void)madvise((void*)jn_heap_committed, (size_t)step, MADV_HUGEPAGE);
-#endif
+        jn_huge_heap(jn_heap_committed, (size_t)step);
         jn_heap_committed += step;
     }
     uintptr_t c = jn_heap_bump;
@@ -1054,10 +1131,27 @@ static int jn_page_take(size_t pg) {
     return 1;
 }
 
+static int jn_huge_idle(uintptr_t huge) {
+    for (uintptr_t chunk = huge; chunk < huge + JN_HUGE_PAGE; chunk += JN_HEAP_CHUNK) {
+        uint8_t cls = __atomic_load_n(&jn_chunk_cls[(chunk - jn_obj_lo) / JN_HEAP_CHUNK], __ATOMIC_ACQUIRE);
+        if (cls == 0 || cls == JN_CHUNK_ARENA || cls == JN_CHUNK_LARGE) return 0;
+    }
+    size_t first = (huge - jn_obj_lo) / JN_HEAP_PAGE;
+    for (size_t pg = first; pg < first + JN_HUGE_PAGE / JN_HEAP_PAGE; pg++) {
+        if (__atomic_load_n(&jn_page_live[pg], __ATOMIC_RELAXED) != 0
+            || __atomic_load_n(&jn_page_state[pg], __ATOMIC_RELAXED) != JN_PAGE_NORMAL
+            || !__atomic_load_n(&jn_page_idle[pg], __ATOMIC_RELAXED)) return 0;
+    }
+    return 1;
+}
+
 static void jn_page_sweep(void) {
     uintptr_t bump = __atomic_load_n(&jn_heap_bump, __ATOMIC_ACQUIRE);
     size_t per_chunk = JN_HEAP_CHUNK / JN_HEAP_PAGE;
+    int whole = 1;
     for (uintptr_t chunk = jn_obj_lo; chunk + JN_HEAP_CHUNK <= bump; chunk += JN_HEAP_CHUNK) {
+        // Giving back a part of a huge page would split it.
+        if (jn_huge_pages() && (chunk & (JN_HUGE_PAGE - 1)) == 0) whole = jn_huge_idle(chunk);
         uint8_t cls = __atomic_load_n(&jn_chunk_cls[(chunk - jn_obj_lo) / JN_HEAP_CHUNK], __ATOMIC_ACQUIRE);
         if (cls == 0 || cls == JN_CHUNK_ARENA || cls == JN_CHUNK_LARGE) continue;
         size_t base = (chunk - jn_obj_lo) / JN_HEAP_PAGE;
@@ -1070,7 +1164,7 @@ static void jn_page_sweep(void) {
                 && __atomic_load_n(&jn_page_state[pg], __ATOMIC_RELAXED) == JN_PAGE_NORMAL) {
                 if (!__atomic_load_n(&jn_page_idle[pg], __ATOMIC_RELAXED)) {
                     __atomic_store_n(&jn_page_idle[pg], 1, __ATOMIC_RELAXED);
-                } else {
+                } else if (whole) {
                     taken = jn_page_take(pg);
                 }
             }
@@ -4252,6 +4346,11 @@ static void jn_cc_free_share(JnCcGraph* g);
 static void jn_own_share(void);
 static void jn_own_collect(JnHoldThread* t);
 
+// A thread that waits for events looks for them first and frees its objects only if there are
+// none. Past this many entries it frees them anyway, or they would leave the cache.
+#define JN_OWN_DEFER 6000
+static __thread int jn_waits_events;
+
 // Scanning a deep stack costs more than leaving a few objects to the cleanup thread.
 static void jn_own_settle(JnHoldThread* t) {
     size_t n = (size_t)(jn_own_top - jn_own_list);
@@ -4747,7 +4846,7 @@ static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
 static __attribute__((noinline)) JnHoldThread* jn_block_prepare(void) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL || __atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING || jn_recon_active) return NULL;
-    jn_own_settle(t);
+    if (!jn_waits_events || (size_t)(jn_own_top - jn_own_list) >= JN_OWN_DEFER) jn_own_settle(t);
     jn_zct_handoff(1);
     jn_arb_slow_flush();
     jn_arb_forget_flush();
@@ -4801,6 +4900,13 @@ int epoll_wait(int ep, struct epoll_event* events, int n, int ms) {
 
     int64_t start = jn_clock_monotonic_ns();
     int r = epoll_pwait(ep, events, n, 0, NULL);
+    jn_waits_events = 1;
+    if (r == 0 && jn_own_top != jn_own_list && !jn_own_busy) {
+        jn_leave_native(jn_hold_self);
+        jn_own_settle(jn_hold_self);
+        __jnative_block_begin();
+        r = epoll_pwait(ep, events, n, 0, NULL);
+    }
     if (r == 0 && __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= JN_ZCT_BATCH * 7 / 8
         && !__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE)) jn_recon_step(NULL);

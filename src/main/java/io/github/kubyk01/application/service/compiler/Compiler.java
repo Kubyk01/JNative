@@ -122,13 +122,11 @@ public class Compiler implements CompilerPort {
         final int effectiveCores = (cores <= 0) ? 1 : cores;
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
         final String ltoFlag = resolveLtoFlag(ltoMode);
-        validateProfileOptions();
+        final TargetPlatform target = targetPlatform != null ? targetPlatform : TargetPlatform.detectFromBuildHost();
+        validateProfileOptions(target);
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
         final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
-        final TargetPlatform target = (targetPlatform != null)
-            ? targetPlatform
-            : TargetPlatform.detectFromBuildHost();
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
@@ -388,6 +386,9 @@ public class Compiler implements CompilerPort {
                 linkJobs, ltoFlag));
             if (implicitNullChecks(target)) linkCmd.add("-Wl,-mllvm,-enable-implicit-null-checks,-mllvm,-disable-basic-aa");
             if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
+            Path functionOrder = profilePath("jnative.functionOrder");
+            if (functionOrder != null) linkCmd.addAll(List.of("-Xlinker", "--symbol-ordering-file=" + functionOrder,
+                "-Xlinker", "--no-warn-symbol-ordering"));
             System.out.println("Linking for target " + target.triple() + " using "
                 + linkJobs + " worker(s) ("
                 + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
@@ -1184,7 +1185,7 @@ public class Compiler implements CompilerPort {
         return path == null || path.isBlank() ? null : Path.of(path).toAbsolutePath().normalize();
     }
 
-    private static void validateProfileOptions() throws IOException {
+    private static void validateProfileOptions(TargetPlatform target) throws IOException {
         Path generate = profilePath("jnative.pgoGenerate");
         Path use = profilePath("jnative.pgoUse");
         if (generate != null && use != null)
@@ -1192,6 +1193,11 @@ public class Compiler implements CompilerPort {
         if (generate != null) Files.createDirectories(generate);
         if (use != null && (!Files.isRegularFile(use) || !Files.isReadable(use) || Files.size(use) == 0))
             throw new IOException("Missing or unreadable merged LLVM profile " + use);
+        Path order = profilePath("jnative.functionOrder");
+        if (order != null && (target.isWindows() || target.isDarwin()))
+            throw new IllegalArgumentException("jnative.functionOrder needs an ELF target, not " + target.triple());
+        if (order != null && !Files.isReadable(order))
+            throw new IOException("Missing or unreadable function order file " + order);
     }
 
     private static String resolveLtoFlag(String ltoMode) {

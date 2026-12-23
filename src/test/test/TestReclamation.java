@@ -8,6 +8,7 @@ public final class TestReclamation {
     private static volatile WeakReference<Node> previous;
     private static volatile Throwable failure;
     private static volatile Node[] shared;
+    private static final Node[] retained = new Node[2];
 
     private static final class Node {
         final int id;
@@ -71,6 +72,10 @@ public final class TestReclamation {
                 other[0] = root;
                 other[0] = null;
                 verify(other[2]);
+                // Publish a new cycle through an already shared slot and keep only that edge.
+                Node fresh = new Node(base + i);
+                fresh.next = fresh;
+                retained[base == 0 ? 0 : 1] = fresh;
                 WeakReference<Node> weak = new WeakReference<>(root);
                 Node[] local = new Node[] {root, root.next};
                 if (weak.get() != root || local[1] != root.next) throw new AssertionError("Lost live root");
@@ -99,6 +104,12 @@ public final class TestReclamation {
         if (failure != null) throw new AssertionError(failure);
         verify(rescued);
         verify(published);
+        for (int i = 0; i < retained.length; i++) {
+            Node node = retained[i];
+            if (node.next != node || node.id != i * 100000 + 19999)
+                throw new AssertionError("Lost first shared edge");
+            retained[i] = null;
+        }
         published = rescued = null;
         shared = null;
         previous = null;
