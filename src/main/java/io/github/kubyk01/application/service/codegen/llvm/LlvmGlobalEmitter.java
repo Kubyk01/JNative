@@ -273,6 +273,8 @@ public class LlvmGlobalEmitter {
 
     private final Map<String, Integer> interfaceIds = new ConcurrentHashMap<>();
     private int nextInterfaceId = 0;
+    private final Map<String, Integer> interfaceColumns = new HashMap<>();
+    private int interfaceColumnCount;
     private volatile boolean layoutsBuilt = false;
 
     private final Map<String, String> vtableNames = new ConcurrentHashMap<>();
@@ -813,6 +815,54 @@ public class LlvmGlobalEmitter {
         prepareLayouts();
         Integer id = interfaceIds.get(iface);
         return id != null ? id : -1;
+    }
+
+    public int getInterfaceColumn(String iface) {
+        return interfaceColumns.getOrDefault(iface, -1);
+    }
+
+    private void assignInterfaceColumns(List<ClassVtableResolution> resolutions) {
+        Set<Set<String>> closures = new LinkedHashSet<>();
+        for (ClassVtableResolution r : resolutions) {
+            Set<String> names = new TreeSet<>();
+            for (ItableResolution itable : r.itables()) names.add(itable.iface());
+            closures.add(names);
+        }
+        for (LambdaInfo info : lambdaRegistry.values()) closures.add(new TreeSet<>(info.superInterfaces));
+        Map<String, List<BitSet>> users = new TreeMap<>();
+        Map<String, Integer> widest = new HashMap<>();
+        for (Set<String> names : closures) {
+            BitSet taken = new BitSet();
+            for (String name : names) {
+                users.computeIfAbsent(name, k -> new ArrayList<>()).add(taken);
+                widest.merge(name, names.size(), Math::max);
+            }
+        }
+        List<String> order = new ArrayList<>(users.keySet());
+        order.sort(Comparator.comparing((String name) -> widest.get(name))
+                .thenComparing(name -> users.get(name).size()).reversed());
+        for (String name : order) {
+            BitSet used = new BitSet();
+            for (BitSet taken : users.get(name)) used.or(taken);
+            int column = used.nextClearBit(0);
+            for (BitSet taken : users.get(name)) taken.set(column);
+            interfaceColumns.put(name, column);
+            interfaceColumnCount = Math.max(interfaceColumnCount, column + 1);
+        }
+    }
+
+    private String emitInterfaceColumns(StringBuilder sb, String className, List<String> ifaces,
+                                        List<String> tables, List<Integer> lengths) {
+        if (ifaces.isEmpty()) return "null";
+        String[] row = new String[interfaceColumnCount];
+        Arrays.fill(row, "i8** null");
+        for (int i = 0; i < ifaces.size(); i++) {
+            row[interfaceColumns.get(ifaces.get(i))] = "i8** bitcast ([" + lengths.get(i) + " x i8*]* "
+                    + tables.get(i) + " to i8**)";
+        }
+        String name = "@itables_" + LlvmTypeMapper.sanitizeIdentifier(className), type = "[" + row.length + " x i8**]";
+        sb.append(name).append(" = constant ").append(type).append(" [").append(String.join(", ", row)).append("]\n");
+        return "bitcast (" + type + "* " + name + " to i8***)";
     }
 
     public String getVtableName(String className) {
@@ -1772,7 +1822,7 @@ public class LlvmGlobalEmitter {
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
                 .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(", i8* null, i64 0 }, align 16\n");
+                .append(ifaceNameRef).append(", i8* null, i64 0, i8*** null }, align 16\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1790,6 +1840,7 @@ public class LlvmGlobalEmitter {
         for (ClassVtableResolution r : resolutions) {
             for (Function nf : r.itableNatives()) module.addFunction(nf);
         }
+        assignInterfaceColumns(resolutions);
 
         for (int ci = 0; ci < concreteClasses.size(); ci++) {
             ClassNode cls = concreteClasses.get(ci);
@@ -1893,13 +1944,17 @@ public class LlvmGlobalEmitter {
 
             String vtableName = "@vtable_" + LlvmTypeMapper.sanitizeIdentifier(className);
             String classNameRef = ensureStringConstantPtr(sb, className);
+            String columns = emitInterfaceColumns(sb, className, sortedIfaces,
+                    sortedIfaces.stream().map(itableNames::get).toList(),
+                    sortedIfaces.stream().map(itableLens::get).toList());
             sb.append(vtableName).append(" = global %JNativeVTable {\n")
                 .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                 .append(methodsName).append(" to i8**),\n")
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                 .append("  i8* ").append(classNameRef).append(",\n")
                 .append("  i8* null,\n")
-                .append("  i64 ").append(-typeIds().getOrDefault(className, 0)).append("\n")
+                .append("  i64 ").append(-typeIds().getOrDefault(className, 0)).append(",\n")
+                .append("  i8*** ").append(columns).append("\n")
                 .append("}, align 16\n");
 
             vtableNames.put(className, vtableName);
@@ -2330,13 +2385,15 @@ public class LlvmGlobalEmitter {
 
             String vtableName = vtableNames.get(lambdaClassName);
             String lambdaNameRef = ensureStringConstantPtr(sb, lambdaClassName);
+            String columns = emitInterfaceColumns(sb, lambdaClassName, ifaceNames, itableNames, itableLens);
             sb.append(vtableName).append(" = global %JNativeVTable {\n")
                     .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                     .append(methodsName).append(" to i8**),\n")
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                     .append("  i8* ").append(lambdaNameRef).append(",\n")
                     .append("  i8* null,\n")
-                    .append("  i64 ").append(-typeIds().getOrDefault(lambdaClassName, 0)).append("\n")
+                    .append("  i64 ").append(-typeIds().getOrDefault(lambdaClassName, 0)).append(",\n")
+                    .append("  i8*** ").append(columns).append("\n")
                     .append("}, align 16\n");
 
             vtableLengths.put(lambdaClassName, methodLen);

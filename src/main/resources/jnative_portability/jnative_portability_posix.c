@@ -120,7 +120,7 @@ int jn_cpu_count(void) {
     static int cached;
     int64_t now = jn_clock_monotonic_ns();
     int n = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-    if (n > 0 && now - __atomic_load_n(&checked, __ATOMIC_RELAXED) < 20000000) return n;
+    if (n > 0 && now - __atomic_load_n(&checked, __ATOMIC_RELAXED) < 1000000000) return n;
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     n = online > 0 ? (int)online : 1;
 #if defined(__linux__)

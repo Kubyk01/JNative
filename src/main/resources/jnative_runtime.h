@@ -613,6 +613,7 @@ struct JNativeVTable {
     const char*      name;
     void*            rc_cache;
     int64_t          type_id;
+    void***          itables;
 };
 
 /* ========================================================================
@@ -1127,7 +1128,7 @@ extern void    __jnative_array_born(void* arr);
 extern void    __jnative_rc_cloned(void* copy);
 extern int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t destPos, int32_t length);
 extern void    __jnative_replace_array(void* owner, void* old, void* replacement, int32_t mode);
-extern void    __jnative_container_detach_clone(void* clone);
+extern int32_t __jnative_container_detach_clone(void* clone);
 extern void    __jnative_ebr_pin(void);
 extern void    __jnative_ebr_unpin(void);
 extern void    __jnative_ebr_retire(void* old);
@@ -1573,6 +1574,9 @@ static inline void* jnative_string(const char* s)
  * jnative_class_by_name lookup entirely for callers that know the class
  * (String's backing [B, the fixed klass of a lambda, ...).
  */
+// Only edge tracking (JN_LAZY_CYCLES 0) keeps a slot in front of an array.
+#define JN_ARR_PREFIXED 0
+
 static inline void* jnative_array_alloc_raw(ReflectionClass* cls,
                                            int32_t length,
                                            int32_t elem_size,
@@ -1605,7 +1609,7 @@ static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
                                                    int32_t length,
                                                    int32_t elem_size)
 {
-    int prefixed = cls != NULL && cls->cname != NULL && cls->cname[0] == '['
+    int prefixed = JN_ARR_PREFIXED && cls != NULL && cls->cname != NULL && cls->cname[0] == '['
         && (cls->cname[1] == 'L' || cls->cname[1] == '[');
     return jnative_array_alloc_ex(cls, length, elem_size, prefixed);
 }

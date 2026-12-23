@@ -386,6 +386,7 @@ public class Compiler implements CompilerPort {
             int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
             linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
                 linkJobs, ltoFlag));
+            if (implicitNullChecks(target)) linkCmd.add("-Wl,-mllvm,-enable-implicit-null-checks,-mllvm,-disable-basic-aa");
             if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
             System.out.println("Linking for target " + target.triple() + " using "
                 + linkJobs + " worker(s) ("
@@ -1358,6 +1359,12 @@ public class Compiler implements CompilerPort {
         throw new IllegalArgumentException(LTO_JOBS_PROPERTY + " must be a positive integer");
     }
 
+    private static boolean implicitNullChecks(TargetPlatform target) {
+        String triple = target.triple().toLowerCase(Locale.ROOT);
+        return triple.contains("-linux")
+            && (triple.startsWith("x86_64-") || triple.startsWith("amd64-") || triple.startsWith("aarch64-"));
+    }
+
     static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
                                                 int jobs, String ltoFlag) {
         List<String> flags = new ArrayList<>();
@@ -1524,6 +1531,7 @@ public class Compiler implements CompilerPort {
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
             command.addAll(List.of("-mllvm", "-disable-lsr"));
+            if (implicitNullChecks(target)) command.addAll(List.of("-mllvm", "-enable-implicit-null-checks", "-mllvm", "-disable-basic-aa"));
         } else {
             command.addAll(extraCFlags);
             command.add("-I" + headers);

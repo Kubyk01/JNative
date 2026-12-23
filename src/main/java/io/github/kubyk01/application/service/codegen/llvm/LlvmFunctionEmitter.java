@@ -659,7 +659,7 @@ public class LlvmFunctionEmitter {
             if (inst.isRcAnchor()) emitAnchors(sb, inst);
             if (inst.getRcHold() < 0 || heldInline.contains(inst)) continue;
             switch (inst.getOpcode()) {
-                case PHI, CHECKCAST, CAST, STORE, GET_FIELD, ALOAD, GET_STATIC -> { }
+                case PHI, CHECKCAST, CAST, LOAD, STORE, GET_FIELD, ALOAD, GET_STATIC -> { }
                 case NEW_ARRAY -> {
                     if (!inst.isRcManagedArray()) emitNote(sb, inst.getResult());
                 }
@@ -741,7 +741,7 @@ public class LlvmFunctionEmitter {
     private final Set<Instruction> heldInline = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private static boolean ownsFrameStorage(Instruction inst) {
-        return inst.isLocalIterator() || inst.isStackAllocated()
+        return inst.isStackAllocated()
                 && (inst.getOpcode() == Opcode.NEW || inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray());
     }
 
@@ -1069,7 +1069,7 @@ public class LlvmFunctionEmitter {
                 .append(objRef).append(", null\n");
         sb.append("  br i1 ").append(chk)
                 .append(", label %").append(cont)
-                .append(", label %").append(throwBlk).append("\n");
+                .append(", label %").append(throwBlk).append(", !make.implicit !{}\n");
         sb.append(throwBlk).append(":\n");
 
         emitNpeThrowHelper(sb, context, ranges);
@@ -1976,20 +1976,31 @@ public class LlvmFunctionEmitter {
                 StringBuilder lookup = new StringBuilder();
                 String funcPtr;
                 if (isInterfaceCall) {
-                    String ifacemapFieldPtr = newAux("ifacemap_field_ptr");
-                    lookup.append("  ").append(ifacemapFieldPtr)
-                            .append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
-                            .append(vtableStruct).append(", i32 0, i32 1\n");
-
-                    String ifacemapPtr = newAux("ifacemap_ptr");
-                    lookup.append("  ").append(ifacemapPtr)
-                            .append(" = load %JNativeIfaceMap*, %JNativeIfaceMap** ")
-                            .append(ifacemapFieldPtr).append("\n");
-
                     String itablePtr = newAux("itable_ptr");
-                    lookup.append("  ").append(itablePtr)
-                            .append(" = call i8** @__jnative_lookup_itable(%JNativeIfaceMap* ")
-                            .append(ifacemapPtr).append(", i32 ").append(interfaceId).append(")\n");
+                    int column = globalEmitter.getInterfaceColumn(owner);
+                    if (column >= 0) {
+                        String field = newAux("itables_field"), row = newAux("itables"), cell = newAux("itable_cell");
+                        lookup.append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
+                                .append(vtableStruct).append(", i32 0, i32 5\n  ")
+                                .append(row).append(" = load i8***, i8**** ").append(field).append("\n  ")
+                                .append(cell).append(" = getelementptr i8**, i8*** ").append(row)
+                                .append(", i32 ").append(column).append("\n  ")
+                                .append(itablePtr).append(" = load i8**, i8*** ").append(cell).append("\n");
+                    } else {
+                        String ifacemapFieldPtr = newAux("ifacemap_field_ptr");
+                        lookup.append("  ").append(ifacemapFieldPtr)
+                                .append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
+                                .append(vtableStruct).append(", i32 0, i32 1\n");
+
+                        String ifacemapPtr = newAux("ifacemap_ptr");
+                        lookup.append("  ").append(ifacemapPtr)
+                                .append(" = load %JNativeIfaceMap*, %JNativeIfaceMap** ")
+                                .append(ifacemapFieldPtr).append("\n");
+
+                        lookup.append("  ").append(itablePtr)
+                                .append(" = call i8** @__jnative_lookup_itable(%JNativeIfaceMap* ")
+                                .append(ifacemapPtr).append(", i32 ").append(interfaceId).append(")\n");
+                    }
 
                     String funcPtrGep = newAux("funcptr_gep");
                     lookup.append("  ").append(funcPtrGep)
@@ -3826,7 +3837,9 @@ public class LlvmFunctionEmitter {
     }
 
     private void emitConcatCall(StringBuilder sb, Instruction inst, String resultName) {
-        ResolvedCall call = ((InvokeDynamicInfo) inst.getInvokedynamicData()).resolvedCall();
+        InvokeDynamicInfo info = (InvokeDynamicInfo) inst.getInvokedynamicData();
+        ResolvedCall call = info.resolvedCall();
+        org.objectweb.asm.Type[] declared = org.objectweb.asm.Type.getArgumentTypes(info.descriptor());
         String recipe = call.getConcatFormat();
         List<Value> dynamicArgs = inst.getOperands();
 
@@ -3835,7 +3848,7 @@ public class LlvmFunctionEmitter {
 
         if (recipe == null) {
             for (Value arg : dynamicArgs) {
-                parts.add(convertArgToString(sb, arg));
+                parts.add(convertArgToString(sb, arg, declared[dynIdx++]));
             }
         } else {
             Object[] constants = parseConstants(call.getPackedConstants());
@@ -3846,7 +3859,7 @@ public class LlvmFunctionEmitter {
                 if (c == '\u0001') {
                     flushLiteral(sb, literal, parts);
                     if (dynIdx >= dynamicArgs.size()) break;
-                    parts.add(convertArgToString(sb, dynamicArgs.get(dynIdx++)));
+                    parts.add(convertArgToString(sb, dynamicArgs.get(dynIdx), declared[dynIdx++]));
                 } else if (c == '\u0002') {
                     flushLiteral(sb, literal, parts);
                     if (constIdx < constants.length) {
@@ -3900,8 +3913,14 @@ public class LlvmFunctionEmitter {
                 + LlvmRuntime.stringObjectGlobalName(s) + " to i8*)";
     }
 
-    private String convertArgToString(StringBuilder sb, Value arg) {
-        Type t = arg.getType();
+    private String convertArgToString(StringBuilder sb, Value arg, org.objectweb.asm.Type declared) {
+        Type t = switch (declared.getSort()) {
+            case org.objectweb.asm.Type.BOOLEAN -> Type.BOOLEAN;
+            case org.objectweb.asm.Type.CHAR -> Type.CHAR;
+            case org.objectweb.asm.Type.BYTE -> Type.BYTE;
+            case org.objectweb.asm.Type.SHORT -> Type.SHORT;
+            default -> arg.getType();
+        };
         String ref = getLlvmValue(sb, arg);
 
         if (t.isReference()) {
@@ -3932,7 +3951,7 @@ public class LlvmFunctionEmitter {
             else if (t == Type.CHAR)    fn = "__jnative_value_to_string_char";
             else if (t == Type.BOOLEAN) fn = "__jnative_value_to_string_boolean";
             else                        fn = "__jnative_value_to_string_int";
-            String casted = castValueToType(sb, ref, t, Type.INT);
+            String casted = castValueToType(sb, ref, arg.getType(), Type.INT);
             String res = newAux("to_str");
             sb.append("  ").append(res).append(" = call i8* @").append(fn)
                     .append("(i32 ").append(casted).append(")\n");
@@ -3971,7 +3990,7 @@ public class LlvmFunctionEmitter {
     private boolean emitLocalIterator(StringBuilder out, String result, String indirect, StringBuilder args,
                                       String list, String iterator, String join, StringBuilder incoming) {
         String factory = LlvmRuntime.mangleMethod(list, "iterator", "()Ljava/util/Iterator;");
-        if (!globalEmitter.hasCountHeader(iterator) || !framed || result == null) return false;
+        if (!globalEmitter.hasCountHeader(iterator) || result == null) return false;
         Function body = module.getFunction(factory);
         String desc = "(L" + list + ";)V";
         String ctor = LlvmRuntime.mangleMethod(iterator, "<init>", desc);
@@ -3993,19 +4012,17 @@ public class LlvmFunctionEmitter {
                 .append("\n  br i1 ").append(ok).append(", label %").append(hit).append(", label %").append(miss)
                 .append("\n").append(hit).append(":\n");
         String struct = globalEmitter.getStructName(iterator);
-        String cleanup = newAux("itr_cleanup"), drop = newAux("itr_drop"), table = newAux("itr_vtable");
-        pendingSlotDeclarations.add("  " + cleanup + " = alloca [2 x i8*], align 8\n");
-        out.append("  ").append(result).append(" = call i8* @__jnative_stack_alloc(i64 ptrtoint (")
-                .append(struct).append("* getelementptr (").append(struct).append(", ").append(struct)
-                .append("* null, i32 1) to i64))\n")
+        String storage = newAux("itr_storage"), table = newAux("itr_vtable");
+        pendingSlotDeclarations.add("  " + storage + " = alloca " + struct + ", align 16\n");
+        out.append("  ").append(result).append(" = bitcast ").append(struct).append("* ").append(storage).append(" to i8*\n")
                 .append("  call void @llvm.memset.p0i8.i64(i8* ").append(result)
                 .append(", i8 0, i64 ptrtoint (").append(struct).append("* getelementptr (")
                 .append(struct).append(", ").append(struct).append("* null, i32 1) to i64), i1 false)\n")
                 .append("  ").append(table).append(" = bitcast %JNativeVTable* ").append(vt).append(" to i8*\n");
         emitHeapRefStore(out, result, table, false);
-        out.append("  ").append(drop).append(" = bitcast [2 x i8*]* ").append(cleanup).append(" to i8**\n")
-                .append("  call void @__jnative_rc_stack_push(i8* ").append(result).append(", i8** ").append(drop).append(")\n")
+        out.append("  call void @__jnative_rc_local_begin(i8* ").append(result).append(")\n")
                 .append("  call void @").append(ctor).append("(i8* ").append(result).append(", ").append(args).append(")\n")
+                .append("  call void @__jnative_rc_local_uncount(i8* ").append(result).append(")\n")
                 .append("  br label %").append(join).append("\n").append(miss).append(":\n");
         incoming.append("[ ").append(result).append(", %").append(hit).append(" ], ");
         return true;

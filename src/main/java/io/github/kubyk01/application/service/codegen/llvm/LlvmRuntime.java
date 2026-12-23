@@ -140,6 +140,8 @@ public class LlvmRuntime {
             declare void @__jnative_frame_list(i8*)
             declare i8* @__jnative_list_array(i8*, i32, i32, i8**, i32, i8*)
             declare void @__jnative_rc_stack_push(i8*, i8**)
+            declare void @__jnative_rc_local_begin(i8*)
+            declare void @__jnative_rc_local_uncount(i8*)
             declare void @__jnative_rc_hold(i8**, i8*)
             declare void @__jnative_rc_birth(i8**, i8*, i32)
             declare i8** @__jnative_rc_forward_enter()
@@ -312,7 +314,7 @@ public class LlvmRuntime {
         return """
             %JNativeIfaceMapEntry = type { i32, i8** }
             %JNativeIfaceMap      = type { i32, %JNativeIfaceMapEntry* }
-            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8*, i64 }
+            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8*, i64, i8*** }
             """;
     }
 

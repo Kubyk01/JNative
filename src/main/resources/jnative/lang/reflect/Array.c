@@ -81,6 +81,13 @@ void* __jnative_fn_java_lang_reflect_Array_newArray__Ljava_lang_Class_I_Ljava_la
     }
 
     struct ReflectionClass* cls = (struct ReflectionClass*)component_class;
+    static __thread struct { void* component; struct ReflectionClass* array; int size; } known[32];
+    size_t slot = ((uintptr_t)cls >> 4) & 31;
+    if (known[slot].component == cls) {
+        void* array = jnative_array_alloc_with_class(known[slot].array, length, known[slot].size);
+        if (!array) __jnative_throw_out_of_memory_error_ctx("Array.newArray");
+        return array;
+    }
     int elem_size = element_size_for_class(cls);
 
     /*
@@ -99,6 +106,11 @@ void* __jnative_fn_java_lang_reflect_Array_newArray__Ljava_lang_Class_I_Ljava_la
         /* OutOfMemoryError */
         __jnative_throw_exception(NULL);
         return NULL;
+    }
+    if (jn_obj_class(arr) != NULL) {
+        known[slot].component = cls;
+        known[slot].array = (struct ReflectionClass*)jn_obj_class(arr);
+        known[slot].size = elem_size;
     }
     return arr;
 }

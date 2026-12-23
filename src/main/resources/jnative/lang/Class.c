@@ -601,7 +601,7 @@ static int class_descriptor(const struct ReflectionClass* cls, char* buf, size_t
     return snprintf(buf, cap, "L%s;", name) < (int)cap;
 }
 
-static int class_assignable(void* this_cls, void* other_cls) {
+static int class_assignable_test(void* this_cls, void* other_cls) {
     struct ReflectionClass* target = (struct ReflectionClass*)this_cls;
     struct ReflectionClass* cur    = (struct ReflectionClass*)other_cls;
 
@@ -619,12 +619,16 @@ static int class_assignable(void* this_cls, void* other_cls) {
     return 0;
 }
 
+static __attribute__((noinline)) int class_assignable(void* this_cls, void* other_cls) {
+    return __jnative_type_pair_set(other_cls, this_cls, class_assignable_test(this_cls, other_cls));
+}
+
 int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls) {
     if (this_cls == NULL || other_cls == NULL) return 0;
     if (this_cls == other_cls) return 1;
     int known = __jnative_type_pair(other_cls, this_cls);
     if (known >= 0) return known;
-    return __jnative_type_pair_set(other_cls, this_cls, class_assignable(this_cls, other_cls));
+    return class_assignable(this_cls, other_cls);
 }
 
 static int array_descriptor_assignable(const char* src, const char* dst) {
@@ -780,7 +784,7 @@ int __jnative_fn_java_lang_Class_isHidden___Z(void* this_cls) {
     return 0;
 }
 
-static int class_is_instance(struct ReflectionClass* cls, void* header, void* obj) {
+static int class_instance_test(struct ReflectionClass* cls, void* header, void* obj) {
     if (header != NULL && __jnative_is_class_mirror(header)) {
         const char* src = ((struct ReflectionClass*)header)->cname;
         char dst[1024];
@@ -793,13 +797,17 @@ static int class_is_instance(struct ReflectionClass* cls, void* header, void* ob
     return __jnative_instanceof(obj, type_info);
 }
 
+static __attribute__((noinline)) int class_is_instance(void* this_cls, void* header, void* obj) {
+    return __jnative_type_pair_set(header, this_cls,
+        class_instance_test((struct ReflectionClass*)this_cls, header, obj));
+}
+
 int __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj) {
     if (this_cls == NULL || obj == NULL) return 0;
     void* header = jn_obj_class(obj);
     int known = __jnative_type_pair(header, this_cls);
     if (known >= 0) return known;
-    return __jnative_type_pair_set(header, this_cls,
-        class_is_instance((struct ReflectionClass*)this_cls, header, obj));
+    return class_is_instance(this_cls, header, obj);
 }
 
 void* __jnative_fn_java_lang_Class_getPrimitiveClass__Ljava_lang_String__Ljava_lang_Class_(
