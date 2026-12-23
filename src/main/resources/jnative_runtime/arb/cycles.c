@@ -223,20 +223,47 @@ static void jn_cc_spread(JnCcGraph* g, uint32_t* work, uint8_t mark) {
     }
 }
 
-static size_t jn_cc_claim(JnCcGraph* g) {
-    size_t dead = 0;
-    int weak = 0;
-    for (size_t i = 0; i < g->n; i++) {
-        if (g->nodes[i].mark != JN_CC_DEAD) continue;
-        dead++;
-        if (__atomic_load_n(&jn_weak[jn_weak_bucket(g->nodes[i].obj)], __ATOMIC_ACQUIRE) != NULL) weak = 1;
-    }
-    if (dead == 0) return 0;
-    if (weak) for (int s = 0; s < JN_WEAK_STRIPES; s++) jn_mutex_lock(&jn_weak_locks[s]);
+static int jn_weak_known(void* obj) {
+    size_t b = jn_weak_bucket(obj);
+    if (__atomic_load_n(&jn_weak[b], __ATOMIC_ACQUIRE) == NULL) return 0;
+    jn_mutex_t* lock = jn_weak_lock_of(obj);
+    jn_mutex_lock(lock);
+    JnWeakNode* node = jn_weak[b];
+    while (node != NULL && node->referent != obj) node = node->next;
+    int found = node != NULL;
+    jn_mutex_unlock(lock);
+    return found;
+}
+
+static size_t jn_cc_claim(JnCcGraph* g, uint32_t* weak) {
+    uint8_t need[JN_WEAK_STRIPES] = {0};
+    size_t dead = 0, count = 0;
     int stable = 1;
     for (size_t i = 0; i < g->n && stable; i++) {
         JnCcNode* n = &g->nodes[i];
-        if (n->mark == JN_CC_DEAD && __atomic_load_n(n->word, __ATOMIC_SEQ_CST) != n->seen) stable = 0;
+        if (n->mark != JN_CC_DEAD) continue;
+        dead++;
+        if (jn_weak_known(n->obj)) {
+            weak[count++] = (uint32_t)i;
+            need[jn_weak_bucket(n->obj) & (JN_WEAK_STRIPES - 1)] = 1;
+        }
+        // A weak promotion that raced removal has already set SEEN under the stripe lock.
+        if (__atomic_load_n(n->word, __ATOMIC_SEQ_CST) != n->seen) stable = 0;
+    }
+    if (dead == 0) return 0;
+    if (stable && count != 0) {
+        // Recheck every possible weak entry into the graph before clearing any slot.
+        for (int s = 0; s < JN_WEAK_STRIPES; s++) if (need[s]) jn_mutex_lock(&jn_weak_locks[s]);
+        for (size_t i = 0; i < count && stable; i++) {
+            JnCcNode* n = &g->nodes[weak[i]];
+            if (__atomic_load_n(n->word, __ATOMIC_SEQ_CST) != n->seen) stable = 0;
+        }
+        for (size_t i = 0; i < count && stable; i++) {
+            JnCcNode* n = &g->nodes[weak[i]];
+            jn_weak_clear_locked(n->obj);
+            __atomic_store_n(n->word, (n->seen & JN_RC_CYCLIC) | JN_RC_RETIRED, __ATOMIC_SEQ_CST);
+        }
+        for (int s = JN_WEAK_STRIPES - 1; s >= 0; s--) if (need[s]) jn_mutex_unlock(&jn_weak_locks[s]);
     }
     for (size_t i = 0; i < g->n; i++) {
         JnCcNode* n = &g->nodes[i];
@@ -245,10 +272,8 @@ static size_t jn_cc_claim(JnCcGraph* g) {
             n->mark = JN_CC_BUSY;
             continue;
         }
-        if (weak) jn_weak_clear_locked(n->obj);
         __atomic_store_n(n->word, (n->seen & JN_RC_CYCLIC) | JN_RC_RETIRED, __ATOMIC_SEQ_CST);
     }
-    if (weak) for (int s = JN_WEAK_STRIPES - 1; s >= 0; s--) jn_mutex_unlock(&jn_weak_locks[s]);
     return stable ? dead : 0;
 }
 
@@ -435,7 +460,7 @@ static void jn_cc_round(void) {
         if (work != NULL) {
             jn_cc_spread(&g, work, JN_CC_LIVE);
             jn_cc_spread(&g, work, JN_CC_BUSY);
-            dead = jn_cc_claim(&g);
+            dead = jn_cc_claim(&g, work);
             for (size_t i = 0; i < g.n; i++)
                 if (g.nodes[i].mark != JN_CC_DEAD) jn_cc_settle(&g.nodes[i], g.full);
             if (dead != 0) jn_cc_free_dead(&g, dead);

@@ -5,6 +5,7 @@ import java.lang.ref.WeakReference;
 public final class TestReclamation {
     private static volatile Node published;
     private static volatile Node rescued;
+    private static volatile WeakReference<Node> previous;
     private static volatile Throwable failure;
     private static volatile Node[] shared;
 
@@ -74,6 +75,15 @@ public final class TestReclamation {
                 Node[] local = new Node[] {root, root.next};
                 if (weak.get() != root || local[1] != root.next) throw new AssertionError("Lost live root");
                 verify(local[0]);
+                // A concurrent promotion must keep the entire old cycle alive through clear().
+                WeakReference<Node> old = previous;
+                previous = weak;
+                if (old != null) {
+                    Node promoted = old.get();
+                    old.clear();
+                    if (old.get() != null) throw new AssertionError("Weak slot not cleared");
+                    if (promoted != null) verify(promoted);
+                }
                 Reference.reachabilityFence(root);
             }
         } catch (Throwable ex) {
@@ -91,6 +101,7 @@ public final class TestReclamation {
         verify(published);
         published = rescued = null;
         shared = null;
+        previous = null;
         System.out.println("Reclamation checks passed");
     }
 }

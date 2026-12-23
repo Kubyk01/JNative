@@ -39,6 +39,7 @@
 #if defined(__linux__)
 #  include <link.h>     /* dl_iterate_phdr, struct dl_phdr_info,
                           ElfW(Phdr), PT_LOAD, PF_W */
+#  include <sys/epoll.h>
 #  include <unistd.h>
 #  include <sys/syscall.h>
 #  include <linux/membarrier.h>
@@ -609,6 +610,8 @@ static JnObjBlock* jn_obj_blocks;
 static __thread JnObjFree* jn_obj_local[JN_OBJ_CLASSES];
 static __thread size_t     jn_obj_local_n[JN_OBJ_CLASSES];
 static __thread JnObjMag*  jn_obj_mag[JN_OBJ_CLASSES];
+static __thread JnObjMag*  jn_dead_mag[JN_OBJ_CLASSES];
+static __thread size_t     jn_dead_mag_full[JN_OBJ_CLASSES];
 static __thread uintptr_t jn_fresh_next[JN_OBJ_CLASSES], jn_fresh_end[JN_OBJ_CLASSES];
 // Start cold classes at one page. Grow on depletion and shrink on overflow.
 static __thread uint32_t jn_refill_bytes[JN_OBJ_CLASSES];
@@ -1251,6 +1254,13 @@ static int jn_mag_take(unsigned c) {
     return 1;
 }
 
+static void jn_mag_publish_locked(JnObjClass* k, JnObjMag* m, size_t bytes) {
+    m->next = k->depot;
+    __atomic_store_n(&k->depot, m, __ATOMIC_RELAXED);
+    k->depot_n++;
+    k->depot_bytes += bytes;
+}
+
 static int jn_mag_put(unsigned c, JnObjFree** cells, size_t n) {
     JnObjClass* k = &jn_obj_cls[c];
     size_t bytes = n * jn_obj_class_size(c);
@@ -1265,10 +1275,7 @@ static int jn_mag_put(unsigned c, JnObjFree** cells, size_t n) {
     if (m != NULL) {
         memcpy(m->cells, cells, n * sizeof(*cells));
         m->n = n;
-        m->next = k->depot;
-        __atomic_store_n(&k->depot, m, __ATOMIC_RELAXED);
-        k->depot_n++;
-        k->depot_bytes += bytes;
+        jn_mag_publish_locked(k, m, bytes);
     }
     jn_mutex_unlock(&k->lock);
     return m != NULL;
@@ -1878,8 +1885,46 @@ static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
     jn_obj_free_limit[c] = (uint32_t)limit;
 }
 
+// Collectors can fill the magazine directly, avoiding a second walk through cold cells.
+static __attribute__((noinline)) JnObjMag* jn_dead_mag_open(unsigned c) {
+    size_t full = JN_OBJ_LOCAL_STEP / 2 / jn_obj_class_size(c);
+    if (full < JN_MAG_MIN) return NULL;
+    jn_dead_mag_full[c] = full < JN_OBJ_FREE_BATCH ? full : JN_OBJ_FREE_BATCH;
+    JnObjMag* m = (JnObjMag*)malloc(sizeof(JnObjMag));
+    if (m != NULL) m->n = 0;
+    jn_dead_mag[c] = m;
+    return m;
+}
+
+static __attribute__((noinline)) void jn_dead_mag_close(unsigned c) {
+    JnObjClass* k = &jn_obj_cls[c];
+    JnObjMag* m = jn_dead_mag[c];
+    size_t bytes = m->n * jn_obj_class_size(c);
+    if (jn_stats_on) __atomic_add_fetch(&jn_stat_cells_published, (uint64_t)bytes, __ATOMIC_RELAXED);
+    jn_mutex_lock(&k->lock);
+    int kept = k->depot_bytes + bytes <= JN_OBJ_DEPOT_BYTES;
+    if (kept) {
+        jn_mag_publish_locked(k, m, bytes);
+        m = k->empty;
+        if (m != NULL) k->empty = m->next;
+    }
+    jn_mutex_unlock(&k->lock);
+    if (!kept) jn_obj_publish_cells(c, m->cells, m->n);
+    if (m != NULL) m->n = 0;
+    jn_dead_mag[c] = m;
+}
+
 static inline void jn_obj_push_local(void* p, unsigned c) {
     jn_obj_tag_free(p, jn_obj_class_size(c));
+    if (jn_obj_collector) {
+        JnObjMag* m = jn_dead_mag[c];
+        if (m == NULL) m = jn_dead_mag_open(c);
+        if (m != NULL) {
+            m->cells[m->n++] = (JnObjFree*)p;
+            if (m->n == jn_dead_mag_full[c]) jn_dead_mag_close(c);
+            return;
+        }
+    }
     JnObjFree* f = (JnObjFree*)p;
     f->next = jn_obj_local[c];
     jn_obj_local[c] = f;
@@ -2011,6 +2056,11 @@ static void jn_obj_thread_exit(void) {
             jn_obj_publish_cells(c, jn_obj_mag[c]->cells, jn_obj_mag[c]->n);
             free(jn_obj_mag[c]);
             jn_obj_mag[c] = NULL;
+        }
+        if (jn_dead_mag[c] != NULL) {
+            jn_obj_publish_cells(c, jn_dead_mag[c]->cells, jn_dead_mag[c]->n);
+            free(jn_dead_mag[c]);
+            jn_dead_mag[c] = NULL;
         }
         while (jn_obj_local[c] != NULL) {
             size_t before = jn_obj_local_n[c];
@@ -3444,7 +3494,7 @@ static void jn_weak_clear_locked(void* referent) {
         JnWeakNode* node = *link;
         if (node->referent == referent) {
             jn_ref_put_rel(node->slot, NULL);
-            *link = node->next;
+            __atomic_store_n(link, node->next, __ATOMIC_RELEASE);
             free(node);
         } else {
             link = &node->next;
@@ -3514,7 +3564,7 @@ static void jn_weak_put_locked(jn_ref_t* slot, void* referent, JnWeakNode* node)
         while (*link != NULL) {
             JnWeakNode* item = *link;
             if (item->slot == slot) {
-                *link = item->next;
+                __atomic_store_n(link, item->next, __ATOMIC_RELEASE);
                 free(item);
                 break;
             }
@@ -4720,6 +4770,53 @@ __attribute__((noinline)) void* __jnative_block_begin(void) {
 void __jnative_block_end(void* token) {
     if (token != NULL) jn_leave_native((JnHoldThread*)token);
 }
+
+#if defined(__linux__)
+static int jn_epoll_pollers;
+
+static int jn_epoll_spare_cpu(void) {
+    int busy = __atomic_load_n(&jn_epoll_pollers, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) busy++;
+    int cpus = jn_cpu_count();
+    for (JnHoldThread* t = __atomic_load_n(&jn_hold_threads, __ATOMIC_ACQUIRE); t && busy < cpus; t = t->next)
+        busy += __atomic_load_n(&t->live, __ATOMIC_RELAXED) && __atomic_load_n(&t->state, __ATOMIC_RELAXED) == JN_TS_RUNNING;
+    return cpus > 1 && busy < cpus;
+}
+
+// JNI event loops also call this symbol. Only poll inside an existing managed blocking region.
+int epoll_wait(int ep, struct epoll_event* events, int n, int ms) {
+    static __thread int short_wait;
+    const int64_t budget = 200000;
+    if (ms == 0 || !jn_hold_self || __atomic_load_n(&jn_hold_self->state, __ATOMIC_ACQUIRE) != JN_TS_NATIVE)
+        return epoll_pwait(ep, events, n, ms, NULL);
+
+    int64_t start = jn_clock_monotonic_ns();
+    int r = epoll_pwait(ep, events, n, 0, NULL);
+    if (r == 0 && __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= JN_ZCT_BATCH * 7 / 8
+        && !__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)
+        && !__atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE)) jn_recon_step(NULL);
+    if (r == 0 && short_wait && jn_epoll_spare_cpu()) {
+        __atomic_add_fetch(&jn_epoll_pollers, 1, __ATOMIC_RELAXED);
+        for (unsigned i = 1; jn_clock_monotonic_ns() - start < budget; i++) {
+            // Keep the blocking cancellation point outside the poller reservation.
+            r = (int)syscall(SYS_epoll_pwait, ep, events, n, 0, NULL, (size_t)8);
+            if (r != 0 || ((i & 15) == 0 && !jn_epoll_spare_cpu())) break;
+            for (int k = 0; k < 16; k++) jn_spin_pause(0);
+        }
+        __atomic_sub_fetch(&jn_epoll_pollers, 1, __ATOMIC_RELAXED);
+    }
+    if (r == 0) {
+        int64_t elapsed = (jn_clock_monotonic_ns() - start) / 1000000;
+        if (ms > 0) ms = elapsed >= ms ? 0 : ms - (int)elapsed;
+        r = epoll_pwait(ep, events, n, ms, NULL);
+    }
+    int error = errno;
+    short_wait = r > 0 && jn_clock_monotonic_ns() - start <= budget;
+    errno = error;
+    return r;
+}
+#endif
+
 static void jnative_release_storage(void* p);
 static void jnative_rc_release_fields(void* obj);
 static void jnative_rc_release_elements(void* arr);
