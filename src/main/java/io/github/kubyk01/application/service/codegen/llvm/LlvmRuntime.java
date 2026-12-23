@@ -133,8 +133,6 @@ public class LlvmRuntime {
             declare void @__jnative_free_unshared_array(i8*)
             declare void @__jnative_free_container(i8*)
             declare void @__jnative_free_container_storage(i8*)
-            declare void @__jnative_borrow_enter(i8*)
-            declare void @__jnative_borrow_exit()
             declare void @__jnative_replace_array(i8*, i8*, i8*, i32)
             declare void @__jnative_release_array_field(i8*, i8*)
             declare i8* @__jnative_rc_new_array(i8*, i32, i32, i8**, i32)

@@ -603,7 +603,7 @@ public class ScalarReplacer {
                 if (use.getOpcode() == Opcode.STATIC_CALL && use.getOperands().size() == 2
                         && aliases.contains(use.getOperands().get(1))) {
                     String helper = extractCalleeName(use);
-                    if ("__jnative_free_container".equals(helper) || "__jnative_borrow_enter".equals(helper)
+                    if ("__jnative_free_container".equals(helper)
                             || "__jnative_rc_drop".equals(helper) || "__jnative_rc_temp_dead".equals(helper)) continue;
                 }
                 List<Value> args = use.getOperands();

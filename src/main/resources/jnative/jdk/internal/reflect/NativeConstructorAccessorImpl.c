@@ -14,15 +14,8 @@
  * ---------------------------------------------------------------------
  *
  * The real body lives in NativeMethodAccessorImpl.c alongside
- * NativeMethodAccessorImpl.invoke0, because the two share all of the
- * descriptor/lookup helpers:
- *
- *   - build_parameter_list
- *   - build_method_descriptor     (invoke0 only)
- *   - build_constructor_descriptor (newInstance0 only)
- *   - lookup_reflection_method    (invoke0 only)
- *   - lookup_reflection_constructor (newInstance0 only)
- *   - append_class_descriptor
+ * NativeMethodAccessorImpl.invoke0, because the two share the argument
+ * helpers.
  *
  * The reflect-mirror offsets they read (JNATIVE_METHOD_*_OFFSET,
  * JNATIVE_CTOR_*_OFFSET) are compile-time constants emitted into

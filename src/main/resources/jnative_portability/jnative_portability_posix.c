@@ -11,6 +11,10 @@
 #include <execinfo.h>
 #include <unistd.h>
 #include <link.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ucontext.h>
 
 #if defined(__APPLE__)
@@ -29,6 +33,102 @@ jn_lib_t jn_lib_open_self(void) {
 }
 void jn_lib_close(jn_lib_t h) {
     if (h) dlclose(h);
+}
+
+#if defined(__linux__)
+static int jn_affinity_cpus(int online) {
+    for (int cap = online > 1024 ? online : 1024; cap <= 1 << 20; cap *= 2) {
+        cpu_set_t* set = CPU_ALLOC(cap);
+        if (set == NULL) return online;
+        size_t size = CPU_ALLOC_SIZE(cap);
+        CPU_ZERO_S(size, set);
+        int rc = sched_getaffinity(0, size, set);
+        int n = rc == 0 ? CPU_COUNT_S(size, set) : 0;
+        CPU_FREE(set);
+        if (rc == 0) return n > 0 ? n : online;
+    }
+    return online;
+}
+
+static int jn_read_quota(const char* dir, int v2, long long* quota, long long* period) {
+    char path[4400];
+    char text[64];
+    if (v2) {
+        snprintf(path, sizeof(path), "%s/cpu.max", dir);
+        FILE* f = fopen(path, "r");
+        if (f == NULL) return 0;
+        int n = fscanf(f, "%63s %lld", text, period);
+        fclose(f);
+        if (n != 2 || strcmp(text, "max") == 0) return 0;
+        *quota = atoll(text);
+    } else {
+        snprintf(path, sizeof(path), "%s/cpu.cfs_quota_us", dir);
+        FILE* f = fopen(path, "r");
+        if (f == NULL) return 0;
+        int n = fscanf(f, "%lld", quota);
+        fclose(f);
+        if (n != 1) return 0;
+        snprintf(path, sizeof(path), "%s/cpu.cfs_period_us", dir);
+        f = fopen(path, "r");
+        if (f == NULL) return 0;
+        n = fscanf(f, "%lld", period);
+        fclose(f);
+        if (n != 1) return 0;
+    }
+    return *quota > 0 && *period > 0;
+}
+
+static int jn_quota_cpus(int cpus) {
+    FILE* f = fopen("/proc/self/cgroup", "r");
+    if (f == NULL) return cpus;
+    char line[4200];
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char* controllers = strchr(line, ':');
+        char* group = controllers == NULL ? NULL : strchr(controllers + 1, ':');
+        if (group == NULL) continue;
+        *group++ = '\0';
+        controllers++;
+        group[strcspn(group, "\n")] = '\0';
+        int v2 = *controllers == '\0';
+        int cpu = v2;
+        for (char* save = NULL, *c = strtok_r(controllers, ",", &save); c != NULL; c = strtok_r(NULL, ",", &save))
+            if (strcmp(c, "cpu") == 0) cpu = 1;
+        if (!cpu) continue;
+        char dir[4300];
+        const char* root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+        size_t base = strlen(root);
+        snprintf(dir, sizeof(dir), "%s%s", root, group);
+        for (;;) {
+            long long quota = 0, period = 0;
+            if (jn_read_quota(dir, v2, &quota, &period)) {
+                long long limit = (quota + period - 1) / period;
+                if (limit < cpus) cpus = (int)limit;
+            }
+            char* slash = strrchr(dir, '/');
+            if (strlen(dir) <= base || slash == NULL) break;
+            *slash = '\0';
+            if (strlen(dir) < base) break;
+        }
+    }
+    fclose(f);
+    return cpus > 0 ? cpus : 1;
+}
+#endif
+
+int jn_cpu_count(void) {
+    static int64_t checked;
+    static int cached;
+    int64_t now = jn_clock_monotonic_ns();
+    int n = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (n > 0 && now - __atomic_load_n(&checked, __ATOMIC_RELAXED) < 20000000) return n;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    n = online > 0 ? (int)online : 1;
+#if defined(__linux__)
+    n = jn_quota_cpus(jn_affinity_cpus(n));
+#endif
+    __atomic_store_n(&checked, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&cached, n, __ATOMIC_RELEASE);
+    return n;
 }
 
 /* ==================================================================

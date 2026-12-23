@@ -1,4 +1,4 @@
-#define JN_CC_OLD_MIN    65536
+#define JN_CC_OLD_MIN    524288
 #define JN_CC_FULL_EVERY 64
 
 enum { JN_CC_DEAD, JN_CC_BUSY, JN_CC_LIVE };

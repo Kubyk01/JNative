@@ -1371,11 +1371,13 @@ public class Compiler implements CompilerPort {
             if (msvc) {
                 flags.add("-Wl,/opt:lldltojobs=" + jobs);
                 flags.add("-Wl,/opt:lldlto=" + optimizationLevel);
+                flags.add("-Wl,/mllvm:-disable-lsr");
             } else {
                 flags.add(ltoFlag.contains("thin")
                     ? "-Wl,--thinlto-jobs=" + jobs
                     : "-Wl,--lto-jobs=" + jobs);
                 flags.add("-Wl,--lto-O" + optimizationLevel);
+                flags.add("-Wl,-mllvm,-disable-lsr");
             }
         }
         return flags;
@@ -1520,6 +1522,7 @@ public class Compiler implements CompilerPort {
         Path headers = localSource ? Path.of(".") : includeDir;
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
+            command.addAll(List.of("-mllvm", "-disable-lsr"));
         } else {
             command.addAll(extraCFlags);
             command.add("-I" + headers);

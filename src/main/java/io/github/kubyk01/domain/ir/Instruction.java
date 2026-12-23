@@ -46,6 +46,8 @@ public class Instruction {
     @Setter
     private boolean rcManagedArray;
     @Setter
+    private boolean rcAnchor;
+    @Setter
     private boolean containerOwnedArray;
     @Setter
     private boolean rcCyclic;

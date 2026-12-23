@@ -7,157 +7,6 @@
 #include <setjmp.h>
 #include "jnative_runtime.h"
 
-/* =========================================================================
- *  Registry helpers
- * ========================================================================= */
-
-static int append_class_descriptor(ReflectionClass* cls,
-                                   char* buf, size_t buf_size)
-{
-    if (cls == NULL || cls->cname == NULL) return -1;
-    const char* name = cls->cname;
-
-    /* Primitive names. */
-    char code = 0;
-    if (strcmp(name, "void") == 0)         code = 'V';
-    else if (strcmp(name, "boolean") == 0) code = 'Z';
-    else if (strcmp(name, "byte") == 0)    code = 'B';
-    else if (strcmp(name, "char") == 0)    code = 'C';
-    else if (strcmp(name, "short") == 0)   code = 'S';
-    else if (strcmp(name, "int") == 0)     code = 'I';
-    else if (strcmp(name, "long") == 0)    code = 'J';
-    else if (strcmp(name, "float") == 0)   code = 'F';
-    else if (strcmp(name, "double") == 0)  code = 'D';
-
-    if (code != 0) {
-        if (buf_size < 2) return -1;
-        buf[0] = code;
-        buf[1] = '\0';
-        return 1;
-    }
-
-    /* Array descriptors are stored verbatim in the class's name. */
-    if (name[0] == '[') {
-        size_t n = strlen(name);
-        if (n + 1 > buf_size) return -1;
-        memcpy(buf, name, n + 1);
-        return (int)n;
-    }
-
-    /* Ordinary reference type: wrap in L...; with '/' separators
-     * unchanged, which is exactly the class-file form. */
-    size_t n = strlen(name);
-    if (n + 3 > buf_size) return -1;
-    buf[0] = 'L';
-    memcpy(buf + 1, name, n);
-    buf[n + 1] = ';';
-    buf[n + 2] = '\0';
-    return (int)(n + 2);
-}
-
-static int build_parameter_list(void* parameter_types_array,
-                                char* buf, size_t buf_size)
-{
-    size_t pos = 0;
-
-    if (pos + 1 >= buf_size) return -1;
-    buf[pos++] = '(';
-
-    if (parameter_types_array != NULL) {
-        int32_t count = jnative_array_length(parameter_types_array);
-        if (count < 0) return -1;
-        for (int32_t i = 0; i < count; i++) {
-            ReflectionClass* p = (ReflectionClass*)jn_arr_get(parameter_types_array, i);
-            int written = append_class_descriptor(p, buf + pos, buf_size - pos);
-            if (written < 0) return -1;
-            pos += (size_t)written;
-        }
-    }
-
-    buf[pos] = '\0';
-    return (int)pos;
-}
-
-static int build_method_descriptor(void* parameter_types_array,
-                                   ReflectionClass* return_class,
-                                   char* buf, size_t buf_size)
-{
-    int written = build_parameter_list(parameter_types_array, buf, buf_size);
-    if (written < 0) return -1;
-    size_t pos = (size_t)written;
-
-    if (pos + 2 >= buf_size) return -1;
-    buf[pos++] = ')';
-
-    int ret_written = append_class_descriptor(return_class,
-                                              buf + pos,
-                                              buf_size - pos);
-    if (ret_written < 0) return -1;
-    pos += (size_t)ret_written;
-
-    buf[pos] = '\0';
-    return (int)pos;
-}
-
-static int build_constructor_descriptor(void* parameter_types_array,
-                                        char* buf, size_t buf_size)
-{
-    int written = build_parameter_list(parameter_types_array, buf, buf_size);
-    if (written < 0) return -1;
-    size_t pos = (size_t)written;
-
-    if (pos + 2 >= buf_size) return -1;
-    buf[pos++] = ')';
-    buf[pos++] = 'V';
-    buf[pos] = '\0';
-    return (int)pos;
-}
-
-static ReflectionMethod* lookup_reflection_method(
-        ReflectionClass* cls,
-        const char* name,
-        const char* descriptor)
-{
-    if (cls == NULL || name == NULL || descriptor == NULL) return NULL;
-    if (cls->methods == NULL) return NULL;
-
-    ReflectionMethod** mp = cls->methods;
-    while (*mp != NULL) {
-        ReflectionMethod* m = *mp;
-        const char* mname = (const char*)m->name;
-        const char* mdesc = (const char*)m->descriptor;
-        if (mname != NULL && mdesc != NULL
-            && strcmp(mname, name) == 0
-            && strcmp(mdesc, descriptor) == 0) {
-            return m;
-        }
-        mp++;
-    }
-    return NULL;
-}
-
-static ReflectionConstructor* lookup_reflection_constructor(
-        ReflectionClass* cls,
-        const char* descriptor)
-{
-    if (cls == NULL || descriptor == NULL) return NULL;
-    if (cls->constructors == NULL) return NULL;
-
-    ReflectionConstructor** cp =
-        (ReflectionConstructor**)cls->constructors;
-    while (*cp != NULL) {
-        ReflectionConstructor* c = *cp;
-        const char* cdesc = (const char*)c->descriptor;
-        if (cdesc != NULL && strcmp(cdesc, descriptor) == 0) {
-            return c;
-        }
-        cp++;
-    }
-    return NULL;
-}
-
-
-
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
 extern void* __jnative_get_exception_object(void);
 extern int   __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* cls, void* obj);
@@ -180,37 +29,42 @@ JNATIVE_NORETURN static void reflect_throw(const char* vtable_symbol, const char
     __jnative_throw_exception(__jnative_construct_exception(vtable_symbol, msg));
 }
 
+static char reflect_kind(const char* n)
+{
+    switch (n[0]) {
+        case 'b': return strcmp(n, "boolean") == 0 ? 'Z' : strcmp(n, "byte") == 0 ? 'B' : 0;
+        case 'c': return strcmp(n, "char") == 0 ? 'C' : 0;
+        case 's': return strcmp(n, "short") == 0 ? 'S' : 0;
+        case 'i': return strcmp(n, "int") == 0 ? 'I' : 0;
+        case 'l': return strcmp(n, "long") == 0 ? 'J' : 0;
+        case 'f': return strcmp(n, "float") == 0 ? 'F' : 0;
+        case 'd': return strcmp(n, "double") == 0 ? 'D' : 0;
+        case 'v': return strcmp(n, "void") == 0 ? 'V' : 0;
+        default:  return 0;
+    }
+}
+
 static char reflect_primitive_code(ReflectionClass* cls)
 {
-    if (cls == NULL || cls->cname == NULL) return 0;
-    const char* n = cls->cname;
-    if (strcmp(n, "boolean") == 0) return 'Z';
-    if (strcmp(n, "byte") == 0)    return 'B';
-    if (strcmp(n, "char") == 0)    return 'C';
-    if (strcmp(n, "short") == 0)   return 'S';
-    if (strcmp(n, "int") == 0)     return 'I';
-    if (strcmp(n, "long") == 0)    return 'J';
-    if (strcmp(n, "float") == 0)   return 'F';
-    if (strcmp(n, "double") == 0)  return 'D';
-    if (strcmp(n, "void") == 0)    return 'V';
-    return 0;
+    return cls == NULL || cls->cname == NULL ? 0 : reflect_kind(cls->cname);
 }
 
 static char reflect_wrapper_code(void* boxed)
 {
     ReflectionClass* cls =
         (ReflectionClass*)__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(boxed);
-    if (cls == NULL || cls->cname == NULL) return 0;
-    const char* n = cls->cname;
-    if (strcmp(n, "java/lang/Boolean") == 0)   return 'Z';
-    if (strcmp(n, "java/lang/Byte") == 0)      return 'B';
-    if (strcmp(n, "java/lang/Character") == 0) return 'C';
-    if (strcmp(n, "java/lang/Short") == 0)     return 'S';
-    if (strcmp(n, "java/lang/Integer") == 0)   return 'I';
-    if (strcmp(n, "java/lang/Long") == 0)      return 'J';
-    if (strcmp(n, "java/lang/Float") == 0)     return 'F';
-    if (strcmp(n, "java/lang/Double") == 0)    return 'D';
-    return 0;
+    if (cls == NULL || cls->cname == NULL || strncmp(cls->cname, "java/lang/", 10) != 0) return 0;
+    const char* n = cls->cname + 10;
+    switch (n[0]) {
+        case 'B': return strcmp(n, "Boolean") == 0 ? 'Z' : strcmp(n, "Byte") == 0 ? 'B' : 0;
+        case 'C': return strcmp(n, "Character") == 0 ? 'C' : 0;
+        case 'S': return strcmp(n, "Short") == 0 ? 'S' : 0;
+        case 'I': return strcmp(n, "Integer") == 0 ? 'I' : 0;
+        case 'L': return strcmp(n, "Long") == 0 ? 'J' : 0;
+        case 'F': return strcmp(n, "Float") == 0 ? 'F' : 0;
+        case 'D': return strcmp(n, "Double") == 0 ? 'D' : 0;
+        default:  return 0;
+    }
 }
 
 static int reflect_read_integral(char src, const char* p, int64_t* out)
@@ -406,21 +260,44 @@ static void* reflect_call_ctor(reflect_ctor_adaptor_t fn, void** args)
     reflect_throw_invocation_target(__jnative_get_exception_object());
 }
 
-static ReflectionMethod* reflect_resolve_virtual(void* obj,
-                                                 const char* name,
-                                                 const char* descriptor)
+#define REFLECT_TARGETS 256
+
+static __thread struct {
+    ReflectionClass* cls;
+    ReflectionMethod* declared;
+    ReflectionMethod* target;
+} reflect_targets[REFLECT_TARGETS];
+
+static ReflectionMethod* reflect_find_override(ReflectionClass* cls, ReflectionMethod* declared)
+{
+    for (; cls != NULL; cls = cls->superclass) {
+        if (cls->methods == NULL) continue;
+        for (ReflectionMethod** p = cls->methods; *p != NULL; p++) {
+            ReflectionMethod* m = *p;
+            if (m == declared || (m->name != NULL && m->descriptor != NULL
+                && strcmp((const char*)m->name, (const char*)declared->name) == 0
+                && strcmp((const char*)m->descriptor, (const char*)declared->descriptor) == 0)) {
+                if (m->adaptor != NULL
+                    && (m->modifiers & (REFLECT_ACC_STATIC | REFLECT_ACC_PRIVATE)) == 0) return m;
+                break;
+            }
+        }
+    }
+    return declared;
+}
+
+static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionMethod* declared)
 {
     ReflectionClass* cls =
         (ReflectionClass*)__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(obj);
-    while (cls != NULL) {
-        ReflectionMethod* m = lookup_reflection_method(cls, name, descriptor);
-        if (m != NULL && m->adaptor != NULL
-            && (m->modifiers & (REFLECT_ACC_STATIC | REFLECT_ACC_PRIVATE)) == 0) {
-            return m;
-        }
-        cls = cls->superclass;
+    uintptr_t h = ((uintptr_t)cls >> 4) * 31 + ((uintptr_t)declared >> 4);
+    size_t i = (h ^ (h >> 8)) & (REFLECT_TARGETS - 1);
+    if (reflect_targets[i].cls != cls || reflect_targets[i].declared != declared) {
+        reflect_targets[i].target = reflect_find_override(cls, declared);
+        reflect_targets[i].cls = cls;
+        reflect_targets[i].declared = declared;
     }
-    return NULL;
+    return reflect_targets[i].target;
 }
 
 void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_lang_reflect_Method_Ljava_lang_Object__Ljava_lang_Object__Ljava_lang_Object_(
@@ -443,18 +320,6 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
         __jnative_throw_null_pointer_exception();
     }
 
-    const char* name = __jnative_read_string_bytes(name_str, NULL);
-    if (name == NULL) {
-        __jnative_throw_null_pointer_exception();
-    }
-
-    char descriptor[1024];
-    if (build_method_descriptor(parameter_types_array,
-                                (ReflectionClass*)return_class,
-                                descriptor, sizeof(descriptor)) < 0) {
-        reflect_throw("vtable_java_lang_InternalError", "method descriptor too long");
-    }
-
     int is_static = (modifiers & REFLECT_ACC_STATIC) != 0;
     if (!is_static && obj == NULL) {
         __jnative_throw_null_pointer_exception();
@@ -469,21 +334,25 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
                       "object is not an instance of declaring class");
     }
 
-    ReflectionMethod* m = NULL;
-    if (!is_static && (modifiers & REFLECT_ACC_PRIVATE) == 0) {
-        m = reflect_resolve_virtual(obj, name, descriptor);
-    }
-    if (m == NULL) {
-        m = lookup_reflection_method((ReflectionClass*)clazz, name, descriptor);
+    ReflectionMethod** methods = ((ReflectionClass*)clazz)->methods;
+    int32_t slot = *(int32_t*)((char*)method_obj + JNATIVE_METHOD_SLOT_OFFSET);
+    ReflectionMethod* m = methods != NULL && slot >= 0 ? methods[slot] : NULL;
+    if (m != NULL && m->name != NULL && m->descriptor != NULL
+        && (modifiers & (REFLECT_ACC_STATIC | REFLECT_ACC_PRIVATE)) == 0) {
+        m = reflect_resolve_virtual(obj, m);
     }
     if (m == NULL || m->adaptor == NULL) {
         char msg[1400];
         const char* cname = ((ReflectionClass*)clazz)->cname;
+        const char* name = __jnative_read_string_bytes(name_str, NULL);
         snprintf(msg, sizeof(msg), "no reflective entry point for method %s.%s%s",
-                 cname != NULL ? cname : "?", name, descriptor);
+                 cname != NULL ? cname : "?", name != NULL ? name : "?",
+                 m != NULL && m->descriptor != NULL ? (const char*)m->descriptor : "");
         reflect_throw("vtable_java_lang_InternalError", msg);
     }
 
+    void* volatile kept = args_array;
+    (void)kept;
     void** args = reflect_prepare_args(parameter_types_array, args_array);
     void* raw = reflect_call_method((reflect_method_adaptor_t)m->adaptor,
                                     is_static ? NULL : obj, args);
@@ -516,11 +385,7 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
  *      there is exactly one function whose name is the mangled form.
  *
  *   3. It keeps the actual logic in this file, where it can share the
- *      descriptor/lookup helpers (build_constructor_descriptor,
- *      lookup_reflection_constructor, append_class_descriptor,
- *      build_parameter_list) with invoke0. Splitting the helpers across
- *      two files would mean duplicating ~150 lines of layout code, which
- *      is worse than the one-function shim.
+ *      argument helpers with invoke0.
  *
  * The implementation itself is unchanged; only the function's external
  * symbol name has changed, from the mangled form to a plain
@@ -566,20 +431,17 @@ void* __jnative_impl_reflect_NativeConstructorAccessorImpl_newInstance0__(
 
     ReflectionClass* rc = (ReflectionClass*)clazz;
 
-    char descriptor[1024];
-    if (build_constructor_descriptor(parameter_types_array,
-                                     descriptor, sizeof(descriptor)) < 0) {
-        __jnative_throw_exception(NULL);
-    }
-
-    ReflectionConstructor* c =
-        lookup_reflection_constructor(rc, descriptor);
+    int32_t slot = *(int32_t*)((char*)constructor_obj + JNATIVE_CTOR_SLOT_OFFSET);
+    ReflectionConstructor* c = rc->constructors != NULL && slot >= 0
+        ? ((ReflectionConstructor**)rc->constructors)[slot] : NULL;
 
     if (c == NULL || c->adaptor == NULL) {
         reflect_throw("vtable_java_lang_InternalError",
                       "no reflective entry point for constructor");
     }
 
+    void* volatile kept = args_array;
+    (void)kept;
     void** args = reflect_prepare_args(parameter_types_array, args_array);
     return reflect_call_ctor((reflect_ctor_adaptor_t)c->adaptor, args);
 }

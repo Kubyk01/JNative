@@ -1126,8 +1126,6 @@ extern void*   __jnative_rc_swap_in(void** addr, void* value, void** hold, void*
 extern void    __jnative_array_born(void* arr);
 extern void    __jnative_rc_cloned(void* copy);
 extern int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t destPos, int32_t length);
-extern void    __jnative_borrow_enter(void* owner);
-extern void    __jnative_borrow_exit(void);
 extern void    __jnative_replace_array(void* owner, void* old, void* replacement, int32_t mode);
 extern void    __jnative_container_detach_clone(void* clone);
 extern void    __jnative_ebr_pin(void);

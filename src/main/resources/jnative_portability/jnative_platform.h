@@ -334,10 +334,7 @@ static inline long jn_readlink(const char* path, char* buf, size_t len) {
     return (long)readlink(path, buf, len);
 }
 
-static inline int jn_cpu_count(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-}
+int jn_cpu_count(void);
 
 static inline void jn_recmutex_init(jn_mutex_t* m) {
     pthread_mutexattr_t attr;
