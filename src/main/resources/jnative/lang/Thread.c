@@ -619,6 +619,7 @@ void __jnative_fn_java_lang_Thread_sleepNanos0__J_V(int64_t nanos) {
         return;
     }
 
+    if (nanos > 0) __jnative_wait_prepare();
     jn_mutex_lock(&s->mutex);
     if (s->interrupted) throw_sleep_interrupted(s);
     if (nanos <= 0) {

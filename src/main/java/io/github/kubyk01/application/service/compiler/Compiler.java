@@ -1525,7 +1525,7 @@ public class Compiler implements CompilerPort {
         List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
         // User flags and cross toolchains may resolve paths relative to the caller.
         boolean localSource = task.kind == SourceKind.C && "-flto=thin".equals(ltoFlag)
-            && extraCFlags.isEmpty() && sysroot == null && msvcToolchain == null
+            && extraCFlags.isEmpty() && (sysroot == null || Path.of(sysroot).isAbsolute()) && msvcToolchain == null
             && !isMinGwWrapper(compiler);
         Path headers = localSource ? Path.of(".") : includeDir;
         if (task.kind == SourceKind.IR) {
@@ -1590,7 +1590,8 @@ public class Compiler implements CompilerPort {
             source = workspace.relativize(source);
             object = object.toAbsolutePath();
         }
-        command.addAll(List.of(source.toString(), "-o", object.toString()));
+        // Profiles name static functions "<file>;<function>", with forward slashes on every host.
+        command.addAll(List.of(source.toString().replace(File.separatorChar, '/'), "-o", object.toString()));
         ProcessBuilder process = new ProcessBuilder(command);
         if (workspace != null) process.directory(workspace.toFile());
         return process;

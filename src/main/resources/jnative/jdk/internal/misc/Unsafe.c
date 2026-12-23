@@ -620,6 +620,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_park__ZJ_V(void* this_unsafe, int32_t
     if (time < 0 || (abs && time == 0)) return;
     ParkEntry* e = park_entry_self();
     if (!e) return;
+    if (!__atomic_load_n(&e->permit, __ATOMIC_RELAXED)) __jnative_wait_prepare();
     jn_mutex_lock(&e->mutex);
     if (e->permit) {
         e->permit = 0;

@@ -10,6 +10,7 @@
 
 void* __jnative_block_begin(void);
 void  __jnative_block_end(void* token);
+void  __jnative_wait_prepare(void);
 #define JN_BLOCKING(expr) __extension__ ({ void* jn_bt__ = __jnative_block_begin(); __typeof__(expr) jn_br__ = (expr); __jnative_block_end(jn_bt__); jn_br__; })
 
 #ifdef _WIN32
