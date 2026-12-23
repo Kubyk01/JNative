@@ -3721,23 +3721,26 @@ static void jn_life_inc(void* p) {
 static uint64_t jn_stat_published;
 static __thread JnRefStack jn_publish_work;
 
-static inline void jn_publish_ref(void* v) {
-    if (v == NULL) return;
+static inline int jn_publish_mark(void* v) {
     uint32_t* word = jn_obj_rc_word(v);
     uint32_t w = *word;
-    if (!jn_is_private(w)) return;
+    if (!jn_is_private(w)) return 0;
     // The cleanup thread has not seen any of the counting so far.
     *word = (w & ~JN_RC_PRIVATE) | JN_RC_INCD;
-    jn_ref_stack_push(&jn_publish_work, v);
+    return 1;
+}
+
+static inline void jn_publish_ref(void* v) {
+    if (v != NULL && jn_publish_mark(v)) jn_ref_stack_push(&jn_publish_work, v);
 }
 
 // Hands a private object and everything only reachable through it to all threads. Has to
 // run before the reference that lets them in is stored.
 static JN_REF_SLOW void jn_publish(void* p) {
+    if (!jn_publish_mark(p)) return;
     uint64_t done = 0;
-    jn_publish_ref(p);
-    while (jn_publish_work.n != 0) {
-        void* o = jn_decode(jn_publish_work.items[--jn_publish_work.n]);
+    void* o = p;
+    for (;;) {
         JnRcInfo* info = jn_rc_info(jn_obj_class(o));
         done++;
         if (info->flags & JN_RC_HOLDS_REFS) {
@@ -3747,6 +3750,8 @@ static JN_REF_SLOW void jn_publish(void* p) {
         } else if (info->fields != NULL) {
             for (int32_t i = 1; i <= info->fields[0]; i++) jn_publish_ref(jn_ref_get((char*)o + info->fields[i]));
         }
+        if (jn_publish_work.n == 0) break;
+        o = jn_decode(jn_publish_work.items[--jn_publish_work.n]);
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     if (jn_stats_on) __atomic_add_fetch(&jn_stat_published, done, __ATOMIC_RELAXED);
@@ -5504,8 +5509,13 @@ static inline __attribute__((always_inline)) int jn_own_inc(void* value) {
 
 static inline __attribute__((always_inline)) void jn_store_acquire(void* self, void* slot, void* value) {
     if (value == self) return;
-    if (jn_owned(self) && jn_own_inc(value)) return;
-    if (jn_is_private(*jn_obj_rc_word(value))) jn_publish(value);
+    if (jn_is_private(*jn_obj_rc_word(value))) {
+        // Count the first shared edge while the object still has a single writer.
+        int local = jn_owned(self);
+        int counted = (local || !jn_birth) && jn_own_inc(value);
+        if (!local || !counted) jn_publish(value);
+        if (counted) return;
+    }
     if (__builtin_expect(jn_obj_in_heap(value) && jn_birth == NULL, 1)) {
         uint32_t* word = jn_obj_rc_word(value);
         uint32_t w = __atomic_load_n(word, __ATOMIC_RELAXED);

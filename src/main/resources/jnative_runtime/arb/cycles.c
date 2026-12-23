@@ -689,6 +689,7 @@ static size_t jn_own_process(size_t n) {
     size_t cyclic = n;
     // Owners are mostly younger than what they own, so newest first frees whole trees.
     for (size_t i = n; i-- > 0;) {
+        if (i >= 12) __builtin_prefetch(jn_decode(jn_own_list[i - 12]));
         jn_ref_t r = jn_own_list[i];
         void* p = jn_decode(r);
         uint32_t* word = jn_obj_rc_word(p);
