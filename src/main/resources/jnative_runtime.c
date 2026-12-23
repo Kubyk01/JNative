@@ -832,6 +832,10 @@ static uintptr_t jn_heap_chunk_locked(void) {
         if (jn_heap_committed + step > jn_large_lo) step = jn_large_lo - jn_heap_committed;
         if (step == 0 || !jn_extend_heap_tables(jn_heap_committed - jn_obj_lo, step)
             || !jn_vm_commit((void*)jn_heap_committed, (size_t)step)) return 0;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Let Linux use larger translations for dense heap pages without changing the sweep policy.
+        (void)madvise((void*)jn_heap_committed, (size_t)step, MADV_HUGEPAGE);
+#endif
         jn_heap_committed += step;
     }
     uintptr_t c = jn_heap_bump;
