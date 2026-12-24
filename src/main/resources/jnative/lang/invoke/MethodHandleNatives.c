@@ -128,7 +128,7 @@
 #include "jnative_runtime.h"
 
 static void mhn_put_ref(void* owner, void* slot, void* value) {
-    __jnative_rc_store_ref(slot, value, owner);
+    __jnative_ref_store(owner, slot, value);
 }
 
 /*
@@ -1249,7 +1249,7 @@ void __jnative_fn_java_lang_invoke_MethodHandleNatives_setCallSiteTargetVolatile
         return;
     }
 
-    __jnative_rc_store_ref((char*)site + JN_OFF(CallSite_target), target, site);
+    __jnative_ref_store(site, (char*)site + JN_OFF(CallSite_target), target);
 }
 
 /*

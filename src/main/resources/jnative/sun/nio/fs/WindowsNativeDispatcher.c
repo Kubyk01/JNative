@@ -89,12 +89,7 @@ static void wnd_set_long(void* obj, WndField* f, int64_t v) {
 
 static void wnd_set_obj(void* obj, WndField* f, void* v) {
     int off = wnd_field_offset(f);
-    if (obj != NULL && off >= 0) {
-        void* old = JN_FIELD_REF(obj, off);
-        __jnative_rc_inc(v);
-        JN_SET_FIELD_REF(obj, off, v);
-        __jnative_rc_dec(old);
-    }
+    if (obj != NULL && off >= 0) __jnative_ref_store(obj, (char*)obj + off, v);
 }
 
 JNATIVE_NORETURN static void wnd_throw(DWORD last_error) {

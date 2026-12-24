@@ -1,7 +1,8 @@
 #define JN_CC_OLD_MIN    524288
-#define JN_CC_FULL_EVERY 64
+#define JN_CC_FULL_EVERY 512
+#define JN_CC_FULL_FRESH ((size_t)1 << 21)
 
-enum { JN_CC_DEAD, JN_CC_BUSY, JN_CC_LIVE };
+enum { JN_CC_DEAD, JN_CC_BUSY, JN_CC_LIVE, JN_CC_EMPTY };
 
 typedef struct {
     void**  items;
@@ -21,11 +22,16 @@ typedef struct {
     uint8_t   mark;
 } JnCcNode;
 
+typedef struct {
+    jn_ref_t ref;
+    uint32_t k;
+} JnCcSlot;
+
 struct JnCcGraph {
     JnCcNode* nodes;
     size_t    n;
     size_t    cap;
-    uint32_t* index;
+    JnCcSlot* index;
     size_t    mask;
     uint32_t* edges;
     size_t    edges_n;
@@ -80,18 +86,24 @@ static void jn_cc_note(void* p, JnRcRef* r) {
     }
 }
 
-static uint32_t jn_cc_lookup(JnCcGraph* g, void* p) {
+static inline size_t jn_cc_slot_of(JnCcGraph* g, jn_ref_t ref) {
+    return (size_t)(((uint64_t)ref * 0x9e3779b97f4a7c15ULL) >> 32) & g->mask;
+}
+
+static inline uint32_t jn_cc_lookup(JnCcGraph* g, void* p) {
     if (g->index == NULL) return 0;
-    for (size_t i = (size_t)jnative_mix((uintptr_t)p) & g->mask;; i = (i + 1) & g->mask) {
-        uint32_t k = g->index[i];
-        if (k == 0 || g->nodes[k - 1].obj == p) return k;
+    jn_ref_t ref = jn_encode(p);
+    for (size_t i = jn_cc_slot_of(g, ref);; i = (i + 1) & g->mask) {
+        uint32_t k = g->index[i].k;
+        if (k == 0 || g->index[i].ref == ref) return k;
     }
 }
 
 static void jn_cc_index_put(JnCcGraph* g, uint32_t k) {
-    size_t i = (size_t)jnative_mix((uintptr_t)g->nodes[k - 1].obj) & g->mask;
-    while (g->index[i] != 0) i = (i + 1) & g->mask;
-    g->index[i] = k;
+    jn_ref_t ref = jn_encode(g->nodes[k - 1].obj);
+    size_t i = jn_cc_slot_of(g, ref);
+    while (g->index[i].k != 0) i = (i + 1) & g->mask;
+    g->index[i] = (JnCcSlot){ref, k};
 }
 
 // A small round uses a small part of a table that a large one has grown.
@@ -99,7 +111,7 @@ static void jn_cc_index_use(JnCcGraph* g, size_t slots) {
     size_t size = 8192;
     while (size < slots && size < g->cap * 2) size *= 2;
     g->mask = size - 1;
-    memset(g->index, 0, size * sizeof(uint32_t));
+    memset(g->index, 0, size * sizeof(JnCcSlot));
     for (size_t i = 0; i < g->n; i++) jn_cc_index_put(g, (uint32_t)i + 1);
 }
 
@@ -111,7 +123,7 @@ static uint32_t jn_cc_add(JnCcGraph* g, void* p, JnRcRef* r) {
         JnCcNode* nodes = (JnCcNode*)realloc(g->nodes, cap * sizeof(JnCcNode));
         if (nodes == NULL) return 0;
         g->nodes = nodes;
-        uint32_t* index = (uint32_t*)calloc(cap * 2, sizeof(uint32_t));
+        JnCcSlot* index = (JnCcSlot*)calloc(cap * 2, sizeof(JnCcSlot));
         if (index == NULL) return 0;
         free(g->index);
         g->index = index;
@@ -243,7 +255,7 @@ static size_t jn_cc_claim(JnCcGraph* g, uint32_t* weak) {
         JnCcNode* n = &g->nodes[i];
         if (n->mark != JN_CC_DEAD) continue;
         dead++;
-        if (jn_weak_known(n->obj)) {
+        if ((__atomic_load_n(&n->info->flags, __ATOMIC_ACQUIRE) & JN_RC_HAS_WEAK) && jn_weak_known(n->obj)) {
             weak[count++] = (uint32_t)i;
             need[jn_weak_bucket(n->obj) & (JN_WEAK_STRIPES - 1)] = 1;
         }
@@ -272,7 +284,7 @@ static size_t jn_cc_claim(JnCcGraph* g, uint32_t* weak) {
             n->mark = JN_CC_BUSY;
             continue;
         }
-        __atomic_store_n(n->word, (n->seen & JN_RC_CYCLIC) | JN_RC_RETIRED, __ATOMIC_SEQ_CST);
+        __atomic_store_n(n->word, (n->seen & JN_RC_CYCLIC) | JN_RC_RETIRED, __ATOMIC_RELEASE);
     }
     return stable ? dead : 0;
 }
@@ -290,29 +302,30 @@ static void jn_cc_settle(JnCcNode* n, int full) {
     if (n->root) jn_cc_list_push(w & JN_RC_OLD ? &jn_cc_old : &jn_cc_young, n->obj);
 }
 
-static void jn_cc_unlink(JnCcGraph* g, void* obj, jn_ref_t* slot) {
+static inline void jn_cc_unlink(void* obj, jn_ref_t* slot) {
     void* v = jn_ref_get(slot);
-    if (v == NULL || v == obj) return;
-    uint32_t k = jn_cc_lookup(g, v);
-    if (k != 0 && g->nodes[k - 1].mark == JN_CC_DEAD) jn_ref_put(slot, NULL);
+    if (v != NULL && v != obj && (__atomic_load_n(jn_obj_rc_word(v), __ATOMIC_RELAXED) & JN_RC_RETIRED)) jn_ref_put(slot, NULL);
 }
 
-// Unlinking only compares addresses, so other dead nodes may already be freed.
-static void jn_cc_free_node(JnCcGraph* g, JnCcNode* n) {
-    if (n->info->flags & JN_RC_REF_ARRAY) {
+// First every dead object lets go of its references, then the memory is freed: until then
+// the header of a dead target still says that it is dead.
+static void jn_cc_empty_node(JnCcNode* n) {
+    if (jn_rc_simple(n->obj, n->info)) {
+        n->mark = JN_CC_EMPTY;
+        jn_rc_drop_refs(n->obj, n->info);
+    } else if (n->info->flags & JN_RC_REF_ARRAY) {
         int32_t len = *(int32_t*)((char*)n->obj + JAVA_ARR_LENGTH_OFFSET);
         jn_ref_t* slots = jn_arr_slots(n->obj);
-        for (int32_t k = 0; k < len; k++) jn_cc_unlink(g, n->obj, &slots[k]);
+        for (int32_t k = 0; k < len; k++) jn_cc_unlink(n->obj, &slots[k]);
     } else if (!(n->info->flags & JN_RC_IS_ARRAY) && n->info->fields != NULL) {
         for (int32_t k = 1; k <= n->info->fields[0]; k++) {
             int32_t off = n->info->fields[k];
-            if (jn_cc_slot_counted(n->obj, n->info, off))
-                jn_cc_unlink(g, n->obj, (jn_ref_t*)((char*)n->obj + off));
+            if (jn_cc_slot_counted(n->obj, n->info, off)) jn_cc_unlink(n->obj, (jn_ref_t*)((char*)n->obj + off));
         }
     }
-    jn_rc_release_known(n->obj, n->info);
 }
 
+static int        jn_cc_shared_empty;
 static size_t     jn_cc_shared_next;
 
 static int jn_cc_share_open(void) {
@@ -320,19 +333,32 @@ static int jn_cc_share_open(void) {
 }
 
 static void jn_cc_free_share(JnCcGraph* g) {
+    int empty = jn_cc_shared_empty;
+    // The root snapshot of this round is still valid, so what only dead objects referred to
+    // is freed at once instead of waiting for the next round.
+    jn_recon_active = 1;
     for (;;) {
         size_t i = __atomic_fetch_add(&jn_cc_shared_next, JN_RECON_CHUNK, __ATOMIC_RELAXED);
-        if (i >= g->n) return;
+        if (i >= g->n) break;
         size_t end = g->n - i > JN_RECON_CHUNK ? i + JN_RECON_CHUNK : g->n;
         for (; i < end; i++) {
             if (i + 8 < end) JN_PREFETCHW(g->nodes[i + 8].obj);
-            if (g->nodes[i].mark == JN_CC_DEAD) jn_cc_free_node(g, &g->nodes[i]);
+            JnCcNode* n = &g->nodes[i];
+            if (empty) {
+                if (n->mark == JN_CC_DEAD) jn_cc_empty_node(n);
+            } else if (n->mark == JN_CC_EMPTY) {
+                jn_rc_free_simple(n->obj, n->info);
+            } else if (n->mark == JN_CC_DEAD) {
+                jn_rc_release_known(n->obj, n->info);
+            }
         }
     }
+    jn_recon_active = 0;
 }
 
-static void jn_cc_free_dead(JnCcGraph* g, size_t dead) {
+static void jn_cc_share_pass(JnCcGraph* g, size_t dead, int empty) {
     jn_mutex_lock(&jn_hold_list_lock);
+    jn_cc_shared_empty = empty;
     __atomic_store_n(&jn_cc_shared_next, 0, __ATOMIC_RELAXED);
     jn_cc_shared = g;
 #if defined(__linux__) || defined(_WIN32)
@@ -351,6 +377,11 @@ static void jn_cc_free_dead(JnCcGraph* g, size_t dead) {
         jn_mutex_lock(&jn_hold_list_lock);
     }
     jn_mutex_unlock(&jn_hold_list_lock);
+}
+
+static void jn_cc_free_dead(JnCcGraph* g, size_t dead) {
+    jn_cc_share_pass(g, dead, 1);
+    jn_cc_share_pass(g, dead, 0);
 }
 
 static void jn_cc_admit(void* p, JnCcList* roots, int full) {
@@ -381,7 +412,7 @@ static void jn_cc_prefetch(JnCcGraph* g, size_t i) {
         void* v = jn_ref_get_acq((char*)n->obj + n->info->fields[k]);
         if (v == NULL) continue;
         __builtin_prefetch(v);
-        __builtin_prefetch(&g->index[(size_t)jnative_mix((uintptr_t)v) & g->mask]);
+        __builtin_prefetch(&g->index[jn_cc_slot_of(g, jn_encode(v))]);
     }
 }
 
@@ -416,7 +447,11 @@ static void jn_cc_round(void) {
     memset(&jn_cc_young, 0, sizeof(jn_cc_young));
     jn_mutex_unlock(&jn_cc_lock);
 
-    if (++jn_cc_round_no % JN_CC_FULL_EVERY == 0 || jn_cc_old.n >= jn_cc_old_limit) {
+    // A full round follows the amount of work, not the number of rounds: those can be small.
+    static size_t since_full;
+    since_full += fresh.n;
+    if (++jn_cc_round_no % JN_CC_FULL_EVERY == 0 || since_full >= JN_CC_FULL_FRESH || jn_cc_old.n >= jn_cc_old_limit) {
+        since_full = 0;
         if (jn_cc_full < 2) jn_cc_full = 2;
     }
     // Kept between rounds: fresh buffers cost a page fault per page.
@@ -455,7 +490,7 @@ static void jn_cc_round(void) {
     uint32_t* work = NULL;
     size_t dead = 0;
     if (roots.n != 0) {
-        if (g.index != NULL) jn_cc_index_use(&g, roots.n * 4);
+        if (g.index != NULL) jn_cc_index_use(&g, roots.n * 2);
         if (jn_cc_build(&g, &roots)) work = (uint32_t*)malloc(g.n * sizeof(uint32_t));
         if (work != NULL) {
             jn_cc_spread(&g, work, JN_CC_LIVE);
@@ -484,20 +519,27 @@ static void jn_cc_round(void) {
     free(roots.items);
 }
 
-static uint64_t jn_stat_own_passes, jn_stat_own_freed, jn_stat_own_cyclic, jn_stat_own_held;
+static uint64_t jn_stat_own_passes, jn_stat_own_freed, jn_stat_own_aged, jn_stat_own_held;
 static __thread JnRefStack jn_own_roots;
 static __thread JnRefStack jn_own_dying;
 static __thread jn_ref_t*  jn_own_held_set;
 static __thread size_t     jn_own_held_cap;
 static __thread unsigned   jn_own_held_shift;
-static __thread size_t     jn_own_dead;
-static __thread size_t     jn_own_kept;
+static __thread JnRefStack jn_own_work;
 
 static void jn_own_root(uintptr_t a) {
     uintptr_t cell = jn_cell_of(a);
     if (cell == 0) return;
     if (jn_chunk_cls[(cell - jn_obj_lo) / JN_HEAP_CHUNK] == JN_CHUNK_LARGE) cell += JN_LARGE_HDR;
     jn_ref_stack_push(&jn_own_roots, (void*)cell);
+}
+
+static void jn_own_word(void* ctx, uintptr_t word) {
+    (void)ctx;
+    if (word == 0) return;
+    jn_own_root(word);
+    jn_own_root((word & 0xffffffffu) << 4);
+    jn_own_root((word >> 32) << 4);
 }
 
 static void jn_own_root_slot(void* ctx, void* p) {
@@ -512,12 +554,9 @@ static JN_SCAN_FN size_t jn_own_scan(JnHoldThread* t) {
     uintptr_t from = jn_stack_pointer();
     jn_own_roots.n = 0;
     for (uintptr_t a = from; a < t->stack_to; a += sizeof(uintptr_t)) {
-        uintptr_t word = *(volatile uintptr_t*)a;
-        if (word == 0) continue;
-        jn_own_root(word);
-        jn_own_root((word & 0xffffffffu) << 4);
-        jn_own_root((word >> 32) << 4);
+        jn_own_word(NULL, *(volatile uintptr_t*)a);
     }
+    jn_frame_words(t, jn_own_word, NULL);
     jn_roots_each(t, jn_own_root_slot, NULL);
     unsigned bits = 8;
     while (((size_t)1 << bits) < 4 * jn_own_roots.n) bits++;
@@ -543,169 +582,106 @@ static inline int jn_own_held(void* p) {
     }
 }
 
-static void jn_own_keep(void* p) {
-    jn_own_append(p);
-    jn_own_kept++;
-}
+// Bits of a private object during and between passes: reachable, reachable straight from
+// this thread's roots, and survived a pass.
+#define JN_OWN_MARKED JN_RC_SEEN
+#define JN_OWN_ROOTED JN_RC_TOUCHED
+#define JN_OWN_AGED   JN_RC_INCD
 
-static void jn_own_drop(void* v) {
+static inline void jn_own_mark(void* ctx, void* v) {
+    (void)ctx;
+    if (!jn_obj_in_heap(v)) return;
     uint32_t* word = jn_obj_rc_word(v);
     uint32_t w = *word;
-    if (!jn_is_private(w)) {
-        if (!jn_release_fast(NULL, v)) jn_rc_dec_now(v);
-        return;
-    }
-    if (w & JN_RC_COUNT) w--;
-    // A listed object is settled when its own entry comes up.
-    if (!(w & (JN_RC_COUNT | JN_RC_ZCT))) {
-        if (jn_own_held(v)) {
-            w |= JN_RC_ZCT;
-            jn_own_keep(v);
-        } else jn_ref_stack_push(&jn_own_dying, v);
-    }
-    *word = w;
+    if ((w & (JN_RC_STACK | JN_OWN_MARKED)) != JN_RC_PRIVATE) return;
+    if (jn_chunk_cls[((uintptr_t)v - jn_obj_lo) / JN_HEAP_CHUNK] == JN_CHUNK_ARENA) return;
+    *word = w | JN_OWN_MARKED;
+    jn_ref_stack_push(&jn_own_work, v);
 }
 
-static void jn_own_release_slots(void* p, JnRcInfo* info) {
+// Storage and weak slots of a dead object. No dead cell is reused before all of them are done.
+static __attribute__((noinline)) void jn_own_finish(void* p, JnRcInfo* info) {
     if (info->flags & JN_RC_IS_ARRAY) {
         jnative_release_retired(p);
-        if (!(info->flags & JN_RC_REF_ARRAY)) return;
-        int32_t len = *(int32_t*)((char*)p + JAVA_ARR_LENGTH_OFFSET);
-        jn_ref_t* slots = jn_arr_slots(p);
-        for (int32_t i = 0; i < len; i++) {
-            void* v = jn_decode(slots[i]);
-            if (v != NULL && v != p) jn_own_drop(v);
-        }
         return;
     }
-    if (__atomic_load_n(&info->flags, __ATOMIC_RELAXED) & JN_RC_NO_STORAGE) jnative_release_retired(p);
-    else jnative_release_storage(p);
+    jnative_release_storage(p);
     if (info->flags & JN_RC_REFERENCE) __jnative_weak_forget(p);
     for (int32_t i = 1; info->weak != NULL && i <= info->weak[0]; i++)
         __jnative_weak_store_ref((char*)p + info->weak[i], NULL);
-    for (int32_t i = 1; info->fields != NULL && i <= info->fields[0]; i++) {
-        void* v = jn_ref_get((char*)p + info->fields[i]);
-        if (v != NULL && v != p) jn_own_drop(v);
-    }
 }
 
-// Nothing refers to the object any more. Private objects have no weak references either:
-// registering one publishes the referent.
-static void jn_own_destroy(void* p) {
-    for (;;) {
-        unsigned cls = jn_chunk_cls[((uintptr_t)p - jn_obj_lo) / JN_HEAP_CHUNK];
-        if (__builtin_expect(cls == JN_CHUNK_LARGE, 0)) {
-            // Returning its pages is a system call, so the cleanup thread does it.
-            *jn_obj_rc_word(p) |= JN_RC_ZCT;
-            jn_publish(p);
-            jn_zct_append(p);
-        } else {
-            JnRcInfo* info = jn_rc_info(jn_obj_class(p));
-            if (jn_classes) jn_class_event(p, JN_DESTROY);
-            if (jn_stats_on) jn_stats_destroyed(p);
-            jn_own_release_slots(p, info);
-            jn_own_dead++;
-            if (JN_ASAN || __builtin_expect(jn_diag, 0)) jn_obj_free_slow(p);
-            else jn_obj_push_local(p, cls - 1);
-        }
-        if (jn_own_dying.n == 0) return;
-        p = jn_decode(jn_own_dying.items[--jn_own_dying.n]);
-    }
+// Returning the pages of a large object is a system call, so the cleanup thread does it.
+static __attribute__((noinline)) void jn_own_free_large(void* p) {
+    JnRcInfo* info = jn_rc_info(jn_obj_class(p));
+    if (info->flags & JN_RC_HOLDS_REFS)
+        memset(jn_arr_slots(p), 0, (size_t)*(int32_t*)((char*)p + JAVA_ARR_LENGTH_OFFSET) * sizeof(jn_ref_t));
+    else for (int32_t i = 1; info->fields != NULL && i <= info->fields[0]; i++) jn_ref_put((char*)p + info->fields[i], NULL);
+    jn_publish(p);
+    jn_zct_append(p);
 }
 
-enum { JN_OWN_SUBTRACT, JN_OWN_REVIVE, JN_OWN_CUT };
-
-static inline __attribute__((always_inline)) void jn_own_edge(void* from, jn_ref_t* slot, int op) {
-    void* v = jn_decode(*slot);
-    if (v == NULL || v == from) return;
-    uint32_t* word = jn_obj_rc_word(v);
-    uint32_t w = *word;
-    if ((w & (JN_RC_STACK | JN_RC_CYCLIC)) != (JN_RC_PRIVATE | JN_RC_CYCLIC)) return;
-    if (op == JN_OWN_SUBTRACT) *word = w - 1;
-    else if (op == JN_OWN_CUT) *slot = 0;
-    else {
-        if (!(w & JN_RC_SEEN)) jn_ref_stack_push(&jn_own_dying, v);
-        *word = (w + 1) | JN_RC_SEEN;
-    }
-}
-
-static inline __attribute__((always_inline)) void jn_own_edges(void* from, int op) {
-    JnRcInfo* info = jn_rc_info(jn_obj_class(from));
-    if (info->flags & JN_RC_IS_ARRAY) {
-        int32_t len = info->flags & JN_RC_REF_ARRAY ? *(int32_t*)((char*)from + JAVA_ARR_LENGTH_OFFSET) : 0;
-        jn_ref_t* slots = jn_arr_slots(from);
-        for (int32_t i = 0; i < len; i++) jn_own_edge(from, &slots[i], op);
-    } else for (int32_t i = 1; info->edges != NULL && i <= info->edges[0]; i++)
-        jn_own_edge(from, (jn_ref_t*)((char*)from + info->edges[i]), op);
-}
-
-// Trial deletion on the entries [first, last): every private object that can be part of a
-// cycle and has a count. What is still counted without the references inside the group, or
-// is held, revives everything it reaches. The rest is garbage.
-static void jn_own_cycles(size_t first, size_t last) {
-    for (size_t i = first; i < last; i++) jn_own_edges(jn_decode(jn_own_list[i]), JN_OWN_SUBTRACT);
-    for (size_t i = first; i < last; i++) {
-        void* p = jn_decode(jn_own_list[i]);
-        uint32_t* word = jn_obj_rc_word(p);
-        if ((*word & JN_RC_SEEN) || (!(*word & JN_RC_COUNT) && !jn_own_held(p))) continue;
-        *word |= JN_RC_SEEN;
-        for (;;) {
-            jn_own_edges(p, JN_OWN_REVIVE);
-            if (jn_own_dying.n == 0) break;
-            p = jn_decode(jn_own_dying.items[--jn_own_dying.n]);
-        }
-    }
-    // The references between dead objects are gone from the counts already. Cut them all
-    // before the first object is freed.
-    for (size_t i = first; i < last; i++) {
-        void* p = jn_decode(jn_own_list[i]);
-        if (!(*jn_obj_rc_word(p) & JN_RC_SEEN)) jn_own_edges(p, JN_OWN_CUT);
-    }
-    size_t live = first;
-    for (size_t i = first; i < last; i++) {
+// Private objects have no weak references: registering one publishes the referent.
+static size_t jn_own_sweep(size_t n) {
+    size_t live = 0, dead = 0;
+    int retired = __atomic_load_n(&jnative_death_live, __ATOMIC_ACQUIRE) != 0;
+    jn_ref_list_fit(&jn_own_dying.items, &jn_own_dying.cap, n);
+    for (size_t i = 0; i < n; i++) {
         jn_ref_t r = jn_own_list[i];
         void* p = jn_decode(r);
-        if (*jn_obj_rc_word(p) & JN_RC_SEEN) jn_own_list[live++] = r;
-        else jn_own_destroy(p);
-    }
-    for (size_t i = first; i < live; i++) *jn_obj_rc_word(jn_decode(jn_own_list[i])) &= ~JN_RC_SEEN;
-    // Looking at the same live group in every pass would not be linear. It gets one look here,
-    // then the cycle collector takes over.
-    for (size_t i = first; i < live; i++) {
-        void* p = jn_decode(jn_own_list[i]);
         uint32_t w = *jn_obj_rc_word(p);
-        if (jn_is_private(w) && !(w & JN_RC_COUNT)) {
-            if (jn_own_held(p)) jn_own_keep(p);
-            else jn_own_destroy(p);
+        if (!jn_is_private(w)) {
+            jn_zct_append(p);
             continue;
         }
-        if (jn_is_private(w)) jn_publish(p);
-        jn_zct_append(p);
+        if (w & JN_OWN_MARKED) {
+            jn_own_list[live++] = r;
+            continue;
+        }
+        JnRcInfo* info = jn_rc_info(jn_obj_class(p));
+        int32_t flags = __atomic_load_n(&info->flags, __ATOMIC_RELAXED);
+        if (__builtin_expect(retired || !(flags & (JN_RC_IS_ARRAY | JN_RC_NO_STORAGE)) || (flags & JN_RC_REFERENCE)
+                || info->weak != NULL, 0)) jn_own_finish(p, info);
+        jn_own_dying.items[dead++] = r;
     }
+    for (size_t i = 0; i < dead; i++) {
+        void* p = jn_decode(jn_own_dying.items[i]);
+        unsigned cls = jn_chunk_cls[((uintptr_t)p - jn_obj_lo) / JN_HEAP_CHUNK];
+        if (__builtin_expect(cls == JN_CHUNK_LARGE, 0)) {
+            jn_own_free_large(p);
+            continue;
+        }
+        if (__builtin_expect(jn_diag || jn_stats_on, 0)) {
+            if (jn_classes) jn_class_event(p, JN_DESTROY);
+            if (jn_stats_on) jn_stats_destroyed(p);
+        }
+        if (JN_ASAN || __builtin_expect(jn_diag, 0)) jn_obj_free_slow(p);
+        else jn_obj_push_local(p, cls - 1);
+    }
+    if (jn_stats_on) __atomic_add_fetch(&jn_stat_own_freed, dead, __ATOMIC_RELAXED);
+    return live;
 }
 
-// One look at every entry. Returns how many are left, at the start of the list.
-static size_t jn_own_process(size_t n) {
-    size_t cyclic = n;
-    // Owners are mostly younger than what they own, so newest first frees whole trees.
-    for (size_t i = n; i-- > 0;) {
-        if (i >= 12) __builtin_prefetch(jn_decode(jn_own_list[i - 12]));
+// What outlives two passes without being in use right now is counted from then on, or
+// every pass would trace it again.
+static size_t jn_own_promote(size_t live) {
+    size_t kept = 0, aged = 0;
+    for (size_t i = 0; i < live; i++) {
         jn_ref_t r = jn_own_list[i];
         void* p = jn_decode(r);
         uint32_t* word = jn_obj_rc_word(p);
         uint32_t w = *word;
-        if (!jn_is_private(w)) jn_zct_append(p);
-        else if (!(w & JN_RC_COUNT)) {
-            if (jn_own_held(p)) jn_own_keep(p);
-            else jn_own_destroy(p);
-        } else if ((w & JN_RC_CYCLIC) && jn_arb_info_tracked(jn_rc_info(jn_obj_class(p)))) jn_own_list[--cyclic] = r;
-        else *word = w & ~(JN_RC_ZCT | JN_RC_CYCLIC);
+        if (jn_is_private(w) && (w & (JN_OWN_AGED | JN_OWN_ROOTED)) != JN_OWN_AGED) {
+            *word = (w & ~(JN_OWN_MARKED | JN_OWN_ROOTED)) | JN_OWN_AGED;
+            jn_own_list[kept++] = r;
+            continue;
+        }
+        jn_publish(p);
+        jn_zct_append(p);
+        aged++;
     }
-    if (cyclic < n) jn_own_cycles(cyclic, n);
-    if (jn_stats_on) __atomic_add_fetch(&jn_stat_own_cyclic, n - cyclic, __ATOMIC_RELAXED);
-    size_t rest = (size_t)(jn_own_top - jn_own_list) - n;
-    memmove(jn_own_list, jn_own_list + n, rest * sizeof(jn_ref_t));
-    return rest;
+    if (jn_stats_on) __atomic_add_fetch(&jn_stat_own_aged, aged, __ATOMIC_RELAXED);
+    return kept;
 }
 
 // Frees the private objects this thread cannot reach any more. Runs only where the thread
@@ -719,21 +695,26 @@ static __attribute__((noinline)) void jn_own_collect(JnHoldThread* t) {
         return;
     }
     jn_own_busy = 1;
-    jn_own_dead = 0;
     size_t words = jn_own_scan(t);
-    for (;;) {
-        jn_own_kept = 0;
-        n = jn_own_process(n);
-        jn_own_limit = JN_OWN_LIMIT + 2 * n + words / 4;
-        jn_own_aim(n);
-        // Generated cleanup code can list objects that are dead already.
-        if (n == jn_own_kept) break;
+    for (size_t i = 0; i < n; i++) {
+        if (i + 12 < n) __builtin_prefetch(jn_decode(jn_own_list[i + 12]), 1);
+        void* p = jn_decode(jn_own_list[i]);
+        if (!jn_own_held(p) || !jn_is_private(*jn_obj_rc_word(p))) continue;
+        jn_own_mark(NULL, p);
+        *jn_obj_rc_word(p) |= JN_OWN_ROOTED;
+        while (jn_own_work.n != 0) jn_each_ref(jn_decode(jn_own_work.items[--jn_own_work.n]), jn_own_mark, NULL);
     }
+    size_t kept = jn_own_promote(jn_own_sweep(n));
+    // Cleanup code can create objects.
+    size_t rest = (size_t)(jn_own_top - jn_own_list) - n;
+    memmove(jn_own_list + kept, jn_own_list + n, rest * sizeof(jn_ref_t));
+    kept += rest;
+    jn_own_limit = JN_OWN_LIMIT + 2 * kept + words / 4;
+    jn_own_aim(kept);
     jn_own_busy = 0;
     if (jn_stats_on) {
         __atomic_add_fetch(&jn_stat_own_passes, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&jn_stat_own_freed, jn_own_dead, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&jn_stat_own_held, n, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&jn_stat_own_held, kept, __ATOMIC_RELAXED);
     }
 }
 
@@ -753,11 +734,13 @@ static void jn_own_thread_exit(void) {
     free(jn_own_list);
     free(jn_own_roots.items);
     free(jn_own_dying.items);
+    free(jn_own_work.items);
     free(jn_own_held_set);
     free(jn_publish_work.items);
     jn_own_list = jn_own_top = jn_own_end = jn_own_held_set = NULL;
     jn_own_cap = jn_own_held_cap = 0;
     memset(&jn_own_roots, 0, sizeof(jn_own_roots));
     memset(&jn_own_dying, 0, sizeof(jn_own_dying));
+    memset(&jn_own_work, 0, sizeof(jn_own_work));
     memset(&jn_publish_work, 0, sizeof(jn_publish_work));
 }

@@ -498,11 +498,7 @@ int32_t __jnative_fn_sun_nio_ch_Net_accept__Ljava_io_FileDescriptor_Ljava_io_Fil
     net_set_fdval(new_fdo, (int32_t)(intptr_t)new_s);
 
     if (isaa_array != NULL) {
-        void* old_isa = jn_arr_get(isaa_array, 0);
-        void* new_isa = net_make_socket_address(&ss);
-        __jnative_rc_inc(new_isa);
-        jn_arr_put(isaa_array, 0, new_isa);
-        __jnative_rc_dec(old_isa);
+        __jnative_ref_store(isaa_array, jn_arr_slots(isaa_array), net_make_socket_address(&ss));
     }
     return 1;
 }
@@ -666,11 +662,7 @@ int32_t __jnative_fn_sun_nio_ch_Net_recvFrom__Ljava_io_FileDescriptor_JILjava_ne
 #endif
 
     if (isaa_array != NULL) {
-        void* old_isa = jn_arr_get(isaa_array, 0);
-        void* new_isa = net_make_socket_address(&ss);
-        __jnative_rc_inc(new_isa);
-        jn_arr_put(isaa_array, 0, new_isa);
-        __jnative_rc_dec(old_isa);
+        __jnative_ref_store(isaa_array, jn_arr_slots(isaa_array), net_make_socket_address(&ss));
     }
     return (int32_t)n;
 }

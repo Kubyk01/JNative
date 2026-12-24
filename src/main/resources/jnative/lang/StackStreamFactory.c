@@ -232,15 +232,11 @@ static void ssf_fill_member_name_jdk21(void* sfi, const SsfFrame* frame) {
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_NAME_OFFSET)) {
         void* v = ssf_string(frame->name);
-        __jnative_rc_inc(v);
-        void* old = jn_ref_xchg((char*)mn + JNATIVE_MEMBERNAME_NAME_OFFSET, v);
-        __jnative_rc_dec(old);
+        __jnative_ref_store(mn, (char*)mn + JNATIVE_MEMBERNAME_NAME_OFFSET, v);
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_TYPE_OFFSET)) {
         void* v = ssf_string(frame->descriptor);
-        __jnative_rc_inc(v);
-        void* old = jn_ref_xchg((char*)mn + JNATIVE_MEMBERNAME_TYPE_OFFSET, v);
-        __jnative_rc_dec(old);
+        __jnative_ref_store(mn, (char*)mn + JNATIVE_MEMBERNAME_TYPE_OFFSET, v);
     }
     if (ssf_offset_ok(&JNATIVE_MEMBERNAME_FLAGS_OFFSET)) {
         *(int32_t*)((char*)mn + JNATIVE_MEMBERNAME_FLAGS_OFFSET) = flags;
@@ -252,8 +248,7 @@ static void ssf_fill_member_name_jdk21(void* sfi, const SsfFrame* frame) {
 
 static void ssf_fill_frame_info(void* cfi, const SsfFrame* frame, int class_only) {
     void* holder = class_only ? (void*)frame->cls : ssf_new_resolved_method_name(frame);
-    __jnative_rc_inc(holder);
-    __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET, holder));
+    __jnative_ref_store(cfi, (char*)cfi + JNATIVE_CFI_CLASS_OR_MEMBER_NAME_OFFSET, holder);
     if (ssf_offset_ok(&JNATIVE_CFI_FLAGS_OFFSET)) {
         int32_t* flags = (int32_t*)((char*)cfi + JNATIVE_CFI_FLAGS_OFFSET);
 
@@ -262,10 +257,10 @@ static void ssf_fill_frame_info(void* cfi, const SsfFrame* frame, int class_only
     if (!class_only) {
 
         if (ssf_offset_ok(&JNATIVE_SFI_NAME_OFFSET)) {
-            __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_SFI_NAME_OFFSET, NULL));
+            __jnative_ref_store(cfi, (char*)cfi + JNATIVE_SFI_NAME_OFFSET, NULL);
         }
         if (ssf_offset_ok(&JNATIVE_SFI_TYPE_OFFSET)) {
-            __jnative_rc_dec(jn_ref_xchg((char*)cfi + JNATIVE_SFI_TYPE_OFFSET, NULL));
+            __jnative_ref_store(cfi, (char*)cfi + JNATIVE_SFI_TYPE_OFFSET, NULL);
         }
         if (ssf_offset_ok(&JNATIVE_SFI_BCI_OFFSET)) {
             *(int32_t*)((char*)cfi + JNATIVE_SFI_BCI_OFFSET) = 0;
@@ -407,13 +402,11 @@ int jnative_stack_frame_expand(void* sfi) {
     if (m == NULL) return 0;
     if (JN_FIELD_REF(sfi, JNATIVE_SFI_NAME_OFFSET) == NULL) {
         void* name = ssf_string(m->name);
-        __jnative_rc_inc(name);
-        JN_SET_FIELD_REF(sfi, JNATIVE_SFI_NAME_OFFSET, name);
+        __jnative_ref_store(sfi, (char*)sfi + JNATIVE_SFI_NAME_OFFSET, name);
     }
     if (JN_FIELD_REF(sfi, JNATIVE_SFI_TYPE_OFFSET) == NULL) {
         void* type = ssf_string(m->descriptor);
-        __jnative_rc_inc(type);
-        JN_SET_FIELD_REF(sfi, JNATIVE_SFI_TYPE_OFFSET, type);
+        __jnative_ref_store(sfi, (char*)sfi + JNATIVE_SFI_TYPE_OFFSET, type);
     }
     return 1;
 }

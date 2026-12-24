@@ -232,10 +232,7 @@ void __jnative_override_java_time_zone_TzdbZoneRulesProvider_load(
     if (list_cls != NULL) {
         void* list = jnative_alloc_object(list_cls);
         if (list != NULL) {
-            void* old_list = JN_FIELD_REF(self, JN_OFF(TzdbZoneRulesProvider_regionIds));
-            __jnative_rc_inc(list);
-            JN_SET_FIELD_REF(self, JN_OFF(TzdbZoneRulesProvider_regionIds), list);
-            __jnative_rc_dec(old_list);
+            __jnative_ref_store(self, (char*)self + JN_OFF(TzdbZoneRulesProvider_regionIds), list);
         }
     }
 
@@ -249,11 +246,7 @@ void __jnative_override_java_time_zone_TzdbZoneRulesProvider_load(
      * matters because the JDK's exception-message helpers call
      * String concatenation on it without a null guard.
      */
-    void* old_version = JN_FIELD_REF(self, JN_OFF(TzdbZoneRulesProvider_versionId));
-    void* version = jnative_string("unknown");
-    __jnative_rc_inc(version);
-    JN_SET_FIELD_REF(self, JN_OFF(TzdbZoneRulesProvider_versionId), version);
-    __jnative_rc_dec(old_version);
+    __jnative_ref_store(self, (char*)self + JN_OFF(TzdbZoneRulesProvider_versionId), jnative_string("unknown"));
 
     /*
      * regionToRules: NOT touched.

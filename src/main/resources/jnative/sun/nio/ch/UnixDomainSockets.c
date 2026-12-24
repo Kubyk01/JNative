@@ -190,11 +190,7 @@ int32_t __jnative_fn_sun_nio_ch_UnixDomainSockets_accept0__Ljava_io_FileDescript
 #endif
     *(int32_t*)((char*)newfdo + FD_OFFSET) = (int32_t)(intptr_t)s;
     if (array != NULL && jnative_array_length(array) > 0) {
-        void* old_addr = jn_arr_get(array, 0);
-        void* new_addr = uds_address_bytes(&sa, sa_len);
-        __jnative_rc_inc(new_addr);
-        jn_arr_put(array, 0, new_addr);
-        __jnative_rc_dec(old_addr);
+        __jnative_ref_store(array, jn_arr_slots(array), uds_address_bytes(&sa, sa_len));
     }
     return 1;
 }

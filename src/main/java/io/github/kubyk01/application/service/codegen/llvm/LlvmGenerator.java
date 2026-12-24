@@ -9,6 +9,7 @@ import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldReference;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
+import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.ir.Function;
@@ -2497,6 +2498,10 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Instruction newInst = builder.addInstruction(
             Opcode.NEW,
             new Constant(Type.reference(implOwner), implOwner));
+        // Reference counting was planned before this function existed.
+        newInst.setRcHold(0);
+        RefCountPlan plan = module.getRefCountPlan();
+        newInst.setRcCyclic(plan != null && plan.getCyclicClasses().contains(implOwner));
         Value obj = newInst.getResult();
 
         // Invoke <init> on the freshly allocated object. Operand layout
