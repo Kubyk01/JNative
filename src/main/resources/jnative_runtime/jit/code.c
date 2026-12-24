@@ -1,0 +1,689 @@
+/* Replacing the code of running functions: symbols of the image, the code arena, a loader for
+ * relocatable objects and the jump at a function's entry. Used by the JIT and by hot reload. */
+
+#include <elf.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+/* ---------------------------------------------------------------- symbols of the running image */
+
+static const char*      jn_exe;
+static size_t           jn_exe_size;
+static const Elf64_Sym* jn_syms;
+static const char*      jn_sym_names;
+static uint32_t         jn_sym_count;
+static uint32_t*        jn_sym_index;      /* open addressing by name, symbol number + 1 */
+static uint32_t         jn_sym_mask;
+static uint32_t*        jn_sym_files;      /* FILE symbols: each starts the local symbols of one unit */
+static uint32_t         jn_sym_file_count;
+static uint32_t*        jn_sym_functions;  /* by address */
+static uint32_t         jn_sym_function_count;
+static uint32_t*        jn_sym_classes;    /* vtable_* */
+static uint32_t         jn_sym_class_count;
+static int64_t          jn_tls_end;
+static char             jn_build_id[41];
+
+static uint64_t jn_name_hash(const char* name, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)name[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* ThinLTO appends ".llvm.<hash>" to a static name that other units refer to, the linker "@<version>"
+ * to a variable of a shared library that it copied into the program. */
+static size_t jn_name_length(const char* name) {
+    const char* suffix = strstr(name, ".llvm.");
+    if (suffix == NULL) suffix = strchr(name, '@');
+    return suffix != NULL && suffix != name ? (size_t)(suffix - name) : strlen(name);
+}
+
+static const char* jn_sym_name(uint32_t i) { return jn_sym_names + jn_syms[i].st_name; }
+
+static int jn_compare_functions(const void* a, const void* b) {
+    const Elf64_Sym* x = &jn_syms[*(const uint32_t*)a];
+    const Elf64_Sym* y = &jn_syms[*(const uint32_t*)b];
+    if (x->st_value != y->st_value) return x->st_value < y->st_value ? -1 : 1;
+    /* An exported name wins over a local alias of the same address. */
+    return (int)ELF64_ST_BIND(y->st_info) - (int)ELF64_ST_BIND(x->st_info);
+}
+
+static int jn_symbols_map(void) {
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof(Elf64_Ehdr)) {
+        void* map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            jn_exe = map;
+            jn_exe_size = (size_t)st.st_size;
+        }
+    }
+    close(fd);
+    if (jn_exe == NULL) return 0;
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)jn_exe;
+    if (eh->e_type != ET_EXEC || eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > jn_exe_size) return 0;
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(jn_exe + eh->e_phoff);
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_TLS) continue;
+        uint64_t align = ph[i].p_align ? ph[i].p_align : 1;
+        jn_tls_end = (int64_t)((ph[i].p_memsz + align - 1) / align * align);
+    }
+    const Elf64_Shdr* sh = (const Elf64_Shdr*)(jn_exe + eh->e_shoff);
+    for (int i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type == SHT_SYMTAB) {
+            jn_syms = (const Elf64_Sym*)(jn_exe + sh[i].sh_offset);
+            jn_sym_count = (uint32_t)(sh[i].sh_size / sizeof(Elf64_Sym));
+            jn_sym_names = jn_exe + sh[sh[i].sh_link].sh_offset;
+        } else if (sh[i].sh_type == SHT_NOTE) {
+            const Elf64_Nhdr* note = (const Elf64_Nhdr*)(jn_exe + sh[i].sh_offset);
+            if (note->n_type != NT_GNU_BUILD_ID || note->n_descsz > 20 || note->n_namesz != 4) continue;
+            const unsigned char* id = (const unsigned char*)(note + 1) + 4;
+            for (uint32_t k = 0; k < note->n_descsz; k++) snprintf(jn_build_id + 2 * k, 3, "%02x", id[k]);
+        }
+    }
+    return jn_syms != NULL;
+}
+
+static int jn_symbols_load(void) {
+    if (!jn_symbols_map()) return 0;
+    uint32_t functions = 0, files = 0, classes = 0, cap = 1024;
+    while (cap < jn_sym_count + jn_sym_count / 2) cap *= 2;
+    for (uint32_t i = 1; i < jn_sym_count; i++) {
+        int type = ELF64_ST_TYPE(jn_syms[i].st_info);
+        functions += type == STT_FUNC && jn_syms[i].st_shndx != SHN_UNDEF;
+        files += type == STT_FILE;
+        classes += type == STT_OBJECT && strncmp(jn_sym_name(i), "vtable_", 7) == 0;
+    }
+    jn_sym_index = calloc(cap, sizeof(uint32_t));
+    jn_sym_functions = malloc((functions + 1) * sizeof(uint32_t));
+    jn_sym_files = malloc((files + 1) * sizeof(uint32_t));
+    jn_sym_classes = malloc((classes + 1) * sizeof(uint32_t));
+    if (!jn_sym_index || !jn_sym_functions || !jn_sym_files || !jn_sym_classes) return 0;
+    jn_sym_mask = cap - 1;
+    for (uint32_t i = 1; i < jn_sym_count; i++) {
+        const char* name = jn_sym_name(i);
+        int type = ELF64_ST_TYPE(jn_syms[i].st_info);
+        if (type == STT_FILE) {
+            jn_sym_files[jn_sym_file_count++] = i;
+            continue;
+        }
+        if (jn_syms[i].st_shndx == SHN_UNDEF || name[0] == '\0') continue;
+        if (type == STT_FUNC) jn_sym_functions[jn_sym_function_count++] = i;
+        if (type == STT_OBJECT && strncmp(name, "vtable_", 7) == 0 && strncmp(name, "vtable_methods_", 15) != 0) {
+            jn_sym_classes[jn_sym_class_count++] = i;
+        }
+        uint32_t slot = (uint32_t)jn_name_hash(name, jn_name_length(name)) & jn_sym_mask;
+        while (jn_sym_index[slot] != 0) slot = (slot + 1) & jn_sym_mask;
+        jn_sym_index[slot] = i + 1;
+    }
+    qsort(jn_sym_functions, jn_sym_function_count, sizeof(uint32_t), jn_compare_functions);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < jn_sym_function_count; i++) {
+        if (n > 0 && jn_syms[jn_sym_functions[n - 1]].st_value == jn_syms[jn_sym_functions[i]].st_value) continue;
+        jn_sym_functions[n++] = jn_sym_functions[i];
+    }
+    jn_sym_function_count = n;
+    return 1;
+}
+
+static const char* jn_sym_file(uint32_t symbol) {
+    uint32_t lo = 0, hi = jn_sym_file_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (jn_sym_files[mid] < symbol) lo = mid + 1; else hi = mid;
+    }
+    return lo == 0 ? "" : jn_sym_name(jn_sym_files[lo - 1]);
+}
+
+/* Where the current code of a function is chosen. Hot reload may put a check in front of it. */
+typedef struct {
+    uint64_t site;         /* the jump that selects the version; 0: the entry itself */
+    uint64_t base;         /* version of the program text; 0: the code behind the entry */
+    uint32_t generation;   /* only threads of this generation or later get here */
+} JnEntry;
+
+static JnEntry* jn_entries;    /* by position in jn_sym_functions */
+
+/* Functions and variables that hot reload added to the program. The first version stands for the name. */
+typedef struct JnAdded {
+    struct JnAdded* next;
+    uint64_t        address;
+    int             function;
+    JnEntry         entry;
+    char            name[];
+} JnAdded;
+
+static JnAdded* jn_added;
+
+static JnAdded* jn_added_find(const char* name, int function) {
+    for (JnAdded* a = __atomic_load_n(&jn_added, __ATOMIC_ACQUIRE); a != NULL; a = a->next) {
+        if (a->function == function && strcmp(a->name, name) == 0) return a;
+    }
+    return NULL;
+}
+
+static uint64_t jn_added_address(const char* name, int function) {
+    const JnAdded* a = jn_added_find(name, function);
+    return a != NULL ? a->address : 0;
+}
+
+/* file != NULL finds the static symbol of that unit, otherwise a name that is unique in the program.
+ * 0 when missing or ambiguous: the linker may have split, shrunk or removed the variable. */
+static uint32_t jn_sym_find(const char* name, const char* file, int want_type) {
+    size_t n = strlen(name);
+    uint32_t found = 0;
+    for (uint32_t slot = (uint32_t)jn_name_hash(name, n) & jn_sym_mask; jn_sym_index[slot] != 0;
+         slot = (slot + 1) & jn_sym_mask) {
+        uint32_t i = jn_sym_index[slot] - 1;
+        const char* other = jn_sym_name(i);
+        if (strncmp(other, name, n) != 0 || jn_name_length(other) != n) continue;
+        int type = ELF64_ST_TYPE(jn_syms[i].st_info);
+        if (type != want_type && !(want_type == STT_OBJECT && type == STT_NOTYPE)) continue;
+        if (file != NULL && strcmp(jn_sym_file(i), file) != 0) continue;
+        if (found != 0 && jn_syms[found].st_value != jn_syms[i].st_value) return 0;
+        found = i;
+    }
+    return found;
+}
+
+/* Only exported functions keep the calling convention of the source; the linker rewrites others. */
+static uint64_t jn_function_address(const char* name) {
+    uint32_t i = jn_sym_find(name, NULL, STT_FUNC);
+    if (i != 0) {
+        if (ELF64_ST_BIND(jn_syms[i].st_info) != STB_LOCAL) return jn_syms[i].st_value;
+        /* libgcc's helpers are hidden, but never pass through the optimizer. */
+        if (name[0] == '_' && name[1] == '_' && strncmp(name, "__jn", 4) != 0
+            && ELF64_ST_VISIBILITY(jn_syms[i].st_other) == STV_HIDDEN) return jn_syms[i].st_value;
+    }
+    uint64_t added = jn_added_address(name, 1);
+    return added != 0 ? added : (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, name);
+}
+
+/* Position in jn_sym_functions, or -1. */
+static int32_t jn_sym_at(uint64_t pc) {
+    uint32_t lo = 0, hi = jn_sym_function_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (jn_syms[jn_sym_functions[mid]].st_value <= pc) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0) return -1;
+    const Elf64_Sym* s = &jn_syms[jn_sym_functions[lo - 1]];
+    return pc < s->st_value + (s->st_size ? s->st_size : 1) ? (int32_t)lo - 1 : -1;
+}
+
+static uint64_t jn_sym_address(int32_t position) { return jn_syms[jn_sym_functions[position]].st_value; }
+static const char* jn_sym_function_name(int32_t position) { return jn_sym_name(jn_sym_functions[position]); }
+
+/* ---------------------------------------------------------------- code arena */
+
+/* Inside the image, so that calls and compressed references reach it like any other static data.
+ * Code grows from the start, its data from the end. Nothing is ever freed: a frame may still use it. */
+static char            jn_code_arena[JN_CODE_ARENA_SIZE] __attribute__((aligned(4096)));
+static size_t          jn_code_limit = 64u << 20;
+static size_t          jn_code_text;
+static size_t          jn_code_data;
+static pthread_mutex_t jn_code_lock = PTHREAD_MUTEX_INITIALIZER;
+static int             jn_code_barrier;
+
+/* What a range of the arena stands for: "origin" is the function of the image it replaces, or 0. */
+typedef struct {
+    uint32_t    start;
+    uint32_t    end;
+    uint32_t    origin;
+    int32_t     patch;
+    const char* name;
+} JnCodeRange;
+
+#define JN_CODE_RANGES 65536
+static JnCodeRange jn_code_ranges[JN_CODE_RANGES];
+static uint32_t    jn_code_range_count;
+
+typedef struct {
+    uint64_t address;
+    uint64_t size;
+} JnFaultMap;
+
+#define JN_CODE_FAULTMAPS 4096
+static JnFaultMap jn_code_faultmaps[JN_CODE_FAULTMAPS];
+static uint32_t   jn_code_faultmap_count;
+
+static int jn_in_arena(uintptr_t pc) {
+    return pc - (uintptr_t)jn_code_arena < JN_CODE_ARENA_SIZE;
+}
+
+/* Safe in signal handlers: ranges are only appended, in ascending order. */
+static const JnCodeRange* jn_code_range(uintptr_t pc) {
+    uint32_t lo = 0, hi = __atomic_load_n(&jn_code_range_count, __ATOMIC_ACQUIRE);
+    uint32_t n = hi;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (jn_code_ranges[mid].start <= pc) lo = mid + 1; else hi = mid;
+    }
+    return lo == 0 || lo > n || pc >= jn_code_ranges[lo - 1].end ? NULL : &jn_code_ranges[lo - 1];
+}
+
+static void* jn_arena_data(size_t size, size_t align) {
+    if (align < 16) align = 16;
+    size_t used = (jn_code_data + size + align - 1) / align * align;
+    if (used + jn_code_text + 4096 > jn_code_limit) return NULL;
+    jn_code_data = used;
+    return jn_code_arena + jn_code_limit - used;
+}
+
+static void* jn_arena_text(size_t size) {
+    size_t at = (jn_code_text + 63) & ~(size_t)63;
+    if (at + size + jn_code_data + 4096 > jn_code_limit) return NULL;
+    jn_code_text = at + size;
+    return jn_code_arena + at;
+}
+
+static int jn_code_protect(void* at, size_t size, int prot) {
+    uintptr_t from = (uintptr_t)at & ~(uintptr_t)4095;
+    uintptr_t to = ((uintptr_t)at + size + 4095) & ~(uintptr_t)4095;
+    return mprotect((void*)from, to - from, prot) == 0;
+}
+
+static void jn_code_sync(void) {
+    if (jn_code_barrier) syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0);
+}
+
+static int jn_code_ready;
+
+static int jn_code_start(void) {
+    if (jn_code_ready) return jn_code_ready > 0;
+    jn_code_ready = -1;
+    uint64_t limit = jn_env_size("JN_JIT_ARENA", 64u << 20) & ~(uint64_t)4095;
+    jn_code_limit = limit < 65536 ? 65536 : limit > JN_CODE_ARENA_SIZE ? JN_CODE_ARENA_SIZE : (size_t)limit;
+    if (!jn_symbols_load()) {
+        fprintf(stderr, "[jnative] cannot replace code: the program has no symbol table (was it stripped?)\n");
+        return 0;
+    }
+    jn_entries = calloc(jn_sym_function_count + 1, sizeof(JnEntry));
+    if (jn_entries == NULL) return 0;
+    if (!jn_code_protect(jn_code_arena, 4096, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        fprintf(stderr, "[jnative] cannot replace code: the system does not allow writable code (%s)\n", strerror(errno));
+        return 0;
+    }
+    jn_code_protect(jn_code_arena, 4096, PROT_READ | PROT_EXEC);
+    jn_code_barrier = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
+    jn_code_ready = 1;
+    return 1;
+}
+
+/* The program's signals are for the program's threads. */
+static int jn_service_thread(void* (*body)(void*)) {
+    sigset_t all, before;
+    pthread_t thread;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    int ok = pthread_create(&thread, NULL, body, NULL) == 0;
+    if (ok) pthread_detach(thread);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    return ok;
+}
+
+/* ---------------------------------------------------------------- function entry */
+
+/* The entry is one 5-byte nop in the first 8 bytes of an aligned function, so a single aligned
+ * store switches it: a thread sees the old or the new instruction, never a mix. */
+#define JN_ENTRY_NOP 0x0800441f0full   /* nopl 8(%rax,%rax), as LLVM writes it */
+
+static int jn_code_redirect(uint64_t entry, uint64_t target) {
+    uint64_t word;
+    if (entry & 7) return 0;
+    memcpy(&word, (void*)(uintptr_t)entry, 8);
+    uint64_t head = word & 0xffffffffffull;
+    if (head != JN_ENTRY_NOP && (head & 0xff) != 0xe9) return 0;
+    if (target == 0) {
+        head = JN_ENTRY_NOP;
+    } else {
+        int64_t delta = (int64_t)(target - (entry + JN_PATCH_ENTRY_SIZE));
+        if (delta != (int32_t)delta) return 0;
+        head = 0xe9 | (uint64_t)(uint32_t)(int32_t)delta << 8;
+    }
+    word = (word & ~0xffffffffffull) | head;
+    void* at = (void*)(uintptr_t)entry;
+    if (!jn_code_protect(at, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) return 0;
+    __atomic_store_n((uint64_t*)at, word, __ATOMIC_SEQ_CST);
+    jn_code_protect(at, 8, PROT_READ | PROT_EXEC);
+    jn_code_sync();
+    return 1;
+}
+
+/* target == 0 goes back to the version of the program text. */
+static int jn_code_switch(int32_t position, uint64_t target) {
+    const JnEntry* e = &jn_entries[position];
+    return jn_code_redirect(e->site ? e->site : jn_sym_address(position), target ? target : e->base);
+}
+
+static int jn_code_replaceable(uint64_t entry) {
+    if (entry == 0 || (entry & 7) != 0) return 0;
+    uint64_t head = *(const uint64_t*)(uintptr_t)entry & 0xffffffffffull;
+    return head == JN_ENTRY_NOP || (head & 0xff) == 0xe9;
+}
+
+/* ---------------------------------------------------------------- loader */
+
+typedef struct {
+    int         patch;
+    int         reload;       /* an object of hot reload */
+    uint32_t*   origins;      /* hot reload: function of the image that each symbol replaces, or 0 */
+    uint64_t*   own;          /* hot reload: address of each symbol inside this object */
+    uint64_t*   known;        /* hot reload: address that stands for the name of each symbol */
+    uint64_t    counters;     /* address of jn$counters */
+    char        error[200];
+    uint64_t    text;
+    size_t      text_size;
+    size_t      data_size;
+} JnLoad;
+
+typedef struct {
+    const char*       base;
+    const Elf64_Shdr* sections;
+    const Elf64_Sym*  symbols;
+    const char*       names;
+    uint64_t*         address;    /* final address of each section */
+    char*             text;       /* text is built here and copied into the arena at the end */
+    uint64_t          text_at;
+    uint64_t          stubs_at;
+    size_t            stub_count;
+    uint64_t*         got;
+    size_t            got_count;
+} JnObject;
+
+extern void __register_frame(void*);
+
+/* References to the image are absolute already. Other global names mean what the first patch with that
+ * name added, so that data keeps its state and function pointers stay equal. */
+static int jn_reload_symbols(JnObject* o, size_t symbols, JnLoad* load) {
+    load->own = calloc(symbols + 1, sizeof(uint64_t));
+    load->known = calloc(symbols + 1, sizeof(uint64_t));
+    if (load->own == NULL || load->known == NULL) {
+        snprintf(load->error, sizeof(load->error), "out of memory");
+        return 0;
+    }
+    for (size_t i = 1; i < symbols; i++) {
+        const Elf64_Sym* s = &o->symbols[i];
+        const char* name = o->names + s->st_name;
+        int function = ELF64_ST_TYPE(s->st_info) == STT_FUNC, global = ELF64_ST_BIND(s->st_info) != STB_LOCAL;
+        if (s->st_shndx == SHN_ABS) {
+            load->known[i] = s->st_value;
+        } else if (s->st_shndx != SHN_UNDEF && s->st_shndx < SHN_LORESERVE) {
+            load->own[i] = o->address[s->st_shndx] + s->st_value;
+            const JnAdded* a = global ? jn_added_find(name, function) : NULL;
+            load->known[i] = a != NULL ? a->address : load->own[i];
+        } else {
+            load->known[i] = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, name);
+            if (load->known[i] == 0 && global && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+                snprintf(load->error, sizeof(load->error), "the program has no %.150s", name);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int jn_object_symbol(JnObject* o, const Elf64_Sym* s, JnLoad* load, uint64_t* value, int* far) {
+    const char* name = o->names + s->st_name;
+    *far = 0;
+    if (load->reload) {
+        *value = load->known[s - o->symbols];
+        *far = *value > INT32_MAX && s->st_shndx == SHN_UNDEF;
+        return 1;
+    }
+    if (s->st_shndx != SHN_UNDEF && s->st_shndx < SHN_LORESERVE) {
+        *value = o->address[s->st_shndx] + s->st_value;
+        /* Calls between replaced functions go through the image, so a later version takes effect. */
+        if (ELF64_ST_TYPE(s->st_info) == STT_FUNC && ELF64_ST_BIND(s->st_info) == STB_GLOBAL) {
+            uint64_t entry = jn_function_address(name);
+            if (entry != 0) *value = entry;
+        }
+        return 1;
+    }
+    if (strcmp(name, "jn$counters") == 0) {
+        *value = load->counters;
+        return *value != 0;
+    }
+    if (strncmp(name, "jn$tls$", 7) == 0) {
+        *value = strtoull(name + 7, NULL, 16);
+        return 1;
+    }
+    if (strncmp(name, "jn$", 3) == 0) {
+        *value = strtoull(name + 3, NULL, 16);
+        return 1;
+    }
+    *value = jn_function_address(name);
+    if (*value == 0) {
+        uint32_t i = jn_sym_find(name, NULL, STT_OBJECT);
+        if (i != 0) *value = jn_syms[i].st_value;
+    }
+    if (*value == 0 && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+        snprintf(load->error, sizeof(load->error), "no address for %.150s", name);
+        return 0;
+    }
+    *far = *value > INT32_MAX;
+    return 1;
+}
+
+static uint64_t jn_object_stub(JnObject* o, uint64_t target) {
+    char* first = o->text + (o->stubs_at - o->text_at);
+    for (size_t i = 0; i <= o->stub_count; i++) {
+        char* stub = first + 16 * i;
+        if (i == o->stub_count) {
+            memcpy(stub, "\xff\x25\x02\x00\x00\x00\xcc\xcc", 8);  /* jmp *2(%rip) */
+            memcpy(stub + 8, &target, 8);
+            o->stub_count++;
+        }
+        uint64_t have;
+        memcpy(&have, stub + 8, 8);
+        if (have == target) return o->stubs_at + 16 * i;
+    }
+    return 0;
+}
+
+static int jn_object_relocate(JnObject* o, const Elf64_Shdr* rel, JnLoad* load) {
+    uint32_t section = rel->sh_info;
+    if (o->address[section] == 0) return 1;
+    int in_text = (o->sections[section].sh_flags & SHF_EXECINSTR) != 0;
+    const Elf64_Rela* r = (const Elf64_Rela*)(o->base + rel->sh_offset);
+    for (size_t n = rel->sh_size / sizeof(*r); n > 0; n--, r++) {
+        const Elf64_Sym* s = &o->symbols[ELF64_R_SYM(r->r_info)];
+        uint64_t at = o->address[section] + r->r_offset, value;
+        char* where = in_text ? o->text + (at - o->text_at) : (char*)(uintptr_t)at;
+        int far;
+        if (!jn_object_symbol(o, s, load, &value, &far)) return 0;
+        int64_t v = (int64_t)value + r->r_addend;
+        int32_t narrow;
+        switch (ELF64_R_TYPE(r->r_info)) {
+            case R_X86_64_NONE:
+                continue;
+            case R_X86_64_64:
+                memcpy(where, &v, 8);
+                continue;
+            case R_X86_64_PC64:
+                v -= (int64_t)at;
+                memcpy(where, &v, 8);
+                continue;
+            case R_X86_64_TPOFF64:
+                memcpy(where, &v, 8);
+                continue;
+            case R_X86_64_PLT32:
+            case R_X86_64_PC32:
+                if (far && ELF64_ST_TYPE(s->st_info) != STT_OBJECT) v = (int64_t)jn_object_stub(o, value) + r->r_addend;
+                v -= (int64_t)at;
+                break;
+            case R_X86_64_GOTPCREL:
+            case R_X86_64_GOTPCRELX:
+            case R_X86_64_REX_GOTPCRELX:
+                o->got[o->got_count] = value;
+                v = (int64_t)(uintptr_t)&o->got[o->got_count++] + r->r_addend - (int64_t)at;
+                break;
+            case R_X86_64_32:
+                if ((uint64_t)v > UINT32_MAX) goto range;
+                memcpy(where, &v, 4);
+                continue;
+            case R_X86_64_32S:
+            case R_X86_64_TPOFF32:
+                break;
+            default:
+                snprintf(load->error, sizeof(load->error), "relocation type %u", (unsigned)ELF64_R_TYPE(r->r_info));
+                return 0;
+        }
+        narrow = (int32_t)v;
+        if (narrow != v) {
+        range:
+            snprintf(load->error, sizeof(load->error), "%.150s is out of reach", o->names + s->st_name);
+            return 0;
+        }
+        memcpy(where, &narrow, 4);
+    }
+    return 1;
+}
+
+static int jn_compare_ranges(const void* a, const void* b) {
+    uint32_t x = ((const JnCodeRange*)a)->start, y = ((const JnCodeRange*)b)->start;
+    return x < y ? -1 : x > y;
+}
+
+/* Every function of the object becomes a range, named after the function of the image it stands for. */
+static int jn_object_ranges(JnObject* o, size_t symbols, JnLoad* load) {
+    uint32_t n = jn_code_range_count, first = n;
+    for (size_t i = 1; i < symbols; i++) {
+        const Elf64_Sym* s = &o->symbols[i];
+        if (ELF64_ST_TYPE(s->st_info) != STT_FUNC || s->st_shndx == SHN_UNDEF || s->st_shndx >= SHN_LORESERVE) continue;
+        if (n == JN_CODE_RANGES) {
+            snprintf(load->error, sizeof(load->error), "too many functions in the arena");
+            return 0;
+        }
+        uint32_t known;
+        if (load->reload) {
+            int32_t at = load->origins[i] ? jn_sym_at(load->origins[i]) : -1;
+            known = at < 0 ? 0 : jn_sym_functions[at];
+        } else {
+            known = jn_sym_find(o->names + s->st_name, NULL, STT_FUNC);
+        }
+        JnCodeRange* r = &jn_code_ranges[n++];
+        r->start = (uint32_t)(o->address[s->st_shndx] + s->st_value);
+        r->end = r->start + (uint32_t)(s->st_size ? s->st_size : 1);
+        r->origin = known ? (uint32_t)jn_syms[known].st_value : 0;
+        r->patch = load->patch;
+        r->name = known ? jn_sym_name(known) : strdup(o->names + s->st_name);
+    }
+    qsort(&jn_code_ranges[first], n - first, sizeof(JnCodeRange), jn_compare_ranges);
+    __atomic_store_n(&jn_code_range_count, n, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* Places an object file into the arena. The caller holds jn_code_lock. */
+static int jn_code_load(const char* object, size_t size, JnLoad* load) {
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)object;
+    load->error[0] = '\0';
+    if (size < sizeof(*eh) || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_type != ET_REL
+        || eh->e_machine != EM_X86_64 || eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > size) {
+        snprintf(load->error, sizeof(load->error), "not an x86-64 object file");
+        return 0;
+    }
+    JnObject o = {.base = object, .sections = (const Elf64_Shdr*)(object + eh->e_shoff)};
+    const char* section_names = object + o.sections[eh->e_shstrndx].sh_offset;
+    size_t text = 0, data = 0, calls = 0, got = 0, symbols = 0, align = 16;
+    int eh_frame = 0, faultmap = 0, ok = 0;
+    o.address = calloc(eh->e_shnum, sizeof(uint64_t));
+    if (o.address == NULL) return 0;
+
+    for (int i = 1; i < eh->e_shnum; i++) {
+        const Elf64_Shdr* sh = &o.sections[i];
+        if (sh->sh_type == SHT_SYMTAB) {
+            o.symbols = (const Elf64_Sym*)(object + sh->sh_offset);
+            o.names = object + o.sections[sh->sh_link].sh_offset;
+            symbols = sh->sh_size / sizeof(Elf64_Sym);
+        } else if (sh->sh_type == SHT_RELA) {
+            const Elf64_Rela* r = (const Elf64_Rela*)(object + sh->sh_offset);
+            for (size_t k = 0; k < sh->sh_size / sizeof(*r); k++) {
+                unsigned type = ELF64_R_TYPE(r[k].r_info);
+                calls += type == R_X86_64_PLT32 || type == R_X86_64_PC32;
+                got += type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX || type == R_X86_64_REX_GOTPCRELX;
+            }
+        }
+        if (!(sh->sh_flags & SHF_ALLOC) || (sh->sh_flags & SHF_TLS)) continue;
+        const char* name = section_names + sh->sh_name;
+        if (strcmp(name, ".eh_frame") == 0) eh_frame = i;
+        if (strcmp(name, ".llvm_faultmaps") == 0) faultmap = i;
+        size_t a = sh->sh_addralign ? sh->sh_addralign : 1;
+        size_t* total = (sh->sh_flags & SHF_EXECINSTR) ? &text : &data;
+        if (a > align) align = a;
+        *total = (*total + a - 1) / a * a;
+        o.address[i] = *total + 1;  /* offset + 1 until the arena space is known */
+        *total += sh->sh_size + (i == eh_frame ? 4 : 0);
+    }
+    if (align > 64 || o.symbols == NULL) {
+        snprintf(load->error, sizeof(load->error), "unexpected object layout");
+        goto done;
+    }
+    data = (data + 7) & ~(size_t)7;
+    text = (text + 15) & ~(size_t)15;
+    /* Only calls into shared libraries need a stub; the unused rest is given back below. */
+    char* data_at = jn_arena_data(data + got * 8 + 8, 64);
+    char* text_at = data_at ? jn_arena_text(text + calls * 16) : NULL;
+    if (text_at == NULL) {
+        snprintf(load->error, sizeof(load->error), "the code arena is full (JN_JIT_ARENA)");
+        goto done;
+    }
+    o.text = malloc(text + calls * 16 + 1);
+    if (o.text == NULL) goto done;
+    memset(o.text, 0xcc, text + calls * 16);
+    memset(data_at, 0, data + got * 8 + 8);
+    o.text_at = (uint64_t)(uintptr_t)text_at;
+    o.stubs_at = o.text_at + text;
+    o.got = (uint64_t*)(data_at + data);
+    for (int i = 1; i < eh->e_shnum; i++) {
+        if (o.address[i] == 0) continue;
+        const Elf64_Shdr* sh = &o.sections[i];
+        int code = (sh->sh_flags & SHF_EXECINSTR) != 0;
+        size_t offset = o.address[i] - 1;
+        o.address[i] = (uint64_t)(uintptr_t)(code ? text_at : data_at) + offset;
+        if (sh->sh_type != SHT_NOBITS) memcpy((code ? o.text : data_at) + offset, object + sh->sh_offset, sh->sh_size);
+    }
+    if (load->reload && !jn_reload_symbols(&o, symbols, load)) goto done;
+    for (int i = 1; i < eh->e_shnum; i++) {
+        if (o.sections[i].sh_type == SHT_RELA && !jn_object_relocate(&o, &o.sections[i], load)) goto done;
+    }
+    size_t used = text + o.stub_count * 16;
+    jn_code_text = (size_t)(text_at - jn_code_arena) + used;
+    if (!jn_code_protect(text_at, used, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        snprintf(load->error, sizeof(load->error), "cannot write code: %s", strerror(errno));
+        goto done;
+    }
+    memcpy(text_at, o.text, used);
+    jn_code_protect(text_at, used, PROT_READ | PROT_EXEC);
+    if (!jn_object_ranges(&o, symbols, load)) goto done;
+    if (eh_frame != 0) __register_frame((void*)(uintptr_t)o.address[eh_frame]);
+    if (faultmap != 0) {
+        if (jn_code_faultmap_count == JN_CODE_FAULTMAPS) {
+            snprintf(load->error, sizeof(load->error), "too many objects in the arena");
+            goto done;
+        }
+        JnFaultMap* m = &jn_code_faultmaps[jn_code_faultmap_count];
+        m->address = o.address[faultmap];
+        m->size = o.sections[faultmap].sh_size;
+        __atomic_store_n(&jn_code_faultmap_count, jn_code_faultmap_count + 1, __ATOMIC_RELEASE);
+    }
+    load->text = o.text_at;
+    load->text_size = used;
+    load->data_size = data + got * 8;
+    ok = 1;
+done:
+    free(o.text);
+    free(o.address);
+    return ok;
+}
+
+/* Start of the version of a function that was loaded last. */
+static uint64_t jn_code_newest(const JnLoad* load, const char* name) {
+    for (uint32_t i = jn_code_range_count; i > 0; i--) {
+        const JnCodeRange* r = &jn_code_ranges[i - 1];
+        if (r->start < load->text) break;
+        if (r->start < load->text + load->text_size && strcmp(r->name, name) == 0) return r->start;
+    }
+    return 0;
+}

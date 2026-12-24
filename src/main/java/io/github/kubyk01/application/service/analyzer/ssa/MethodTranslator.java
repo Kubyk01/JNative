@@ -43,6 +43,7 @@ public class MethodTranslator extends MethodVisitor {
     private final IrBuilder builder;
     private final StackFrame frame;
     private final Map<Label, BasicBlock> labelToBlock = new HashMap<>();
+    private final Map<Label, String> blockNames = new HashMap<>();
     private final TryCatchHandler tryCatchHandler;
     private final InstructionHandlers handlers;
     private final List<TryCatchRange> tryCatchRanges = new ArrayList<>();
@@ -197,13 +198,20 @@ public class MethodTranslator extends MethodVisitor {
         currentBlock = builder.createBlock("entry");
     }
 
+    /** Numbered in order of appearance, so that the same bytecode always gives the same IR text. */
+    private String blockName(Label label) {
+        String name = blockNames.get(label);
+        if (name == null) blockNames.put(label, name = "L" + blockNames.size());
+        return name;
+    }
+
     @Override
     public void visitLabel(Label label) {
         BasicBlock current = builder.currentBlock();
         BasicBlock target = labelToBlock.get(label);
 
         if (target == null) {
-            target = builder.createBlock("L" + label);
+            target = builder.createBlock(blockName(label));
             labelToBlock.put(label, target);
         }
 
@@ -919,7 +927,8 @@ public class MethodTranslator extends MethodVisitor {
 
     @Override
     public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-        tryCatchRanges.add(new TryCatchRange(start, end, handler, type));
+        tryCatchRanges.add(new TryCatchRange(start, end, handler, type,
+            blockName(start), blockName(end), blockName(handler)));
         tryCatchHandler.addTryCatch(start, end, handler, type);
         handlerLabels.add(handler);
     }
@@ -1152,7 +1161,7 @@ public class MethodTranslator extends MethodVisitor {
         BasicBlock saved = builder.currentBlock();
         BasicBlock block = labelToBlock.get(label);
         if (block == null) {
-            block = builder.createBlock("L" + label);
+            block = builder.createBlock(blockName(label));
             labelToBlock.put(label, block);
 
             labelStackHeight.put(label, expectedHeight);

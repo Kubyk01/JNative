@@ -272,6 +272,13 @@
 #  include <dlfcn.h>
 #endif
 
+/* Linkage of a slow path: code that the JIT builds calls it in the program instead of copying it. */
+#ifdef JN_JIT
+#define JN_SLOW
+#else
+#define JN_SLOW static
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -721,6 +728,11 @@ typedef struct {
 
 extern JNativeFunctionEntry jnative_function_index[]     JNATIVE_WEAK;
 extern const int64_t        jnative_function_index_size  JNATIVE_WEAK;
+
+/* The entry of a row from __jnative_function_row; hot reload adds rows after those of the image. */
+const JNativeFunctionEntry* __jnative_function_entry(int64_t row);
+/* Name, descriptor and access flags of a row that hot reload added; 0 for a row of the image. */
+int __jnative_function_added(int64_t row, const char** method, const char** descriptor, int32_t* access);
 
 /* ---- Lazy <clinit> map ---------------------------------------------- */
 

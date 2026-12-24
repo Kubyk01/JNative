@@ -57,6 +57,44 @@
 #define JN_CLASS_RESERVED_SLOTS              16
 #define JN_CLASS_SIZE                        192
 
+/* Replaceable code: entry nop, bitcode image for the JIT, code arena. */
+#define JN_PATCH_ENTRY_SIZE                  5
+#define JN_BITCODE_MAGIC                     0x43424e4a
+#define JN_BITCODE_VERSION                   1
+#define JN_CODE_ARENA_SIZE                   0x10000000
+
+/* Hot-reload patch: written by "jnative reload" (PatchBuilder), applied by jnative_runtime/jit/reload.c.
+ * Offsets into the header; tables, names, bitcode and an ELF object follow it at the offsets it gives.
+ * References to the image are absolute symbols of the object, because the image has fixed addresses. A
+ * patch is absolute: it lists every function that differs from the image, so functions missing in it go
+ * back to their built code. Symbols are indices into the symbol table of the object, 0 for none.
+ *   replaced  u32 entry in the image, symbol, bitcode unit + 1 or 0, 0
+ *   added     u32 symbol, class mirror symbol, method name, descriptor, access flags, bitcode unit + 1 or 0
+ *   fixup     u32 slot symbol, slot offset, target symbol, target offset
+ *   literal   u32 symbol of an interned string
+ *   unit      u64 offset, size of deflated bitcode */
+#define JN_PATCH_MAGIC                       0x54504e4a
+#define JN_PATCH_VERSION                     1
+#define JN_PATCH_BUILD_ID                    8
+#define JN_PATCH_SIZE                        56
+#define JN_PATCH_CONTRACT                    64
+#define JN_PATCH_REPLACED_COUNT              68
+#define JN_PATCH_ADDED_COUNT                 72
+#define JN_PATCH_FIXUP_COUNT                 76
+#define JN_PATCH_UNIT_COUNT                  80
+#define JN_PATCH_LITERAL_COUNT               84
+#define JN_PATCH_REPLACED                    88
+#define JN_PATCH_ADDED                       96
+#define JN_PATCH_FIXUPS                      104
+#define JN_PATCH_UNITS                       112
+#define JN_PATCH_LITERALS                    120
+#define JN_PATCH_NAMES                       128
+#define JN_PATCH_NAMES_SIZE                  136
+#define JN_PATCH_OBJECT                      144
+#define JN_PATCH_OBJECT_SIZE                 152
+#define JN_PATCH_VERIFIED                    160
+#define JN_PATCH_HEADER_SIZE                 168
+
 #define JN_EXCEPTION_FALLBACK_SIZE           64
 #define JN_STRING_FALLBACK_SIZE              24
 

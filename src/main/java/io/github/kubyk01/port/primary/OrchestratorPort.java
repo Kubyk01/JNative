@@ -1,7 +1,9 @@
 package io.github.kubyk01.port.primary;
 
+import io.github.kubyk01.application.service.reload.Snapshot;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 
+import java.io.IOException;
 import java.nio.file.Path;
 
 public interface OrchestratorPort {
@@ -24,5 +26,14 @@ public interface OrchestratorPort {
                  int cores,
                  int optimizationLevel,
                  String ltoMode,
-                 TargetPlatform targetPlatform);
+                 TargetPlatform targetPlatform,
+                 boolean snapshot);
+
+    /** Compiles the units of a changed program; {@code everything}: also those that did not change. */
+    interface ReloadBuild {
+        Snapshot.Rebuilt compile(Path work, boolean everything) throws IOException, InterruptedException;
+    }
+
+    /** Analyzes a changed version of a running program; its units are written to {@code generated}. */
+    ReloadBuild rebuild(Snapshot snapshot, Path input, Path generated, int cores);
 }

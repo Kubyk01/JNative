@@ -52,6 +52,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 
 @Slf4j
@@ -113,6 +114,22 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     @Override
     public void setClinitSchedule(List<ClinitScheduleEntry> schedule) {
         this.clinitSchedule = (schedule != null) ? schedule : new ArrayList<>();
+    }
+
+    private final Map<String, String> unitOfClass = new HashMap<>();
+    private Map<String, String> knownUnits = Map.of();
+    private String sourceDir;
+
+    @Override
+    public void setKnownIds(LlvmGlobalEmitter.Ids ids, String sourceDir) {
+        globalEmitter.setKnownIds(ids);
+        knownUnits = ids.units();
+        this.sourceDir = sourceDir;
+    }
+
+    @Override
+    public LlvmGlobalEmitter.Ids ids() {
+        return globalEmitter.ids(unitOfClass);
     }
 
     @Override
@@ -178,6 +195,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             throw new IllegalArgumentException("jnative.llvmUnitBytes must be nonnegative");
         }
         Files.createDirectories(outputDir);
+        if (sourceDir == null) sourceDir = outputDir.toAbsolutePath().toString().replace('\\', '/');
         Path rvas = outputDir.resolve("_ref_fixups.s");
         Files.deleteIfExists(rvas);
         globalEmitter.setRvaOutput(targetPlatform.isWindows() && targetPlatform.triple().startsWith("x86_64-")
@@ -267,6 +285,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
                         emitter.setUnwinding(!targetPlatform.isWindows());
+                        emitter.setPatchable(HotCode.supports(targetPlatform));
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -423,12 +442,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         // generateGlobalDefinitions). Only C references these symbols.
         try (var w = Files.newBufferedWriter(outputDir.resolve("_resources.ll"),
                 StandardCharsets.UTF_8)) {
+            w.write(sourceName(outputDir, outputDir.resolve("_resources.ll")));
             w.write(targetPlatform.preamble());
             w.write("%JNativeResourceEntry = type { i8*, i8*, i32 }\n");
             globalEmitter.writeEmbeddedResources(w);
         }
 
-        List<ClassUnit> classUnits = partitionClassBodies(classSpools, maxUnitBytes);
+        List<ClassUnit> classUnits = partitionClassBodies(classSpools, maxUnitBytes, knownUnits, unitOfClass);
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());
@@ -439,7 +459,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 String prelude = buildFilteredPrelude(body, externs, preludeDefs, preludeKeys);
                 Path out = outputDir.resolve(unit.name() + ".ll");
                 if (out.getParent() != null) Files.createDirectories(out.getParent());
-                writeLl(out, prelude, externs, body);
+                writeLl(out, sourceName(outputDir, out), prelude, externs, body);
                 List<? extends Path> jnLoop5 = unit.bodies();
                 for (Path source : jnLoop5) {
                     Files.deleteIfExists(source);
@@ -477,7 +497,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 && !LlvmUtil.containsFunctionDefinition(wrapped[0])) {
             name = name.substring(0, name.length() - ".ll".length()) + LlvmUtil.DATA_IR_SUFFIX;
         }
-        writeLl(outputDir.resolve(name), prelude, wrapped[1], wrapped[0]);
+        writeLl(outputDir.resolve(name), sourceName(outputDir, outputDir.resolve(name)), prelude, wrapped[1], wrapped[0]);
         if (unit.spool() != null) Files.deleteIfExists(unit.spool());
     }
 
@@ -571,9 +591,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return null;
     }
 
-    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools,
-                                                       long maxUnitBytes) throws IOException {
+    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools, long maxUnitBytes,
+                                                       Map<String, String> known,
+                                                       Map<String, String> unitOfClass) throws IOException {
         List<ClassUnit> units = new ArrayList<>();
+        if (!known.isEmpty()) {
+            // A class that grew must not push others into another unit; new classes get a unit of their own.
+            Map<String, List<Path>> bodiesOf = new TreeMap<>();
+            for (Map.Entry<String, Path> entry : new TreeMap<>(classSpools).entrySet()) {
+                String unit = known.getOrDefault(entry.getKey(), entry.getKey());
+                bodiesOf.computeIfAbsent(unit, k -> new ArrayList<>()).add(entry.getValue());
+            }
+            bodiesOf.forEach((name, paths) -> units.add(new ClassUnit(name, paths)));
+            return units;
+        }
         List<Path> bodies = new ArrayList<>();
         List<Map.Entry<String, Path>> classes = new ArrayList<>(classSpools.entrySet());
         classes.sort(Map.Entry.comparingByKey());
@@ -588,6 +619,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 bytes = 0;
             }
             if (bodies.isEmpty()) firstClass = entry.getKey();
+            unitOfClass.put(entry.getKey(), firstClass);
             bodies.add(entry.getValue());
             bytes += size;
         } }
@@ -1314,8 +1346,14 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return stub != null || extra.isEmpty() ? stub : weakNativeStub(name, extra);
     }
 
-    private static void writeLl(Path out, String prelude, String externs, String body) throws IOException {
+    /** Profiles, promoted names and hot reload identify a unit by this name, wherever its text lies. */
+    private String sourceName(Path outputDir, Path out) {
+        return "source_filename = \"" + sourceDir + "/" + outputDir.relativize(out).toString().replace('\\', '/') + "\"\n";
+    }
+
+    private static void writeLl(Path out, String source, String prelude, String externs, String body) throws IOException {
         try (var w = Files.newBufferedWriter(out, StandardCharsets.UTF_8)) {
+            w.write(source);
             w.write(prelude);
             w.write(externs);
             w.write(body);

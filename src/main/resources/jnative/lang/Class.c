@@ -619,7 +619,7 @@ static int class_assignable_test(void* this_cls, void* other_cls) {
     return 0;
 }
 
-static __attribute__((noinline)) int class_assignable(void* this_cls, void* other_cls) {
+JN_SLOW __attribute__((noinline)) int class_assignable(void* this_cls, void* other_cls) {
     return __jnative_type_pair_set(other_cls, this_cls, class_assignable_test(this_cls, other_cls));
 }
 
@@ -797,7 +797,7 @@ static int class_instance_test(struct ReflectionClass* cls, void* header, void* 
     return __jnative_instanceof(obj, type_info);
 }
 
-static __attribute__((noinline)) int class_is_instance(void* this_cls, void* header, void* obj) {
+JN_SLOW __attribute__((noinline)) int class_is_instance(void* this_cls, void* header, void* obj) {
     return __jnative_type_pair_set(header, this_cls,
         class_instance_test((struct ReflectionClass*)this_cls, header, obj));
 }

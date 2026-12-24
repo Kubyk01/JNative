@@ -107,6 +107,8 @@ public class LlvmFunctionEmitter {
     private boolean framed;
     @lombok.Setter
     private boolean unwinding;
+    @lombok.Setter
+    private boolean patchable;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -187,6 +189,7 @@ public class LlvmFunctionEmitter {
             signature.append(" noinline");
         }
         signature.append(" \"frame-pointer\"=\"all\"");
+        if (patchable) signature.append(HotCode.PATCHABLE);
         if (unwinding) {
             signature.append(" uwtable");
             if (func.getTryCatchRanges() != null && !func.getTryCatchRanges().isEmpty())
@@ -341,14 +344,14 @@ public class LlvmFunctionEmitter {
 
         int ordinal = 0;
         for (TryCatchRange range : ranges) {
-            BasicBlock handlerBlock = byLabel.get("L" + range.handler);
+            BasicBlock handlerBlock = byLabel.get(range.handlerBlock);
             if (handlerBlock == null) continue;
 
             List<BasicBlock> body = range.body;
 
             if (body == null) {
-                BasicBlock startBlock = byLabel.get("L" + range.start);
-                BasicBlock endBlock   = byLabel.get("L" + range.end);
+                BasicBlock startBlock = byLabel.get(range.startBlock);
+                BasicBlock endBlock   = byLabel.get(range.endBlock);
                 if (startBlock == null || endBlock == null) continue;
                 body = GraphUtils.getBlocksBetween(startBlock, endBlock, handlerBlock);
             }

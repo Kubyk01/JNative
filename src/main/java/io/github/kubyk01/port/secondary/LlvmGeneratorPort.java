@@ -1,5 +1,6 @@
 package io.github.kubyk01.port.secondary;
 
+import io.github.kubyk01.application.service.codegen.llvm.LlvmGlobalEmitter;
 import io.github.kubyk01.domain.analyzer.ClinitScheduleEntry;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import reactor.core.scheduler.Scheduler;
@@ -20,6 +21,12 @@ public interface LlvmGeneratorPort {
     void setClinitWrappers(Map<String, String> wrappers);
 
     void setTargetPlatform(TargetPlatform platform);
+
+    /** For a reload: the numbers and units of the running program, and the directory where its units were. */
+    void setKnownIds(LlvmGlobalEmitter.Ids ids, String sourceDir);
+
+    /** After {@link #generate}. */
+    LlvmGlobalEmitter.Ids ids();
 
     void generate(Path outputDir) throws IOException;
 }

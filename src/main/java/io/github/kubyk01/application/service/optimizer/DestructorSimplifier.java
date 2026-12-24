@@ -555,6 +555,7 @@ public class DestructorSimplifier {
     }
 
     private void inlineInFunction(Function func) {
+        inlineSplitId = 0;
         Deque<BasicBlock> worklist = new ArrayDeque<>(func.getBlocks());
         while (!worklist.isEmpty()) {
             BasicBlock block = worklist.poll();
@@ -752,7 +753,7 @@ public class DestructorSimplifier {
 
         if (oldTerm != null) {
             // ---- Step 1: capture each successor's current index of `block` ----
-            Map<BasicBlock, Integer> oldIndices = new HashMap<>();
+            Map<BasicBlock, Integer> oldIndices = new LinkedHashMap<>();
             for (BasicBlock succ : oldTerm.getTargets()) {
                 if (succ == null) continue;
                 int pi = succ.getPredecessors().indexOf(block);

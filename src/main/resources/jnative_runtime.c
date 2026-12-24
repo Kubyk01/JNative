@@ -774,7 +774,7 @@ static inline int jn_obj_ready(void) {
     return st == 0 ? jn_obj_ready_slow() : 0;
 }
 
-static __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
+JN_SLOW __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
     int st = __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE);
     if (st != 0) return st == 1;
     jn_mutex_lock(&jn_obj_init_lock);
@@ -1657,7 +1657,7 @@ static inline void* jn_zero_cell(void* p, size_t n) {
     return p;
 }
 
-static __attribute__((noinline)) void* jn_obj_alloc_slow(size_t size);
+JN_SLOW __attribute__((noinline)) void* jn_obj_alloc_slow(size_t size);
 
 void* __jnative_obj_alloc(size_t size) {
     if (__builtin_expect(size - 1 < JN_OBJ_MAX && !jn_stats_on && !jn_sites_on, 1)) {
@@ -1686,7 +1686,7 @@ void* __jnative_obj_alloc(size_t size) {
     return jn_obj_alloc_slow(size);
 }
 
-static void* jn_obj_alloc_slow(size_t size) {
+JN_SLOW void* jn_obj_alloc_slow(size_t size) {
     if (size == 0) size = 1;
     if (!jn_obj_ready()) return calloc(1, size);
     void* p;
@@ -1951,7 +1951,7 @@ static void jn_check_free(void* p) {
     if (old != NULL) jn_obj_release(old);
 }
 
-static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
+JN_SLOW __attribute__((noinline)) void jn_obj_free_slow(void* p) {
     if (jn_check_on) {
         jn_check_free(p);
         return;
@@ -1964,7 +1964,7 @@ static __attribute__((noinline)) void jn_obj_free_slow(void* p) {
 }
 
 // Bound retained bytes per size class, including large, rarely reused cells.
-static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
+JN_SLOW __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
     size_t sz = jn_obj_class_size(c);
     size_t per_class = jn_obj_collector ? JN_OBJ_LOCAL_STEP : JN_OBJ_LOCAL_BYTES;
     size_t cap = jn_obj_collector ? 4 * JN_OBJ_LOCAL_STEP : JN_OBJ_LOCAL_TOTAL;
@@ -1989,7 +1989,7 @@ static __attribute__((noinline)) void jn_obj_recycle_limit(unsigned c) {
 }
 
 // Collectors can fill the magazine directly, avoiding a second walk through cold cells.
-static __attribute__((noinline)) JnObjMag* jn_dead_mag_open(unsigned c) {
+JN_SLOW __attribute__((noinline)) JnObjMag* jn_dead_mag_open(unsigned c) {
     size_t full = JN_OBJ_LOCAL_STEP / 2 / jn_obj_class_size(c);
     if (full < JN_MAG_MIN) return NULL;
     jn_dead_mag_full[c] = full < JN_OBJ_FREE_BATCH ? full : JN_OBJ_FREE_BATCH;
@@ -1999,7 +1999,7 @@ static __attribute__((noinline)) JnObjMag* jn_dead_mag_open(unsigned c) {
     return m;
 }
 
-static __attribute__((noinline)) void jn_dead_mag_close(unsigned c) {
+JN_SLOW __attribute__((noinline)) void jn_dead_mag_close(unsigned c) {
     JnObjClass* k = &jn_obj_cls[c];
     JnObjMag* m = jn_dead_mag[c];
     size_t bytes = m->n * jn_obj_class_size(c);
@@ -2088,7 +2088,7 @@ static void**           jn_cc_parked;
 static size_t           jn_cc_parked_n, jn_cc_parked_cap;
 static __thread int     jn_recon_active;
 
-static __attribute__((noinline)) int jn_cc_park(void* p) {
+JN_SLOW __attribute__((noinline)) int jn_cc_park(void* p) {
     if (jn_recon_active || jn_obj_collector || !jn_obj_in_heap(p)) return 0;
     jn_mutex_lock(&jn_cc_park_lock);
     int park = __atomic_load_n(&jn_cc_scan, __ATOMIC_RELAXED);
@@ -2322,7 +2322,7 @@ void __jnative_region_free(int64_t h) {
     jn_region_release(r);
 }
 
-static __attribute__((noinline)) void* jn_region_alloc_slow(JnRegion* r, size_t size) {
+JN_SLOW __attribute__((noinline)) void* jn_region_alloc_slow(JnRegion* r, size_t size) {
     if (size > JN_HEAP_CHUNK) {
         fprintf(stderr, "jnative: region object of %zu bytes exceeds the arena chunk\n", size);
         abort();
@@ -2588,7 +2588,7 @@ void __jnative_share(void* p) {
     jn_mutex_unlock(&jnative_share_lock);
 }
 
-static __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p);
+JN_SLOW __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p);
 
 static inline int32_t jnative_release_shared(void* p) {
     if (__atomic_load_n(&jnative_share_live, __ATOMIC_ACQUIRE) == 0) return 1;
@@ -2610,7 +2610,7 @@ int32_t __jnative_release_owner_object(void* p) {
     return jnative_release_shared(p);
 }
 
-static __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p) {
+JN_SLOW __attribute__((noinline)) int32_t jnative_release_shared_slow(void* p) {
     uintptr_t addr = (uintptr_t)p;
     jn_mutex_lock(&jnative_share_lock);
     int32_t last_owner = 1;
@@ -3143,7 +3143,7 @@ static void jn_own_aim(size_t n) {
     if (n >= limit) __atomic_store_n(&jn_quiet, 0, __ATOMIC_RELAXED);
 }
 
-static JN_SLOW_CALL void jn_own_grow(void* p) {
+JN_SLOW JN_SLOW_CALL void jn_own_grow(void* p) {
     size_t n = (size_t)(jn_own_top - jn_own_list);
     jn_ref_list_fit(&jn_own_list, &jn_own_cap, n + 1);
     jn_own_aim(n);
@@ -3170,8 +3170,8 @@ static inline __attribute__((always_inline)) int jn_owned(void* self) {
     return self != NULL && (*jn_obj_rc_word(self) & JN_RC_PRIVATE) != 0;
 }
 
-static JN_REF_SLOW void jn_publish(void* p);
-static JN_REF_SLOW void jn_edge_inc(void* v);
+JN_SLOW JN_REF_SLOW void jn_publish(void* p);
+JN_SLOW JN_REF_SLOW void jn_edge_inc(void* v);
 
 static int jn_recon_held(void* p) {
     if (jn_recon_set == NULL) return 1;
@@ -3504,7 +3504,7 @@ static JnRcInfo* jn_rc_info_miss(void* key) {
     return jn_rc_info_slow(key);
 }
 
-static __attribute__((noinline)) JnRcInfo* jn_rc_fill_layout(void* key, size_t slot) {
+JN_SLOW __attribute__((noinline)) JnRcInfo* jn_rc_fill_layout(void* key, size_t slot) {
     JN_STAT_INC(jn_stat_layout_misses);
     JnRcInfo* info = jn_rc_info_miss(key);
     jn_rc_mcache[slot].info = info;
@@ -3875,7 +3875,7 @@ static inline void jn_publish_edge(void* ctx, void* v) {
 
 // Hands a private object and everything only reachable through it to all threads. Has to
 // run before the reference that lets them in is stored; count says whether that one counts.
-static JN_REF_SLOW void jn_publish_as(void* p, uint32_t count) {
+JN_SLOW JN_REF_SLOW void jn_publish_as(void* p, uint32_t count) {
     if (!jn_publish_mark(p, count)) return;
     uint64_t done = 0;
     for (void* o = p;; o = jn_decode(jn_publish_work.items[--jn_publish_work.n])) {
@@ -3887,7 +3887,7 @@ static JN_REF_SLOW void jn_publish_as(void* p, uint32_t count) {
     if (jn_stats_on) __atomic_add_fetch(&jn_stat_published, done, __ATOMIC_RELAXED);
 }
 
-static JN_REF_SLOW void jn_publish(void* p) {
+JN_SLOW JN_REF_SLOW void jn_publish(void* p) {
     jn_publish_as(p, 0);
 }
 
@@ -4017,7 +4017,7 @@ static inline int jn_note_idle(void* p) {
             & (JN_RC_COUNT | JN_RC_ZCT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED));
 }
 
-static __attribute__((noinline)) void jn_zct_note_slow(void* p) {
+JN_SLOW __attribute__((noinline)) void jn_zct_note_slow(void* p) {
     JN_STAT_INC(jn_stat_zct_notes);
     // Managed arrays and objects share the header. Only reject here; enqueue still
     // requires a resolved layout, tracking check and the original atomic transition.
@@ -4045,7 +4045,7 @@ static __attribute__((noinline)) void jn_zct_note_slow(void* p) {
     }
 }
 
-static __attribute__((noinline)) void jn_zct_note(void* p) {
+JN_SLOW __attribute__((noinline)) void jn_zct_note(void* p) {
     if (__builtin_expect(!jn_note_idle(p), 0)) jn_zct_note_slow(p);
 }
 
@@ -4182,7 +4182,20 @@ typedef struct JnHoldThread {
     uintptr_t            stack_from;
     uintptr_t            stack_to;
     uintptr_t            regs[JN_SAVED_REGS];
+#ifdef JN_HOTCODE
+    struct JnReloadThread* reload_p;
+#endif
 } JnHoldThread;
+
+#ifdef JN_HOTCODE
+/* Which generation of hot-reloaded code the thread runs, and the old frame that keeps it from moving on. */
+typedef struct JnReloadThread {
+    uint32_t         generation;
+    const uintptr_t* blocked_at;
+    uintptr_t        blocked_by;
+} JnReloadThread;
+static __thread JnReloadThread jn_reload_thread;
+#endif
 
 JN_LINE(uint64_t, jn_epoch, 1);
 #define jn_epoch (jn_epoch_line.v)
@@ -4376,7 +4389,7 @@ static inline __attribute__((always_inline)) uintptr_t jn_stack_pointer(void) {
     return sp;
 }
 
-static __attribute__((noinline)) void jn_ack_self(JnHoldThread* t);
+JN_SLOW __attribute__((noinline)) void jn_ack_self(JnHoldThread* t);
 
 static void jn_ack(JnHoldThread* t) {
     uint64_t e = __atomic_load_n(&jn_epoch, __ATOMIC_SEQ_CST);
@@ -4388,13 +4401,13 @@ static void jn_ack(JnHoldThread* t) {
     __atomic_store_n(&t->acked, e, __ATOMIC_SEQ_CST);
 }
 
-static __attribute__((noinline)) void jn_ack_self(JnHoldThread* t) {
+JN_SLOW __attribute__((noinline)) void jn_ack_self(JnHoldThread* t) {
     jn_save_regs(t->regs);
     t->stack_from = jn_stack_pointer();
     jn_ack(t);
 }
 
-static __attribute__((cold,noinline)) void jn_leave_native(JnHoldThread* t) {
+JN_SLOW __attribute__((cold,noinline)) void jn_leave_native(JnHoldThread* t) {
     for (;;) {
         int st = JN_TS_NATIVE;
         if (__atomic_compare_exchange_n(&t->state, &st, JN_TS_RUNNING, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
@@ -4582,7 +4595,7 @@ static int jn_recon_open(void) {
         && __atomic_load_n(&jn_recon_next, __ATOMIC_RELAXED) < __atomic_load_n(&jn_sealed_n, __ATOMIC_RELAXED);
 }
 
-static __attribute__((noinline)) void jn_recon_help(void) {
+JN_SLOW __attribute__((noinline)) void jn_recon_help(void) {
     jn_mutex_lock(&jn_hold_list_lock);
     int join = jn_recon_open();
     if (join) jn_recon_workers++;
@@ -4860,7 +4873,7 @@ static int jn_recon_try(JnHoldThread* self) {
 
 // Not inlined: its large frame would become part of the waiting and polling functions, and
 // the scan of the stack would take what lies unused in there for references.
-static __attribute__((noinline)) void jn_recon_step(JnHoldThread* self) {
+JN_SLOW __attribute__((noinline)) void jn_recon_step(JnHoldThread* self) {
     // Avoid contending on the gate and rescanning the list on every call
     // while the same mutator has yet to acknowledge, block or exit.
     JnHoldThread* pending = __atomic_load_n(&jn_recon_waiting_for, __ATOMIC_ACQUIRE);
@@ -4913,7 +4926,7 @@ static void jn_idle_reconcile(void) {
 #endif
 }
 
-static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t);
+JN_SLOW __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t);
 
 static inline void jn_safepoint(JnHoldThread* t) {
     jn_safepoint_ack(t);
@@ -4921,7 +4934,7 @@ static inline void jn_safepoint(JnHoldThread* t) {
 }
 
 // Pace producers in proportion to the garbage the collector still has to process.
-static __attribute__((cold,noinline)) void jn_backlog_pause(double excess) {
+JN_SLOW __attribute__((cold,noinline)) void jn_backlog_pause(double excess) {
     void* token = __jnative_block_begin();
     if (token == NULL) return;
     double ms = excess * excess;
@@ -4935,7 +4948,7 @@ static __attribute__((cold,noinline)) void jn_backlog_pause(double excess) {
     __jnative_block_end(token);
 }
 
-static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
+JN_SLOW __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
     if (jn_recon_active || jn_own_busy) return;
     if ((size_t)(jn_own_top - jn_own_list) >= (jn_own_limit ? jn_own_limit : JN_OWN_LIMIT)) jn_own_collect(t);
 #if defined(__linux__) || defined(_WIN32)
@@ -4957,7 +4970,7 @@ static __attribute__((noinline)) void jn_safepoint_slow(JnHoldThread* t) {
         || jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= jn_zct_start()) jn_recon_step(t);
 }
 
-static __attribute__((noinline)) JnHoldThread* jn_block_prepare(void) {
+JN_SLOW __attribute__((noinline)) JnHoldThread* jn_block_prepare(void) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL || __atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING || jn_recon_active) return NULL;
     if (!jn_waits_events || (size_t)(jn_own_top - jn_own_list) >= JN_OWN_DEFER) jn_own_settle(t);
@@ -5201,7 +5214,7 @@ static int jn_below_tls(struct dl_phdr_info* info, size_t size, void* top) {
 }
 #endif
 
-static __attribute__((cold,noinline)) JnHoldThread* jn_hold_register(void) {
+JN_SLOW __attribute__((cold,noinline)) JnHoldThread* jn_hold_register(void) {
     JnHoldThread* t;
     jn_mutex_lock(&jn_hold_list_lock);
     for (t = jn_hold_threads; t != NULL; t = t->next) {
@@ -5227,6 +5240,9 @@ static __attribute__((cold,noinline)) JnHoldThread* jn_hold_register(void) {
     t->lists_pp = &jn_frame_lists;
     t->frames_pp = &jn_hold_frames;
     t->frames_n_p = &jn_hold_frame_n;
+#ifdef JN_HOTCODE
+    t->reload_p = &jn_reload_thread;
+#endif
     t->snap_n = 0;
     memset(t->regs, 0, sizeof(t->regs));
     jn_on_own_stack(t);
@@ -5327,7 +5343,7 @@ static void jn_hold_pop_to(int keep) {
     while (jn_hold_frame_n > keep) jn_hold_pop_record();
 }
 
-static __attribute__((cold,noinline)) void jn_grow_frames(void) {
+JN_SLOW __attribute__((cold,noinline)) void jn_grow_frames(void) {
     int cap = jn_hold_frame_cap == 0 ? 64 : jn_hold_frame_cap * 2;
     JnHoldFrame* grown = (JnHoldFrame*)realloc(jn_hold_frames, (size_t)cap * sizeof(JnHoldFrame));
     if (grown == NULL) __jnative_throw_out_of_memory_error_ctx("__jnative_rc_frame_enter");
@@ -5335,7 +5351,7 @@ static __attribute__((cold,noinline)) void jn_grow_frames(void) {
     jn_hold_frame_cap = cap;
 }
 
-static __attribute__((cold,noinline)) JnHoldChunk* jn_next_chunk(JnHoldChunk* c, size_t n) {
+JN_SLOW __attribute__((cold,noinline)) JnHoldChunk* jn_next_chunk(JnHoldChunk* c, size_t n) {
     JnHoldChunk* next = c->next;
     if (next == NULL || next->cap < n) {
         JnHoldChunk* fresh = jn_hold_new_chunk(n > JN_HOLD_CHUNK ? n : JN_HOLD_CHUNK);
@@ -5368,7 +5384,7 @@ static JnHoldFrame* jn_current_frame(void) {
     return jn_push_record(0);
 }
 
-static JN_SLOW_CALL void** jn_frame_enter_slow(int32_t n) {
+JN_SLOW JN_SLOW_CALL void** jn_frame_enter_slow(int32_t n) {
     JnHoldThread* self = jn_hold_thread();
     if (__atomic_load_n(&self->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(self);
     jn_poll_rearm(1);
@@ -5420,7 +5436,7 @@ void __jnative_rc_hold(void** hold, void* object) {
 }
 
 // Lifetime statistics count in the shared paths only.
-static JN_SLOW_CALL int jn_born_traced(void* object) {
+JN_SLOW JN_SLOW_CALL int jn_born_traced(void* object) {
     if (jn_classes) jn_class_event(object, JN_BIRTH);
     if (!jn_birth) return 0;
     *jn_obj_rc_word(object) &= ~JN_RC_PRIVATE;
@@ -5468,7 +5484,7 @@ void** __jnative_rc_forward_enter(void) {
     return __builtin_expect(!__atomic_load_n(&jn_quiet, __ATOMIC_RELAXED), 0) ? jn_frame_enter_slow(1) : NULL;
 }
 
-static JN_SLOW_CALL void jn_frame_return_slow(void** holds, void* ret) {
+JN_SLOW JN_SLOW_CALL void jn_frame_return_slow(void** holds, void* ret) {
     JnHoldThread* t = jn_hold_self;
     if (t == NULL) return;
     jn_hold_assign(&t->ret, ret);
@@ -5499,7 +5515,7 @@ void __jnative_rc_forward(void** frame, void* ret) {
     if (frame) jn_frame_return(frame, 1, ret);
 }
 
-static JN_SLOW_CALL void jn_poll_slow(void) {
+JN_SLOW JN_SLOW_CALL void jn_poll_slow(void) {
     JnHoldThread* t = jn_hold_thread();
     if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(t);
     jn_poll_rearm(!jn_native_top());
@@ -5512,7 +5528,7 @@ void __jnative_rc_poll(void) {
 
 // A frameless method has no safepoint after loading its result. Publish the
 // result before acknowledging, with the pin a native caller expects.
-static JN_SLOW_CALL void jn_leaf_return_slow(void* ret) {
+JN_SLOW JN_SLOW_CALL void jn_leaf_return_slow(void* ret) {
     JnHoldThread* t = jn_hold_thread();
     if (__atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING) jn_leave_native(t);
     jn_hold_assign(&t->ret, ret);
@@ -5749,15 +5765,15 @@ void* __jnative_rc_load_ret_ref(void* slot) {
     return v;
 }
 
-static JN_REF_SLOW void jn_store_acquire_slow(void* self, void* slot, void* value) {
+JN_SLOW JN_REF_SLOW void jn_store_acquire_slow(void* self, void* slot, void* value) {
     jn_ref_acquire_at(self, slot, value);
 }
 
-static JN_REF_SLOW void jn_store_release_slow(void* self, void* slot, void* old) {
+JN_SLOW JN_REF_SLOW void jn_store_release_slow(void* self, void* slot, void* old) {
     jn_ref_release_at(self, slot, old);
 }
 
-static JN_REF_SLOW void jn_store_acquire_rare(void* self, void* slot, void* value) {
+JN_SLOW JN_REF_SLOW void jn_store_acquire_rare(void* self, void* slot, void* value) {
     if (value == self) return;
     if (jn_is_private(*jn_obj_rc_word(value))) {
         jn_publish_as(value, 1);
@@ -5795,7 +5811,7 @@ static inline __attribute__((always_inline)) void jn_store_acquire(void* self, v
     if (!(w & JN_RC_IMMORTAL)) jn_store_acquire_rare(self, slot, value);
 }
 
-static JN_REF_SLOW int jn_release_rare(void* old) {
+JN_SLOW JN_REF_SLOW int jn_release_rare(void* old) {
     if (jn_is_private(*jn_obj_rc_word(old))) return 1;
     if (__builtin_expect(jn_obj_in_heap(old) && jn_birth == NULL && !jn_recon_active, 1)) {
         uint32_t* word = jn_obj_rc_word(old);
@@ -5879,7 +5895,7 @@ void* __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self)
     return old;
 }
 
-static JN_REF_SLOW void jn_capture_slow(void* closure, void* value) {
+JN_SLOW JN_REF_SLOW void jn_capture_slow(void* closure, void* value) {
     if (jn_on_own_stack(value)) __jnative_rc_pin(closure);
     else if (!jn_owned(closure)) jn_store_acquire(closure, NULL, value);
 }
@@ -5893,7 +5909,7 @@ void __jnative_rc_capture(void* closure, void* value) {
     jn_capture_slow(closure, value);
 }
 
-static JN_REF_SLOW void jn_store_shared(void* slot, void* value, void* self) {
+JN_SLOW JN_REF_SLOW void jn_store_shared(void* slot, void* value, void* self) {
     if (value != NULL) {
         jn_ref_t enc = jn_encode(value);
         if (__atomic_load_n((jn_ref_t*)slot, __ATOMIC_RELAXED) == enc) {
@@ -5905,12 +5921,12 @@ static JN_REF_SLOW void jn_store_shared(void* slot, void* value, void* self) {
     jn_store_release(self, slot, jn_ref_xchg(slot, value));
 }
 
-static JN_REF_SLOW void jn_store_fresh_shared(void* slot, void* value, void* self) {
+JN_SLOW JN_REF_SLOW void jn_store_fresh_shared(void* slot, void* value, void* self) {
     jn_store_acquire(self, slot, value);
     jn_ref_put(slot, value);
 }
 
-static JN_REF_SLOW void jn_edge_inc(void* v) {
+JN_SLOW JN_REF_SLOW void jn_edge_inc(void* v) {
     jn_store_acquire(NULL, NULL, v);
 }
 
@@ -6875,7 +6891,7 @@ static _Unwind_Reason_Code jn_unwind_step(int version, _Unwind_Action actions, _
     return _URC_NO_REASON;
 }
 
-static __attribute__((noinline)) void jn_raise(void) {
+JN_SLOW __attribute__((noinline)) void jn_raise(void) {
     memset(&jn_unwinding, 0, sizeof(jn_unwinding));
     _Unwind_ForcedUnwind(&jn_unwinding, jn_unwind_step, NULL);
 }
@@ -7173,6 +7189,11 @@ static const FunctionIndexSortedEntry* function_index_lookup(uintptr_t pc) {
     return &function_index_sorted[lo - 1];
 }
 
+#ifdef JN_HOTCODE
+#include "jnative_runtime/jit/env.c"
+#include "jnative_runtime/jit/code.c"
+#endif
+
 static uintptr_t function_start(uintptr_t pc) {
 #if defined(_WIN32)
     DWORD64 base = 0;
@@ -7183,8 +7204,63 @@ static uintptr_t function_start(uintptr_t pc) {
 #endif
 }
 
+#ifdef JN_HOTCODE
+/* Methods that hot reload added: rows after those of the image. */
+typedef struct {
+    JNativeFunctionEntry entry;
+    const char*          method;
+    const char*          descriptor;
+    int32_t              access;
+} JnReloadRow;
+
+static JnReloadRow jn_reload_rows[4096];
+static int64_t     jn_reload_row_count;
+
+static void jn_reload_row(uint64_t code, const char* symbol, void* cls, const char* method, const char* descriptor, int32_t access) {
+    int64_t n = jn_reload_row_count;
+    for (int64_t i = 0; i < n; i++) if (strcmp(jn_reload_rows[i].entry.symbol, symbol) == 0) return;
+    if (n == 4096) return;
+    jn_reload_rows[n] = (JnReloadRow){{(void*)(uintptr_t)code, symbol, (ReflectionClass*)cls}, method, descriptor, access};
+    __atomic_store_n(&jn_reload_row_count, n + 1, __ATOMIC_RELEASE);
+}
+
+int __jnative_function_added(int64_t row, const char** method, const char** descriptor, int32_t* access) {
+    if (row < jnative_function_index_size) return 0;
+    const JnReloadRow* r = &jn_reload_rows[row - jnative_function_index_size];
+    *method = r->method;
+    *descriptor = r->descriptor;
+    *access = r->access;
+    return 1;
+}
+#else
+int __jnative_function_added(int64_t row, const char** method, const char** descriptor, int32_t* access) {
+    (void)row, (void)method, (void)descriptor, (void)access;
+    return 0;
+}
+#endif
+
+const JNativeFunctionEntry* __jnative_function_entry(int64_t row) {
+#ifdef JN_HOTCODE
+    if (row >= jnative_function_index_size) return &jn_reload_rows[row - jnative_function_index_size].entry;
+#endif
+    return &jnative_function_index[row];
+}
+
 static int64_t function_row_lookup(uintptr_t pc) {
     jn_once(&function_index_once, build_function_index);
+#ifdef JN_HOTCODE
+    if (jn_in_arena(pc)) {
+        const JnCodeRange* r = jn_code_range(pc - 1);
+        if (r == NULL) return -1;
+        if (r->origin == 0) {
+            int64_t added = __atomic_load_n(&jn_reload_row_count, __ATOMIC_ACQUIRE);
+            while (added > 0 && strcmp(jn_reload_rows[added - 1].entry.symbol, r->name) != 0) added--;
+            return added > 0 ? jnative_function_index_size + added - 1 : -1;
+        }
+        const FunctionIndexSortedEntry* e = function_index_lookup(r->origin);
+        return e && function_pc(e) == r->origin ? (int64_t)e->row : -1;
+    }
+#endif
     uintptr_t start = function_start(pc);
     const FunctionIndexSortedEntry* e = function_index_lookup(start ? start : pc);
     return e && (!start || function_pc(e) == start) ? (int64_t)e->row : -1;
@@ -7214,7 +7290,7 @@ int __jnative_function_at_address(uintptr_t pc,
                                   ReflectionClass** out_cls) {
     int64_t row = __jnative_function_row(pc);
     if (row < 0) return 0;
-    const JNativeFunctionEntry* e = &jnative_function_index[row];
+    const JNativeFunctionEntry* e = __jnative_function_entry(row);
     if (e->symbol == NULL) return 0;
     if (out_symbol != NULL) *out_symbol = e->symbol;
     if (out_cls    != NULL) *out_cls    = e->cls;
@@ -7338,6 +7414,16 @@ static void __jnative_print_frame(uint64_t rip, int index) {
     memset(&dli, 0, sizeof(dli));
     char line[4096];
     int n;
+#ifdef JN_HOTCODE
+    const JnCodeRange* patched = jn_in_arena(rip) ? jn_code_range(rip) : NULL;
+    if (patched != NULL) {
+        n = snprintf(line, sizeof(line), "\t#%-2d  %s (replaced code+0x%lx)  [0x%lx]\n", index, patched->name,
+            (unsigned long)(rip - patched->start), (unsigned long)rip);
+        if (n > (int)sizeof(line) - 1) n = sizeof(line) - 1;
+        if (n > 0) (void)!write(2, line, (size_t)n);
+        return;
+    }
+#endif
     if (jn_dladdr((void*)(uintptr_t)rip, &dli) && dli.dli_sname) {
         char demangled[1024];
         __jnative_demangle(dli.dli_sname, demangled, sizeof(demangled));
@@ -7753,9 +7839,7 @@ static void jn_faultmap_locate(void) {
     close(fd);
 }
 
-static uint64_t jn_faultmap_find(uint64_t pc) {
-    const char* p = (const char*)__atomic_load_n(&jn_faultmap_start, __ATOMIC_ACQUIRE);
-    const char* end = (const char*)__atomic_load_n(&jn_faultmap_end, __ATOMIC_RELAXED);
+static uint64_t jn_faultmap_search(uint64_t pc, const char* p, const char* end) {
     while (p != NULL && end - p >= 8 && p[0] == 1) {
         uint32_t functions;
         memcpy(&functions, p + 4, 4);
@@ -7777,6 +7861,21 @@ static uint64_t jn_faultmap_find(uint64_t pc) {
         }
     }
     return 0;
+}
+
+static uint64_t jn_faultmap_find(uint64_t pc) {
+#ifdef JN_HOTCODE
+    if (jn_in_arena(pc)) {
+        for (uint32_t i = __atomic_load_n(&jn_code_faultmap_count, __ATOMIC_ACQUIRE); i > 0; i--) {
+            const char* map = (const char*)(uintptr_t)jn_code_faultmaps[i - 1].address;
+            uint64_t handler = jn_faultmap_search(pc, map, map + jn_code_faultmaps[i - 1].size);
+            if (handler != 0) return handler;
+        }
+        return 0;
+    }
+#endif
+    const char* start = (const char*)__atomic_load_n(&jn_faultmap_start, __ATOMIC_ACQUIRE);
+    return jn_faultmap_search(pc, start, (const char*)__atomic_load_n(&jn_faultmap_end, __ATOMIC_RELAXED));
 }
 
 static int jn_resume_null_check(siginfo_t* info, void* ucontext) {
@@ -7907,6 +8006,21 @@ static void jnative_tune_malloc(void) {
 }
 #endif
 
+#ifdef JN_JIT
+#include "jnative_runtime/jit/profile.c"
+#include "jnative_runtime/jit/jit.c"
+#endif
+#ifdef JN_HOTCODE
+#include "jnative_runtime/jit/reload.c"
+#endif
+#if !defined(JN_JIT) && defined(__linux__)
+static void jn_jit_start(void) {
+    const char* mode = getenv("JN_JIT");
+    if (mode != NULL && mode[0] != '\0' && strcasecmp(mode, "off") != 0)
+        fprintf(stderr, "[jnative] JN_JIT has no effect: this program was built without the JIT\n");
+}
+#endif
+
 __attribute__((constructor))
 static void __jnative_auto_init(void) {
 #if defined(__GLIBC__)
@@ -7917,6 +8031,12 @@ static void __jnative_auto_init(void) {
     jnative_apply_ref_fixups();
     signal(SIGPIPE, SIG_IGN);
     __jnative_install_fatal_handlers();
+#if defined(__linux__)
+    jn_jit_start();
+#endif
+#ifdef JN_HOTCODE
+    jn_reload_start();
+#endif
     __jnative_run_all_initializers();
 }
 
@@ -8432,7 +8552,7 @@ int __jnative_is_class_mirror(const void* ptr) {
     return jnative_mirror_lookup(ptr);
 }
 
-static __attribute__((noinline)) int jnative_mirror_lookup(const void* ptr) {
+JN_SLOW __attribute__((noinline)) int jnative_mirror_lookup(const void* ptr) {
     if (ptr == NULL) return 0;
     // The generated mirror registry is immutable. Cache both outcomes
     // without dereferencing arbitrary pointers supplied by native callers.

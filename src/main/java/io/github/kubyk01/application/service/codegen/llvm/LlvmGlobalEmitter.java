@@ -4,7 +4,8 @@ import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.C
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
-import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.reload.ReloadRefusedException;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
@@ -274,6 +275,25 @@ public class LlvmGlobalEmitter {
     private final Map<String, Integer> interfaceIds = new ConcurrentHashMap<>();
     private int nextInterfaceId = 0;
     private final Map<String, Integer> interfaceColumns = new HashMap<>();
+
+    /**
+     * Numbers that generated code and data contain, and the unit of each class. A reload has to keep those of the
+     * running program.
+     */
+    public record Ids(Map<String, Integer> types, Map<String, Integer> interfaces, Map<String, Integer> columns,
+                      int columnCount, Map<String, String> units) {
+        public static final Ids NONE = new Ids(Map.of(), Map.of(), Map.of(), 0, Map.of());
+    }
+
+    private Ids known = Ids.NONE;
+
+    void setKnownIds(Ids ids) {
+        known = ids;
+    }
+
+    Ids ids(Map<String, String> units) {
+        return new Ids(typeIds(), interfaceIds, interfaceColumns, interfaceColumnCount, units);
+    }
     private int interfaceColumnCount;
     private volatile boolean layoutsBuilt = false;
 
@@ -642,11 +662,12 @@ public class LlvmGlobalEmitter {
             List<String> ifaceNames = new ArrayList<>(needed);
             Collections.sort(ifaceNames);
             interfaceIds.clear();
-            nextInterfaceId = 0;
+            interfaceIds.putAll(known.interfaces());
+            nextInterfaceId = known.interfaces().values().stream().mapToInt(id -> id + 1).max().orElse(0);
             for (String name : ifaceNames) {
                 ClassNode cn = resolver.getClassNode(name);
                 if (cn == null || !cn.isInterface()) continue;
-                interfaceIds.put(name, nextInterfaceId++);
+                if (!interfaceIds.containsKey(name)) interfaceIds.put(name, nextInterfaceId++);
                 getOrBuildInterfaceLayout(name);
             }
             layoutsBuilt = true;
@@ -831,8 +852,18 @@ public class LlvmGlobalEmitter {
         for (LambdaInfo info : lambdaRegistry.values()) closures.add(new TreeSet<>(info.superInterfaces));
         Map<String, List<BitSet>> users = new TreeMap<>();
         Map<String, Integer> widest = new HashMap<>();
+        interfaceColumns.putAll(known.columns());
+        interfaceColumnCount = known.columnCount();
         for (Set<String> names : closures) {
             BitSet taken = new BitSet();
+            for (String name : names) {
+                Integer column = known.columns().get(name);
+                if (column != null && taken.get(column)) {
+                    throw new ReloadRefusedException("a new class implements " + name
+                        + " together with interfaces that no class of the running program combines with it");
+                }
+                if (column != null) taken.set(column);
+            }
             for (String name : names) {
                 users.computeIfAbsent(name, k -> new ArrayList<>()).add(taken);
                 widest.merge(name, names.size(), Math::max);
@@ -842,6 +873,7 @@ public class LlvmGlobalEmitter {
         order.sort(Comparator.comparing((String name) -> widest.get(name))
                 .thenComparing(name -> users.get(name).size()).reversed());
         for (String name : order) {
+            if (known.columns().containsKey(name)) continue;
             BitSet used = new BitSet();
             for (BitSet taken : users.get(name)) used.or(taken);
             int column = used.nextClearBit(0);
@@ -854,7 +886,8 @@ public class LlvmGlobalEmitter {
     private String emitInterfaceColumns(StringBuilder sb, String className, List<String> ifaces,
                                         List<String> tables, List<Integer> lengths) {
         if (ifaces.isEmpty()) return "null";
-        String[] row = new String[interfaceColumnCount];
+        int width = ifaces.stream().mapToInt(name -> interfaceColumns.get(name) + 1).max().orElse(0);
+        String[] row = new String[Math.max(width, known == Ids.NONE ? interfaceColumnCount : known.columnCount())];
         Arrays.fill(row, "i8** null");
         for (int i = 0; i < ifaces.size(); i++) {
             row[interfaceColumns.get(ifaces.get(i))] = "i8** bitcast ([" + lengths.get(i) + " x i8*]* "
@@ -898,18 +931,19 @@ public class LlvmGlobalEmitter {
         Comparator<ClassNode> order = Comparator.comparing((ClassNode cls) -> String.join(",", new TreeSet<>(cls.getInterfaces())))
                 .thenComparing(ClassNode::getName);
         children.values().forEach(list -> list.sort(order.reversed()));
-        Map<String, Integer> ids = new HashMap<>();
+        Map<String, Integer> ids = new HashMap<>(known.types());
+        int[] next = {known.types().values().stream().mapToInt(id -> id + 1).max().orElse(1)};
         Deque<ClassNode> pending = new ArrayDeque<>(children.getOrDefault("", List.of()));
         while (!pending.isEmpty()) {
             ClassNode cls = pending.pop();
-            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.put(cls.getName(), ids.size() + 1);
+            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.computeIfAbsent(cls.getName(), k -> next[0]++);
             children.getOrDefault(cls.getName(), List.of()).forEach(pending::push);
         }
         lambdaRegistry.values().stream()
                 .filter(info -> info.lambdaClassName != null)
                 .sorted(Comparator.comparing((LambdaInfo info) -> info.superInterfaces == null ? "" : String.join(",", new TreeSet<>(info.superInterfaces)))
                         .thenComparing(info -> info.lambdaClassName))
-                .forEach(info -> ids.putIfAbsent(info.lambdaClassName, ids.size() + 1));
+                .forEach(info -> ids.computeIfAbsent(info.lambdaClassName, k -> next[0]++));
         return typeIds = ids;
     }
 

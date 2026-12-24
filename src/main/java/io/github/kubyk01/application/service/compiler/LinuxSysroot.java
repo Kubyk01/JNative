@@ -65,7 +65,8 @@ final class LinuxSysroot {
 
         System.out.println("Downloading Linux sysroot (Debian " + RELEASE + " " + debArch + ") to " + root + " ...");
         HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
-        Map<String, String[]> debs = findPackages(http, debArch);
+        Map<String, String[]> debs = findPackages(http,
+                MIRROR + "dists/" + RELEASE + "/main/binary-" + debArch + "/Packages.xz", PACKAGES::contains);
 
         // Build in a temp dir and rename, so an interrupted download never leaves a half sysroot behind.
         Files.createDirectories(root.getParent());
@@ -76,38 +77,47 @@ final class LinuxSysroot {
             String[] info = debs.get(pkg);
             if (info == null) throw new IOException("Package '" + pkg + "' not found in Debian " + RELEASE + " " + debArch);
             System.out.println("  " + pkg);
-            byte[] deb = download(http, MIRROR + info[0]);
-            String sha = HexFormat.of().formatHex(sha256(deb));
-            if (!sha.equalsIgnoreCase(info[1])) {
-                throw new IOException("SHA256 mismatch for " + info[0] + ": expected " + info[1] + ", got " + sha);
-            }
-            extractDeb(deb, tmp, symlinks);
+            extractDeb(downloadDeb(http, MIRROR, info), tmp, symlinks);
         }
         materializeSymlinks(tmp, symlinks);
         rewriteLinkerScripts(tmp, root);
-        Files.writeString(tmp.resolve(".complete"), RELEASE + " " + debArch + "\n");
+        publish(tmp, root, RELEASE + " " + debArch);
+        return root.toString();
+    }
+
+    static void publish(Path tmp, Path root, String marker) throws IOException {
+        Files.writeString(tmp.resolve(".complete"), marker + "\n");
         try {
             Files.move(tmp, root, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             if (!Files.exists(root.resolve(".complete"))) throw e; // a parallel build finished first
             deleteTree(tmp);
         }
-        return root.toString();
+    }
+
+    static byte[] downloadDeb(HttpClient http, String mirror, String[] info) throws IOException, InterruptedException {
+        byte[] deb = download(http, mirror + info[0]);
+        String sha = HexFormat.of().formatHex(sha256(deb));
+        if (!sha.equalsIgnoreCase(info[1])) {
+            throw new IOException("SHA256 mismatch for " + info[0] + ": expected " + info[1] + ", got " + sha);
+        }
+        return deb;
     }
 
     /** package name -> {pool path, sha256}, from the release's Packages index. */
     // shortcut: trusts HTTPS for Packages.xz instead of verifying the signed InRelease; add GPG check if the mirror becomes configurable.
-    private static Map<String, String[]> findPackages(HttpClient http, String debArch)
+    static Map<String, String[]> findPackages(HttpClient http, String indexUrl,
+                                              java.util.function.Predicate<String> wanted)
             throws IOException, InterruptedException {
-        byte[] index = download(http, MIRROR + "dists/" + RELEASE + "/main/binary-" + debArch + "/Packages.xz");
+        InputStream index = new java.io.ByteArrayInputStream(download(http, indexUrl));
         Map<String, String[]> result = new HashMap<>();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                new XZInputStream(new java.io.ByteArrayInputStream(index)), StandardCharsets.UTF_8))) {
+                indexUrl.endsWith(".xz") ? new XZInputStream(index) : new GZIPInputStream(index), StandardCharsets.UTF_8))) {
             String pkg = null, file = null, sha = null, line;
             do {
                 line = r.readLine();
                 if (line == null || line.isEmpty()) {
-                    if (pkg != null && file != null && sha != null && PACKAGES.contains(pkg)) {
+                    if (pkg != null && file != null && sha != null && wanted.test(pkg)) {
                         result.put(pkg, new String[]{file, sha});
                     }
                     pkg = file = sha = null;
@@ -123,7 +133,7 @@ final class LinuxSysroot {
         return result;
     }
 
-    private static byte[] download(HttpClient http, String url) throws IOException, InterruptedException {
+    static byte[] download(HttpClient http, String url) throws IOException, InterruptedException {
         HttpResponse<byte[]> resp = http.send(HttpRequest.newBuilder(URI.create(url)).build(),
                 HttpResponse.BodyHandlers.ofByteArray());
         if (resp.statusCode() != 200) throw new IOException("HTTP " + resp.statusCode() + " for " + url);
@@ -134,6 +144,11 @@ final class LinuxSysroot {
 
     /** A .deb is an ar archive; the files live in its data.tar.{xz,gz} member. */
     static void extractDeb(byte[] deb, Path dest, Map<Path, String> symlinks) throws IOException {
+        extractDeb(deb, dest, symlinks, name -> true);
+    }
+
+    static void extractDeb(byte[] deb, Path dest, Map<Path, String> symlinks,
+                           java.util.function.Predicate<String> keep) throws IOException {
         if (deb.length < 8 || !new String(deb, 0, 8, StandardCharsets.US_ASCII).equals("!<arch>\n")) {
             throw new IOException("Not a .deb (ar) archive");
         }
@@ -150,7 +165,7 @@ final class LinuxSysroot {
                         : name.equals("data.tar") ? raw
                         : null;
                 if (in == null) throw new IOException("Unsupported .deb member compression: " + name);
-                extractTar(new BufferedInputStream(in), dest, symlinks);
+                extractTar(new BufferedInputStream(in), dest, symlinks, keep);
                 return;
             }
             pos = data + size + (size & 1); // ar members are 2-byte aligned
@@ -292,7 +307,7 @@ final class LinuxSysroot {
         }
     }
 
-    private static void deleteTree(Path dir) {
+    static void deleteTree(Path dir) {
         try (Stream<Path> s = Files.walk(dir)) {
             s.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
                 try { Files.deleteIfExists(p); } catch (IOException ignored) { }
@@ -376,7 +391,7 @@ final class LinuxSysroot {
         }
     }
 
-    private static byte[] sha256(byte[] data) {
+    static byte[] sha256(byte[] data) {
         try {
             return MessageDigest.getInstance("SHA-256").digest(data);
         } catch (NoSuchAlgorithmException e) {

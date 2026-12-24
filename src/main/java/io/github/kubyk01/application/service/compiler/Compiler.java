@@ -1,6 +1,9 @@
 package io.github.kubyk01.application.service.compiler;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.reload.ReloadRefusedException;
+import io.github.kubyk01.application.service.reload.Snapshot;
+import io.github.kubyk01.application.service.codegen.llvm.HotCode;
 import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
@@ -42,6 +45,7 @@ public class Compiler implements CompilerPort {
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
     private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
     private static final String RUNTIME_DIR_RESOURCE_PATH = "jnative_runtime";
+    private static final String JIT_SHIM_RESOURCE_PATH = RUNTIME_DIR_RESOURCE_PATH + "/jit/llvm.cpp";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 
@@ -116,7 +120,8 @@ public class Compiler implements CompilerPort {
                                int cores,
                                int optimizationLevel,
                                String ltoMode,
-                               TargetPlatform targetPlatform)
+                               TargetPlatform targetPlatform,
+                               Snapshot snapshot)
         throws IOException, InterruptedException {
 
         final int effectiveCores = (cores <= 0) ? 1 : cores;
@@ -128,16 +133,19 @@ public class Compiler implements CompilerPort {
         final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
+        if (snapshot != null && (!thinLtoEnabled || !HotCode.supports(target))) {
+            throw new IllegalArgumentException("--snapshot needs -flto=thin and the target x86_64-pc-linux-gnu");
+        }
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
              RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(
                  resolver.getInputPath(), resolver.getScannedJars(), workspace.path())) {
             Path tempDir = workspace.path();
             String compiler = detectCompiler(target);
-            Path thinLtoCacheDir = thinLtoEnabled
-                ? resolveThinLtoCacheDir(compiler, target) : null;
-            String thinLtoCachePolicy = thinLtoEnabled
-                ? resolveThinLtoCachePolicy() : null;
+            Path thinLtoCacheDir = snapshot != null ? snapshot.cache()
+                : thinLtoEnabled ? resolveThinLtoCacheDir(compiler, target) : null;
+            String thinLtoCachePolicy = snapshot != null ? KEEP_EVERYTHING
+                : thinLtoEnabled ? resolveThinLtoCachePolicy() : null;
 
             MsvcToolchain msvcToolchain = null;
             String sysroot = null;
@@ -160,47 +168,7 @@ public class Compiler implements CompilerPort {
             // ------------------------------------------------------------------
             // 1. Extract runtime, headers, JNI bridge.
             // ------------------------------------------------------------------
-            Path runtimeSource = extractResource(
-                RUNTIME_SOURCE_RESOURCE_PATH,
-                tempDir.resolve(RUNTIME_SOURCE_RESOURCE_PATH));
-            extractResource(
-                RUNTIME_HEADER_RESOURCE_PATH,
-                tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
-            extractResource(
-                LAYOUT_HEADER_RESOURCE_PATH,
-                tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
-            extractResourceDir(RUNTIME_DIR_RESOURCE_PATH, tempDir.resolve(RUNTIME_DIR_RESOURCE_PATH));
-            Path jniBridgeSource = extractResource(
-                JNI_BRIDGE_RESOURCE_PATH,
-                tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
-            Path embeddedRuntimeSource = extractResource(EMBEDDED_RUNTIME_RESOURCE_PATH,
-                tempDir.resolve(EMBEDDED_RUNTIME_RESOURCE_PATH));
-
-            Path portabilityDir = tempDir.resolve("jnative_portability");
-            Files.createDirectories(portabilityDir);
-
-            extractResource(
-                PLATFORM_HEADER_RESOURCE_PATH,
-                portabilityDir.resolve("jnative_platform.h"));
-            extractResource(
-                DLFCN_HEADER_RESOURCE_PATH,
-                portabilityDir.resolve("jnative_dlfcn_win32.h"));
-            Path platformSource = extractResource(
-                PLATFORM_SOURCE_RESOURCE_PATH,
-                portabilityDir.resolve("jnative_platform.c"));
-            extractResource(
-                PORTABILITY_HEADER_RESOURCE_PATH,
-                portabilityDir.resolve("jnative_portability.h"));
-            Path portabilitySource;
-            if (target.isWindows()) {
-                portabilitySource = extractResource(
-                    PORTABILITY_WINDOWS_SOURCE_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_portability_windows.c"));
-            } else {
-                portabilitySource = extractResource(
-                    PORTABILITY_POSIX_SOURCE_RESOURCE_PATH,
-                    portabilityDir.resolve("jnative_portability_posix.c"));
-            }
+            RuntimeSources runtime = extractRuntime(tempDir, target);
 
             // ------------------------------------------------------------------
             // 2. Extract per-class native sources.
@@ -213,15 +181,16 @@ public class Compiler implements CompilerPort {
             // 3. Build the compile-task list.
             // ------------------------------------------------------------------
             List<CompileTask> tasks = new ArrayList<>();
+            List<String> jitArguments = new ArrayList<>();
 
             Path cDir = tempDir.resolve("c");
             Files.createDirectories(cDir);
 
-            tasks.add(new CompileTask(runtimeSource, cDir.resolve("jnative_runtime.o"), SourceKind.C));
-            tasks.add(new CompileTask(platformSource, cDir.resolve("jnative_platform.o"), SourceKind.C));
-            tasks.add(new CompileTask(portabilitySource, cDir.resolve("jnative_portability.o"), SourceKind.C));
-            tasks.add(new CompileTask(jniBridgeSource, cDir.resolve("jnative_jni_bridge.o"), SourceKind.C));
-            tasks.add(new CompileTask(embeddedRuntimeSource, cDir.resolve("jnative_embedded_runtime.o"), SourceKind.C));
+            tasks.add(new CompileTask(runtime.runtime(), cDir.resolve("jnative_runtime.o"), SourceKind.C));
+            tasks.add(new CompileTask(runtime.platform(), cDir.resolve("jnative_platform.o"), SourceKind.C));
+            tasks.add(new CompileTask(runtime.portability(), cDir.resolve("jnative_portability.o"), SourceKind.C));
+            tasks.add(new CompileTask(runtime.jniBridge(), cDir.resolve("jnative_jni_bridge.o"), SourceKind.C));
+            tasks.add(new CompileTask(runtime.embedded(), cDir.resolve("jnative_embedded_runtime.o"), SourceKind.C));
             List<Path> nativeLibs = resolveNativeLoadOrder(collectNativeLibraries(module,
                 runtimeClasspath.entries(), target, tempDir.resolve("native-libraries")), target);
             RuntimeImageEmbedder.Sources runtimeImage = RuntimeImageEmbedder.embed(
@@ -243,6 +212,13 @@ public class Compiler implements CompilerPort {
                 tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.SYMBOL_TABLE));
             }
 
+            LlvmSdk jit = thinLtoEnabled ? prepareJit(compiler, target) : null;
+            if (jit != null) {
+                Path shim = jit.compileShim(compiler, tempDir.resolve(JIT_SHIM_RESOURCE_PATH), target, sysroot);
+                jitArguments.add(shim.toString());
+                jitArguments.addAll(jit.linkerArguments());
+            }
+
             int irIndex = 0;
             for (Path ll : llPaths) {
                 String base = sanitizeForObjName(ll.getFileName().toString());
@@ -262,7 +238,22 @@ public class Compiler implements CompilerPort {
                 + threadCount + " thread(s) (target " + target.triple() + ")...");
 
             compileAll(compiler, tasks, tempDir, threadCount, effectiveOptLevel,
-                ltoFlag, target, sysroot, msvcToolchain);
+                ltoFlag, target, sysroot, msvcToolchain, jit != null);
+
+            if (jit != null) {
+                List<BitcodeEmbedder.Unit> units = new ArrayList<>();
+                for (CompileTask task : tasks) {
+                    boolean ir = task.kind == SourceKind.IR;
+                    if ((ir || task.kind == SourceKind.C)
+                        && "-flto=thin".equals(unitLtoFlag(ltoFlag, task.src.getFileName().toString(), false))) {
+                        units.add(new BitcodeEmbedder.Unit(task.obj, ir ? task.src : null));
+                    }
+                }
+                CompileTask bitcode = new CompileTask(BitcodeEmbedder.embed(units, tempDir, effectiveCores),
+                    cDir.resolve("jnative_bitcode.o"), SourceKind.ASSEMBLY);
+                compileOne(compiler, bitcode, tempDir, effectiveOptLevel, ltoFlag, target, sysroot, msvcToolchain, true);
+                tasks.add(bitcode);
+            }
 
             // ------------------------------------------------------------------
             // 5. Link.
@@ -373,6 +364,9 @@ public class Compiler implements CompilerPort {
             linkCmd.add("-o");
             linkCmd.add(exePath.toString());
 
+            linkCmd.addAll(jitArguments);
+            if (jit != null) linkCmd.add("-Wl,--wrap=__cxa_atexit");
+            if (jit != null || snapshot != null) linkCmd.add("-Wl,--build-id=sha1");
             appendLinkerLibraries(linkCmd, target);
             appendElfVisibility(linkCmd, target, tempDir);
 
@@ -405,8 +399,201 @@ public class Compiler implements CompilerPort {
                 throw new IOException("Linker exited with 0 but did not create " + exePath);
             }
             if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
-
+            if (snapshot != null) {
+                snapshot.set("compiler", compilerCacheIdentity(compiler));
+                snapshot.set("jit", String.valueOf(jit != null));
+                snapshot.set("libraries", libraryNames(nativeLibs));
+                recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
+            }
         }
+    }
+
+    // =====================================================================
+    //  Hot reload: the objects of a build, and the same build again with other units
+    // =====================================================================
+
+    /** The snapshot owns its ThinLTO cache: a missing object would look like a changed one. */
+    private static final String KEEP_EVERYTHING = "prune_after=0s:cache_size=0%:cache_size_bytes=0:cache_size_files=0";
+
+    private static String libraryNames(List<Path> libraries) {
+        return libraries.stream().map(l -> l.getFileName().toString()).sorted().collect(java.util.stream.Collectors.joining(","));
+    }
+
+    private static void recordLink(Snapshot snapshot, Path tempDir, List<CompileTask> tasks, List<String> command,
+                                   Path exe, String ltoFlag) throws IOException {
+        Path link = snapshot.file("link");
+        String work = tempDir.toAbsolutePath().toString();
+        List<String> objects = new ArrayList<>();
+        for (CompileTask task : tasks) {
+            String object = tempDir.relativize(task.obj).toString().replace('\\', '/');
+            objects.add(object);
+            keep(task.obj, link.resolve(object));
+            if (task.kind != SourceKind.IR) continue;
+            String name = Snapshot.unitName(Path.of(snapshot.get("generated")), task.src);
+            snapshot.recordUnit(new Snapshot.Unit(name, Snapshot.hash(task.src), object, isThinLto(task.src)));
+        }
+        Files.write(snapshot.file("objects.txt"), objects, StandardCharsets.UTF_8);
+        List<String> arguments = new ArrayList<>();
+        for (String argument : command) {
+            String a = argument;
+            if (a.startsWith("@")) a = "@${objects}";
+            else if (a.equals(exe.toString())) a = "${exe}";
+            for (String cache : List.of(snapshot.cache().toString(), snapshot.cache().toString().replace('\\', '/'))) a = a.replace(cache, "${cache}");
+            for (String at : List.of(work, work.replace('\\', '/'))) {
+                int from = a.indexOf(at);
+                if (from < 0) continue;
+                // Linker scripts and maps; the argument ends with their path.
+                Path file = Path.of(a.substring(from));
+                keep(file, link.resolve(file.getFileName().toString()));
+                a = a.substring(0, from) + "${link}/" + file.getFileName();
+            }
+            arguments.add(a);
+        }
+        Files.write(snapshot.file("link.txt"), arguments, StandardCharsets.UTF_8);
+    }
+
+    private static boolean isThinLto(Path ll) {
+        return "-flto=thin".equals(unitLtoFlag("-flto=thin", ll.getFileName().toString(), false));
+    }
+
+    private static void keep(Path file, Path to) throws IOException {
+        Files.createDirectories(to.getParent());
+        Files.move(file, to, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    @Override
+    public Snapshot.Rebuilt relink(Path generated, List<Path> llPaths, Set<String> usedClasses, Module module, DependencyResolver resolver,
+                                   int cores, Snapshot snapshot, Path work, boolean everything)
+        throws IOException, InterruptedException {
+        TargetPlatform target = TargetPlatform.resolve(snapshot.get("target"), snapshot.get("data-layout"));
+        int threads = cores <= 0 ? 1 : cores, optimization = clampOptLevel(Integer.parseInt(snapshot.get("optimization")));
+        String compiler = detectCompiler(target), sysroot = resolveUnixSysroot(target), ltoFlag = "-flto=thin";
+        if (!snapshot.get("compiler").equals(compilerCacheIdentity(compiler))) {
+            throw new ReloadRefusedException("the program was built with another clang; rebuild it with \"analyze --snapshot\"");
+        }
+        Files.createDirectories(work);
+        try (RuntimeClasspath classpath = RuntimeClasspath.create(resolver.getInputPath(), resolver.getScannedJars(), work)) {
+            String libraries = libraryNames(resolveNativeLoadOrder(collectNativeLibraries(module, classpath.entries(), target,
+                work.resolve("native-libraries")), target));
+            if (!libraries.equals(snapshot.get("libraries"))) {
+                throw new ReloadRefusedException("the change needs other native libraries (" + libraries + " instead of "
+                    + snapshot.get("libraries") + "). Rebuild and restart the program");
+            }
+        }
+        List<String> objects = new ArrayList<>(Files.readAllLines(snapshot.file("objects.txt")));
+        Map<String, Path> replacements = new HashMap<>(), plain = new TreeMap<>(), bitcode = new TreeMap<>();
+        List<CompileTask> tasks = new ArrayList<>();
+        Set<String> present = new HashSet<>();
+        for (Path ll : llPaths) {
+            String name = Snapshot.unitName(generated, ll);
+            present.add(name);
+            Snapshot.Unit before = snapshot.units().get(name);
+            if (!everything && before != null && before.hash().equals(Snapshot.hash(ll))) continue;
+            Path object = work.resolve("ir").resolve(sanitizeForObjName(name) + ".o");
+            tasks.add(new CompileTask(ll, object, SourceKind.IR));
+            if (before != null) replacements.put(before.object(), object);
+            else objects.add(object.toAbsolutePath().toString());
+            if (isThinLto(ll)) definedFunctions(ll).forEach(f -> bitcode.put(f, object));
+            else plain.put(name, object);
+        }
+        for (Snapshot.Unit unit : snapshot.units().values()) if (!present.contains(unit.name())) objects.remove(unit.object());
+
+        extractRuntime(work, target);
+        Set<String> nativeClasses = new TreeSet<>(usedClasses);
+        nativeClasses.addAll(collectReferencedNativeClasses(module, resolver));
+        for (Path source : extractSystemNativeSources(nativeClasses, work)) {
+            String object = "c/" + work.relativize(source).toString().replace('\\', '/').replaceAll("\\.c$", ".o");
+            if (objects.contains(object)) continue;
+            Path to = work.resolve(object);
+            tasks.add(new CompileTask(source, to, SourceKind.C));
+            objects.add(to.toAbsolutePath().toString());
+        }
+        System.out.println("Compiling " + tasks.size() + " changed unit(s) of " + llPaths.size() + "...");
+        if (!tasks.isEmpty()) {
+            compileAll(compiler, tasks, work, Math.min(threads, tasks.size()), optimization, ltoFlag, target, sysroot, null,
+                Boolean.parseBoolean(snapshot.get("jit")));
+        }
+
+        Path link = snapshot.file("link"), cache = everything ? work.resolve("lto") : snapshot.cache(), exe = work.resolve("next");
+        Files.createDirectories(cache);
+        Path response = work.resolve("link_objects.rsp");
+        Files.write(response, objects.stream().map(o -> {
+            Path file = replacements.getOrDefault(o, Path.of(o).isAbsolute() ? Path.of(o) : link.resolve(o));
+            return "\"" + file.toAbsolutePath().toString().replace('\\', '/') + "\"";
+        }).toList(), StandardCharsets.UTF_8);
+        List<String> command = new ArrayList<>();
+        for (String a : Files.readAllLines(snapshot.file("link.txt"))) {
+            command.add(a.replace("${objects}", response.toAbsolutePath().toString()).replace("${exe}", exe.toAbsolutePath().toString())
+                .replace("${cache}", cache.toAbsolutePath().toString().replace('\\', '/'))
+                .replace("${link}", link.toString().replace('\\', '/')));
+        }
+        System.out.println("Linking the changed program...");
+        int exit = new ProcessBuilder(command).inheritIO().start().waitFor();
+        if (exit != 0) throw new IOException("Linking failed with exit code " + exit);
+        Files.deleteIfExists(exe);
+        List<Path> linked = snapshot.newObjects();
+        if (everything) {
+            try (var files = Files.list(cache)) {
+                linked = files.filter(f -> f.getFileName().toString().startsWith("llvmcache-")).sorted().toList();
+            }
+        }
+        return new Snapshot.Rebuilt(linked, plain, bitcode);
+    }
+
+    private static List<String> definedFunctions(Path ll) throws IOException {
+        try (var lines = Files.lines(ll, StandardCharsets.UTF_8)) {
+            return lines.filter(l -> l.startsWith("define ")).map(l -> {
+                int at = l.indexOf('@') + 1;
+                return l.startsWith("weak", 7) ? "" : l.substring(at, l.indexOf('(', at)).replace("\"", "");
+            }).filter(name -> !name.isEmpty()).toList();
+        }
+    }
+
+    private record RuntimeSources(Path runtime, Path jniBridge, Path embedded, Path platform, Path portability) {}
+
+    private RuntimeSources extractRuntime(Path tempDir, TargetPlatform target) throws IOException {
+        Path runtimeSource = extractResource(
+            RUNTIME_SOURCE_RESOURCE_PATH,
+            tempDir.resolve(RUNTIME_SOURCE_RESOURCE_PATH));
+        extractResource(
+            RUNTIME_HEADER_RESOURCE_PATH,
+            tempDir.resolve(RUNTIME_HEADER_RESOURCE_PATH));
+        extractResource(
+            LAYOUT_HEADER_RESOURCE_PATH,
+            tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
+        extractResourceDir(RUNTIME_DIR_RESOURCE_PATH, tempDir.resolve(RUNTIME_DIR_RESOURCE_PATH));
+        Path jniBridgeSource = extractResource(
+            JNI_BRIDGE_RESOURCE_PATH,
+            tempDir.resolve(JNI_BRIDGE_RESOURCE_PATH));
+        Path embeddedRuntimeSource = extractResource(EMBEDDED_RUNTIME_RESOURCE_PATH,
+            tempDir.resolve(EMBEDDED_RUNTIME_RESOURCE_PATH));
+
+        Path portabilityDir = tempDir.resolve("jnative_portability");
+        Files.createDirectories(portabilityDir);
+
+        extractResource(
+            PLATFORM_HEADER_RESOURCE_PATH,
+            portabilityDir.resolve("jnative_platform.h"));
+        extractResource(
+            DLFCN_HEADER_RESOURCE_PATH,
+            portabilityDir.resolve("jnative_dlfcn_win32.h"));
+        Path platformSource = extractResource(
+            PLATFORM_SOURCE_RESOURCE_PATH,
+            portabilityDir.resolve("jnative_platform.c"));
+        extractResource(
+            PORTABILITY_HEADER_RESOURCE_PATH,
+            portabilityDir.resolve("jnative_portability.h"));
+        Path portabilitySource;
+        if (target.isWindows()) {
+            portabilitySource = extractResource(
+                PORTABILITY_WINDOWS_SOURCE_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_portability_windows.c"));
+        } else {
+            portabilitySource = extractResource(
+                PORTABILITY_POSIX_SOURCE_RESOURCE_PATH,
+                portabilityDir.resolve("jnative_portability_posix.c"));
+        }
+        return new RuntimeSources(runtimeSource, jniBridgeSource, embeddedRuntimeSource, platformSource, portabilitySource);
     }
 
     private static final class BuildWorkspace implements AutoCloseable {
@@ -1286,6 +1473,17 @@ public class Compiler implements CompilerPort {
         }
     }
 
+    /** The JIT is optional: without the static LLVM the program is built as before. */
+    private static LlvmSdk prepareJit(String compiler, TargetPlatform target) throws InterruptedException {
+        if (!HotCode.supports(target)) return null;
+        try {
+            return LlvmSdk.ensure(compiler);
+        } catch (IOException e) {
+            System.out.println("Building without the JIT (JN_JIT has no effect): " + e.getMessage());
+            return null;
+        }
+    }
+
     static void appendElfVisibility(List<String> command, TargetPlatform target, Path tempDir)
         throws IOException {
         if (!target.triple().toLowerCase(Locale.ROOT).contains("-linux")
@@ -1341,9 +1539,20 @@ public class Compiler implements CompilerPort {
         Path script = tempDir.resolve("jnative_runtime_image.ld");
         Files.writeString(script, """
                 SECTIONS {
+                    .jnative_bitcode : { *(.rodata.jnative_bitcode) }
                     .jnative_image : { *(.rodata.jnative_runtime) }
                 }
                 INSERT AFTER .bss;
+                /* LLVM's static constructors run only when the JIT starts. */
+                SECTIONS {
+                    .jnative_llvm_init : {
+                        jnative_llvm_init_start = .;
+                        KEEP(*libstdc++.a*(SORT_BY_INIT_PRIORITY(.init_array.*) .init_array))
+                        KEEP(*libLLVM*(SORT_BY_INIT_PRIORITY(.init_array.*) .init_array))
+                        jnative_llvm_init_end = .;
+                    }
+                }
+                INSERT BEFORE .init_array;
                 """, StandardCharsets.UTF_8);
         appendLinkerArgument(command, "-T");
         appendLinkerArgument(command, script.toAbsolutePath().toString());
@@ -1414,7 +1623,7 @@ public class Compiler implements CompilerPort {
     private void compileAll(String compiler, List<CompileTask> tasks,
                             Path includeDir, int threadCount,
                             int optimizationLevel, String ltoFlag, TargetPlatform target,
-                            String sysroot, MsvcToolchain msvcToolchain)
+                            String sysroot, MsvcToolchain msvcToolchain, boolean jit)
         throws IOException, InterruptedException {
 
         List<CompileTask> scheduledTasks = new ArrayList<>(tasks);
@@ -1428,7 +1637,7 @@ public class Compiler implements CompilerPort {
         if (threadCount <= 1 || tasks.size() <= 1) {
             for (CompileTask task : scheduledTasks) {
                 compileOne(compiler, task, includeDir, optimizationLevel,
-                    ltoFlag, target, sysroot, msvcToolchain);
+                    ltoFlag, target, sysroot, msvcToolchain, jit);
             }
             return;
         }
@@ -1450,7 +1659,7 @@ public class Compiler implements CompilerPort {
                     try {
                         compileOne(compiler, scheduledTasks.get(idx), includeDir,
                             optimizationLevel, ltoFlag, target, sysroot,
-                            msvcToolchain);
+                            msvcToolchain, jit);
                     } catch (Throwable t) {
                         failures.add(t);
                     }
@@ -1495,7 +1704,7 @@ public class Compiler implements CompilerPort {
 
     private void compileOne(String compiler, CompileTask task, Path includeDir,
                             int optimizationLevel, String ltoFlag, TargetPlatform target,
-                            String sysroot, MsvcToolchain msvcToolchain)
+                            String sysroot, MsvcToolchain msvcToolchain, boolean jit)
         throws IOException, InterruptedException {
 
         Path parent = task.obj.getParent();
@@ -1527,6 +1736,10 @@ public class Compiler implements CompilerPort {
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
         if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
+        if (task.kind == SourceKind.C && HotCode.supports(target)) {
+            command.addAll(List.of("-DJN_HOTCODE", HotCode.PATCHABLE_C));
+        }
+        if (task.kind == SourceKind.C && jit) command.add("-DJN_JIT");
 
         List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
         // User flags and cross toolchains may resolve paths relative to the caller.

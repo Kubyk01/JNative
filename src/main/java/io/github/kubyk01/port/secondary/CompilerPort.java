@@ -1,6 +1,7 @@
 package io.github.kubyk01.port.secondary;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.reload.Snapshot;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 
@@ -19,7 +20,16 @@ public interface CompilerPort {
                         int cores,
                         int optimizationLevel,
                         String ltoMode,
-                        TargetPlatform targetPlatform)
+                        TargetPlatform targetPlatform,
+                        Snapshot snapshot)
+        throws IOException, InterruptedException;
+
+    /**
+     * Repeats the build of a snapshot with the units that differ now, or with all units. The result lies in
+     * {@code work} and in the cache of the snapshot.
+     */
+    Snapshot.Rebuilt relink(Path generated, List<Path> llPaths, Set<String> usedSystemClasses, Module module, DependencyResolver resolver,
+                            int cores, Snapshot snapshot, Path work, boolean everything)
         throws IOException, InterruptedException;
 
     boolean hasNativeSupport(String className);

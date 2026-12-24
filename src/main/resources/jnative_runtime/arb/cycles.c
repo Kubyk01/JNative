@@ -623,7 +623,7 @@ static inline void jn_own_mark(void* ctx, void* v) {
 }
 
 // Storage and weak slots of a dead object. No dead cell is reused before all of them are done.
-static __attribute__((noinline)) void jn_own_finish(void* p, JnRcInfo* info) {
+JN_SLOW __attribute__((noinline)) void jn_own_finish(void* p, JnRcInfo* info) {
     if (info->flags & JN_RC_IS_ARRAY) {
         jnative_release_retired(p);
         return;
@@ -635,7 +635,7 @@ static __attribute__((noinline)) void jn_own_finish(void* p, JnRcInfo* info) {
 }
 
 // Returning the pages of a large object is a system call, so the cleanup thread does it.
-static __attribute__((noinline)) void jn_own_free_large(void* p) {
+JN_SLOW __attribute__((noinline)) void jn_own_free_large(void* p) {
     JnRcInfo* info = jn_rc_info(jn_obj_class(p));
     if (info->flags & JN_RC_HOLDS_REFS)
         memset(jn_arr_slots(p), 0, (size_t)*(int32_t*)((char*)p + JAVA_ARR_LENGTH_OFFSET) * sizeof(jn_ref_t));
@@ -710,7 +710,7 @@ static size_t jn_own_promote(size_t live) {
 // Frees the private objects this thread cannot reach any more. Runs only where the thread
 // could also acknowledge a snapshot: every reference it still needs is in a register, on
 // its stack or in a hold.
-static __attribute__((noinline)) void jn_own_collect(JnHoldThread* t) {
+JN_SLOW __attribute__((noinline)) void jn_own_collect(JnHoldThread* t) {
     size_t n = (size_t)(jn_own_top - jn_own_list);
     if (n == 0 || jn_own_busy) return;
     if (jn_obj_lo == 0) {
@@ -742,7 +742,7 @@ static __attribute__((noinline)) void jn_own_collect(JnHoldThread* t) {
 }
 
 // Leaves all private objects of this thread to the cleanup thread.
-static __attribute__((noinline)) void jn_own_share(void) {
+JN_SLOW __attribute__((noinline)) void jn_own_share(void) {
     size_t n = (size_t)(jn_own_top - jn_own_list);
     if (n == 0) return;
     for (size_t i = 0; i < n; i++) {

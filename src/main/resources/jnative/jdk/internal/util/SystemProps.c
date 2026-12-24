@@ -306,7 +306,8 @@ static void resolve_locale(char* lang, size_t langsz,
         }
     }
 
-    if (lang[0] == '\0') {
+    /* "C" and "POSIX" name no language; the JDK takes English for them. */
+    if (lang[0] == '\0' || strcmp(lang, "c") == 0 || strcmp(lang, "posix") == 0) {
         strncpy(lang, "en", langsz - 1);
         lang[langsz - 1] = '\0';
     }

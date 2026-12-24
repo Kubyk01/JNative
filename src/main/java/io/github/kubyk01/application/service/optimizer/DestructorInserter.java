@@ -146,40 +146,35 @@ public class DestructorInserter {
         // Every insertion edits only the block of its destruction point, so
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
-        Set<DestructionPoint> regionPoints = applyRegions();
+        List<PlacedPoint> points = pointsInOrder();
+        Set<DestructionPoint> regionPoints = applyRegions(points);
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
-        for (Map.Entry<AllocationSite, Set<DestructionPoint>> entry
-            : lifetimeResult.getDestructionPoints().entrySet()) {
+        Set<AllocationSite> withoutDestructor = new HashSet<>();
+        for (PlacedPoint placedPoint : points) {
+            AllocationSite site = placedPoint.site();
+            DestructionPoint dp = placedPoint.point();
+            if (regionPoints.contains(dp)) continue;
 
-            AllocationSite site = entry.getKey();
+            Function dtor = null;
+            if (!lifetimeResult.getShallowSites().contains(site)) {
+                if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK && !heapStackSite(site)) continue;
 
-            if (lifetimeResult.getShallowSites().contains(site)) {
-                for (DestructionPoint dp : entry.getValue()) {
-                    if (regionPoints.contains(dp)) continue;
-                    byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
-                        .add(new PendingDestructor(site, dp, null));
+                Type type = site.getType();
+                if (type.isUnknown() || type.isNull()) continue;
+                if (siteToValue.get(site) instanceof Temporary value && value.getDefiningInstruction() != null
+                        && value.getDefiningInstruction().isRcManagedArray()) continue;
+
+                dtor = findDestructor(type);
+                if (dtor == null) {
+                    if (withoutDestructor.add(site)) {
+                        log.warn("DestructorInserter: no destructor for allocation "
+                            + "site {} — the site will not be freed", site);
+                    }
+                    continue;
                 }
-                continue;
             }
-
-            if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK && !heapStackSite(site)) continue;
-
-            Type type = site.getType();
-            if (type.isUnknown() || type.isNull()) continue;
-            if (siteToValue.get(site) instanceof Temporary value && value.getDefiningInstruction() != null
-                    && value.getDefiningInstruction().isRcManagedArray()) continue;
-
-            Function dtor = findDestructor(type);
-            if (dtor == null) {
-                log.warn("DestructorInserter: no destructor for allocation "
-                    + "site {} — the site will not be freed", site);
-                continue;
-            }
-            for (DestructionPoint dp : entry.getValue()) {
-                if (regionPoints.contains(dp)) continue;
-                byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
-                    .add(new PendingDestructor(site, dp, dtor));
-            }
+            byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
+                .add(new PendingDestructor(site, dp, dtor));
         }
         LlvmUtil.parallelMapOrdered(new ArrayList<>(byFunction.values()), scheduler, pending -> {
             Set<AllocationSite> shallowFreed = new HashSet<>();
@@ -264,7 +259,46 @@ public class DestructorInserter {
         System.out.println("DestructorInserter: " + marked + " fresh constructor store(s)");
     }
 
-    private Set<DestructionPoint> applyRegions() {
+    private record PlacedPoint(AllocationSite site, DestructionPoint point) {}
+
+    /** The destruction points by position in the program; the sets that hold them are ordered by object identity. */
+    private List<PlacedPoint> pointsInOrder() {
+        Map<Function, List<PlacedPoint>> byFunction = new IdentityHashMap<>();
+        lifetimeResult.getDestructionPoints().forEach((site, points) -> {
+            for (DestructionPoint dp : points) {
+                byFunction.computeIfAbsent(dp.getBlock().getFunction(), k -> new ArrayList<>())
+                    .add(new PlacedPoint(site, dp));
+            }
+        });
+        List<PlacedPoint> ordered = new ArrayList<>();
+        for (Function f : module.getFunctions()) {
+            List<PlacedPoint> own = byFunction.remove(f);
+            if (own == null) continue;
+            if (own.size() > 1) {
+                Map<Object, Integer> position = new IdentityHashMap<>();
+                for (Parameter p : f.getParameters()) position.put(p, position.size());
+                for (BasicBlock block : f.getBlocks()) {
+                    for (Instruction inst : block.getInstructions()) {
+                        position.put(inst, position.size());
+                        if (inst.getResult() != null) position.put(inst.getResult(), position.size());
+                    }
+                    position.put(block, position.size());
+                }
+                own.sort(Comparator
+                    .comparingInt((PlacedPoint p) -> position.getOrDefault(p.point().getBeforeInstruction() == null
+                        ? p.point().getBlock() : p.point().getBeforeInstruction(), -1))
+                    .thenComparing(p -> p.site().getMethodName())
+                    .thenComparingInt(p -> p.site().getInstructionIndex())
+                    .thenComparing(p -> p.site().getTypeName())
+                    .thenComparingInt(p -> position.getOrDefault(p.point().getObjectRef(), -1)));
+            }
+            ordered.addAll(own);
+        }
+        byFunction.values().forEach(ordered::addAll);
+        return ordered;
+    }
+
+    private Set<DestructionPoint> applyRegions(List<PlacedPoint> points) {
         Set<DestructionPoint> handled = Collections.newSetFromMap(new IdentityHashMap<>());
         if (refCounts == null) return handled;
         OwnedObjectFields.RegionPlan plan = refCounts.regionPlan();
@@ -293,23 +327,22 @@ public class DestructorInserter {
         }
         Map<BasicBlock, Map<Instruction, Set<Temporary>>> placed = new IdentityHashMap<>();
         Map<BasicBlock, Set<Temporary>> placedAtEnd = new IdentityHashMap<>();
-        for (Set<DestructionPoint> points : lifetimeResult.getDestructionPoints().values()) {
-            for (DestructionPoint dp : points) {
-                Temporary handle = handles.get(dp.getObjectRef());
-                if (handle == null) continue;
-                handled.add(dp);
-                BasicBlock block = dp.getBlock();
-                Instruction before = dp.getBeforeInstruction();
-                Set<Temporary> done = before == null
-                    ? placedAtEnd.computeIfAbsent(block, k -> Collections.newSetFromMap(new IdentityHashMap<>()))
-                    : placed.computeIfAbsent(block, k -> new IdentityHashMap<>())
-                        .computeIfAbsent(before, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
-                if (!done.add(handle)) continue;
-                List<Instruction> insts = block.getInstructions();
-                int index = before == null ? insts.size() : insts.indexOf(before);
-                if (index < 0) index = insts.size();
-                insts.add(index, runtimeCall(block, "__jnative_region_free", handle));
-            }
+        for (PlacedPoint placedPoint : points) {
+            DestructionPoint dp = placedPoint.point();
+            Temporary handle = handles.get(dp.getObjectRef());
+            if (handle == null) continue;
+            handled.add(dp);
+            BasicBlock block = dp.getBlock();
+            Instruction before = dp.getBeforeInstruction();
+            Set<Temporary> done = before == null
+                ? placedAtEnd.computeIfAbsent(block, k -> Collections.newSetFromMap(new IdentityHashMap<>()))
+                : placed.computeIfAbsent(block, k -> new IdentityHashMap<>())
+                    .computeIfAbsent(before, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
+            if (!done.add(handle)) continue;
+            List<Instruction> insts = block.getInstructions();
+            int index = before == null ? insts.size() : insts.indexOf(before);
+            if (index < 0) index = insts.size();
+            insts.add(index, runtimeCall(block, "__jnative_region_free", handle));
         }
         System.out.println("DestructorInserter: " + plan.calls().size() + " region call(s), "
             + plan.allocations().size() + " region allocation site(s)");
@@ -514,6 +547,8 @@ public class DestructorInserter {
     }
 
     private void createStorageReleases() {
+        refCounts.plan().getOwnedObjectFields().addAll(refCounts.ownedObjectFields());
+        refCounts.plan().getCoAllocatedFields().addAll(coAllocatedFields);
         Map<String, List<String>> owned = new HashMap<>();
         containerBorrows.ownedArrayFields().forEach((cls, keys) -> owned.put(cls, new ArrayList<>(keys)));
         for (String key : refCounts.ownedObjectFields()) {

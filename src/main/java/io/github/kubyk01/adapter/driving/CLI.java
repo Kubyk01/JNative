@@ -1,5 +1,6 @@
 package io.github.kubyk01.adapter.driving;
 
+import io.github.kubyk01.application.service.reload.ReloadRefusedException;
 import io.github.kubyk01.domain.inspector.ClassInfo;
 import io.github.kubyk01.domain.inspector.FieldInfo;
 import io.github.kubyk01.domain.inspector.InspectionResult;
@@ -7,6 +8,7 @@ import io.github.kubyk01.domain.inspector.MethodInfo;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.port.primary.InspectorPort;
 import io.github.kubyk01.port.primary.OrchestratorPort;
+import io.github.kubyk01.port.primary.ReloadPort;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.AllArgsConstructor;
 import picocli.CommandLine;
@@ -16,6 +18,7 @@ import reactor.core.publisher.Mono;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
@@ -26,10 +29,11 @@ public class CLI implements Runnable {
 
     private final InspectorPort inspector;
     private final OrchestratorPort orchestrator;
+    private final ReloadPort reloader;
 
     @Override
     public void run() {
-        System.err.println("Please specify a subcommand: inspect or analyze");
+        System.err.println("Please specify a subcommand: inspect, analyze, reload or reload-server");
         new CommandLine(this).usage(System.err);
     }
 
@@ -173,7 +177,12 @@ public class CLI implements Runnable {
                 + "compilation and linking. Accepts both attached form "
                 + "(-flto=thin) and separated form (-flto thin). "
                 + "Defaults to thin. Use -flto=full for full LTO or -flto=none to disable LTO.")
-        String ltoMode) {
+        String ltoMode,
+
+        @CommandLine.Option(names = "--snapshot",
+            description = "Keep what \"reload\" needs in the directory <output>.jnsnap "
+                + "(x86_64-pc-linux-gnu with -flto=thin; about the size of the executable)")
+        boolean snapshot) {
 
         if (entryClass == null && file.isFile()
             && file.getName().toLowerCase().endsWith(".jar")) {
@@ -228,6 +237,62 @@ public class CLI implements Runnable {
             showClasses, showAlias, showEscape, showLifetime, showDestructor,
             enableReachability, showReachability,
             outputFile, noCompile, includeSystem, debugName,
-            cores, optimizationLevel, ltoMode, platform);
+            cores, optimizationLevel, ltoMode, platform, snapshot);
+    }
+
+    @Command(name = "reload", description = "Replace changed classes in a running program that was built with --snapshot "
+        + "and started with JN_RELOAD=on")
+    public int reload(
+        @CommandLine.Option(names = "--snapshot", required = true,
+            description = "The program or its .jnsnap directory") Path snapshot,
+        @CommandLine.Option(names = "--class",
+            description = "Changed class file; can be repeated. Classes of earlier reloads stay changed") List<Path> classes,
+        @CommandLine.Option(names = "--jar",
+            description = "The whole changed JAR or class directory instead of single classes") Path jar,
+        @CommandLine.Option(names = "--socket", description = SOCKET) String socket,
+        @CommandLine.Option(names = "--output",
+            description = "Write the patch to this file instead of sending it") Path output,
+        @CommandLine.Option(names = "--verify", description = VERIFY) boolean verify,
+        @CommandLine.Option(names = "--cores", description = "Maximum number of CPU cores (0: all)") int cores) {
+        if ((classes == null) == (jar == null)) {
+            System.err.println("Error: give either --class or --jar.");
+            return 2;
+        }
+        return run(() -> reloader.reload(new ReloadPort.Request(snapshot, classes, jar, socket, output, verify, cores)));
+    }
+
+    @Command(name = "reload-server", description = "Watch a JAR or a class directory and reload every change")
+    public int reloadServer(
+        @CommandLine.Parameters(index = "0", description = "JAR or directory with class files to watch") Path watched,
+        @CommandLine.Option(names = "--snapshot", required = true,
+            description = "The program or its .jnsnap directory") Path snapshot,
+        @CommandLine.Option(names = "--socket", description = SOCKET) String socket,
+        @CommandLine.Option(names = "--output",
+            description = "Write the patches to this file instead of sending them") Path output,
+        @CommandLine.Option(names = "--verify", description = VERIFY) boolean verify,
+        @CommandLine.Option(names = "--cores", description = "Maximum number of CPU cores (0: all)") int cores) {
+        return run(() -> reloader.serve(new ReloadPort.Request(snapshot, null, null, socket, output, verify, cores), watched));
+    }
+
+    private static final String SOCKET = "JN_RELOAD_SOCKET of the program: unix:/path or file:/path. "
+        + "Default: the only /tmp/jnative-<pid>.sock";
+    private static final String VERIFY = "Compare the patch with a full build of the changed program";
+
+    private interface Reload {
+        void run() throws IOException, InterruptedException;
+    }
+
+    private static int run(Reload reload) {
+        try {
+            reload.run();
+            return 0;
+        } catch (ReloadRefusedException e) {
+            System.err.println("Refused: " + e.getMessage());
+        } catch (IOException e) {
+            System.err.println("Reload failed: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return 1;
     }
 }
