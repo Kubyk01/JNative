@@ -4582,7 +4582,7 @@ static int jn_recon_open(void) {
         && __atomic_load_n(&jn_recon_next, __ATOMIC_RELAXED) < __atomic_load_n(&jn_sealed_n, __ATOMIC_RELAXED);
 }
 
-static void jn_recon_help(void) {
+static __attribute__((noinline)) void jn_recon_help(void) {
     jn_mutex_lock(&jn_hold_list_lock);
     int join = jn_recon_open();
     if (join) jn_recon_workers++;
@@ -4858,7 +4858,9 @@ static int jn_recon_try(JnHoldThread* self) {
     return !async;
 }
 
-static void jn_recon_step(JnHoldThread* self) {
+// Not inlined: its large frame would become part of the waiting and polling functions, and
+// the scan of the stack would take what lies unused in there for references.
+static __attribute__((noinline)) void jn_recon_step(JnHoldThread* self) {
     // Avoid contending on the gate and rescanning the list on every call
     // while the same mutator has yet to acknowledge, block or exit.
     JnHoldThread* pending = __atomic_load_n(&jn_recon_waiting_for, __ATOMIC_ACQUIRE);
