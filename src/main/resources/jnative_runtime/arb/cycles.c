@@ -41,8 +41,9 @@ struct JnCcGraph {
 
 static jn_mutex_t        jn_cc_lock = JN_MUTEX_INITIALIZER;
 static JnCcList          jn_cc_young;
+static JnCcList          jn_cc_next;
 static JnCcList          jn_cc_old;
-static __thread JnCcList jn_cc_local;
+static __thread JnCcList jn_cc_local[2];
 static size_t            jn_cc_old_limit = JN_CC_OLD_MIN;
 static unsigned          jn_cc_round_no;
 
@@ -60,18 +61,30 @@ static void jn_cc_list_push(JnCcList* l, void* p) {
     l->items[l->n++] = p;
 }
 
-static void jn_cc_push(void* p) {
-    jn_cc_list_push(&jn_cc_local, p);
+static void jn_cc_push(void* p, int later) {
+    jn_cc_list_push(&jn_cc_local[later], p);
+}
+
+static void jn_cc_list_append(JnCcList* to, JnCcList* from) {
+    if (to->n == 0) {
+        JnCcList empty = *to;
+        *to = *from;
+        *from = empty;
+    } else {
+        for (size_t i = 0; i < from->n; i++) jn_cc_list_push(to, from->items[i]);
+    }
+    free(from->items);
+    memset(from, 0, sizeof(*from));
 }
 
 static void jn_cc_flush(void) {
-    if (jn_cc_local.n == 0) return;
+    size_t n = jn_cc_local[0].n + jn_cc_local[1].n;
+    if (n == 0) return;
     jn_mutex_lock(&jn_cc_lock);
-    for (size_t i = 0; i < jn_cc_local.n; i++) jn_cc_list_push(&jn_cc_young, jn_cc_local.items[i]);
-    __atomic_add_fetch(&jn_cc_pending, jn_cc_local.n, __ATOMIC_RELEASE);
+    jn_cc_list_append(&jn_cc_young, &jn_cc_local[0]);
+    jn_cc_list_append(&jn_cc_next, &jn_cc_local[1]);
+    __atomic_add_fetch(&jn_cc_pending, n, __ATOMIC_RELEASE);
     jn_mutex_unlock(&jn_cc_lock);
-    free(jn_cc_local.items);
-    memset(&jn_cc_local, 0, sizeof(jn_cc_local));
 }
 
 static void jn_cc_note(void* p, JnRcRef* r) {
@@ -418,6 +431,10 @@ static void jn_cc_prefetch(JnCcGraph* g, size_t i) {
 
 static int jn_cc_build(JnCcGraph* g, JnCcList* roots) {
     for (size_t i = 0; i < roots->n; i++) {
+        if (i + 8 < roots->n) {
+            JN_PREFETCHW(roots->items[i + 8]);
+            if (g->index != NULL) JN_PREFETCHW(&g->index[jn_cc_slot_of(g, jn_encode(roots->items[i + 8]))]);
+        }
         JnRcRef r;
         if (!jn_rc_get(roots->items[i], &r)) continue;
         uint32_t k = jn_cc_add(g, roots->items[i], &r);
@@ -428,8 +445,10 @@ static int jn_cc_build(JnCcGraph* g, JnCcList* roots) {
         jn_cc_prefetch(g, i);
         if (!jn_cc_scan_node(g, i)) return 0;
     }
-    for (size_t i = 0; i < g->n; i++)
+    for (size_t i = 0; i < g->n; i++) {
+        if (i + 8 < g->n) JN_PREFETCHW(g->nodes[i + 8].word);
         g->nodes[i].seen = __atomic_load_n(g->nodes[i].word, __ATOMIC_SEQ_CST);
+    }
     return 1;
 }
 
@@ -444,12 +463,13 @@ static void jn_cc_round(void) {
 
     jn_mutex_lock(&jn_cc_lock);
     JnCcList fresh = jn_cc_young;
-    memset(&jn_cc_young, 0, sizeof(jn_cc_young));
+    jn_cc_young = jn_cc_next;
+    memset(&jn_cc_next, 0, sizeof(jn_cc_next));
     jn_mutex_unlock(&jn_cc_lock);
 
     // A full round follows the amount of work, not the number of rounds: those can be small.
     static size_t since_full;
-    since_full += fresh.n;
+    since_full += fresh.n + jn_cc_young.n;
     if (++jn_cc_round_no % JN_CC_FULL_EVERY == 0 || since_full >= JN_CC_FULL_FRESH || jn_cc_old.n >= jn_cc_old_limit) {
         since_full = 0;
         if (jn_cc_full < 2) jn_cc_full = 2;
@@ -463,7 +483,7 @@ static void jn_cc_round(void) {
     // Between full rounds an old candidate matters only once its count is zero.
     // Reading every header costs a cache miss, so wait for enough new work.
     static size_t since;
-    since += fresh.n;
+    since += fresh.n + jn_cc_young.n;
     if (g.full || since >= 4 * jn_cc_old.n) {
         old = jn_cc_old;
         memset(&jn_cc_old, 0, sizeof(jn_cc_old));
@@ -480,7 +500,10 @@ static void jn_cc_round(void) {
         if (i >= 8) JN_PREFETCHW(old.items[i - 8]);
         jn_cc_admit(old.items[i], &rest, g.full);
     }
-    for (size_t i = rest.n; i-- > 0;) jn_cc_admit(rest.items[i], &roots, g.full);
+    for (size_t i = rest.n; i-- > 0;) {
+        if (i >= 8) JN_PREFETCHW(rest.items[i - 8]);
+        jn_cc_admit(rest.items[i], &roots, g.full);
+    }
     jn_recon_active = 0;
     free(old.items);
     free(fresh.items);

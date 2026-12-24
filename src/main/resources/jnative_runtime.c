@@ -4441,7 +4441,7 @@ static inline void jn_safepoint_ack(JnHoldThread* t) {
     if (__atomic_load_n(&jn_epoch, __ATOMIC_ACQUIRE) != __atomic_load_n(&t->acked, __ATOMIC_RELAXED)) jn_ack_self(t);
 }
 
-static void jn_cc_push(void* p);
+static void jn_cc_push(void* p, int later);
 static void jn_cc_flush(void);
 static void jn_cc_round(void);
 typedef struct JnCcGraph JnCcGraph;
@@ -4476,7 +4476,11 @@ static int jn_recon_entry(void* p) {
         if (!(w & JN_RC_ZCT)) return 0;
         if (w & (JN_RC_COUNT | JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED)) {
             if (JN_LAZY_CYCLES && !(w & (JN_RC_STACK | JN_RC_IMMORTAL | JN_RC_RETIRED)) && jn_rc_ref_cyclic(&r)) {
-                jn_cc_push(p);
+                // Counted or used since the last round: nothing to decide before the next one.
+                const uint32_t flags = JN_RC_INCD | JN_RC_TOUCHED | JN_RC_SEEN;
+                int later = !(w & JN_RC_OLD) && (w & flags);
+                if (later && !__atomic_compare_exchange_n(r.word, &w, w & ~flags, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+                jn_cc_push(p, later);
                 return 0;
             }
             if (__atomic_compare_exchange_n(r.word, &w, w & ~JN_RC_ZCT, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 0;
