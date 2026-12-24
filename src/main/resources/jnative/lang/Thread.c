@@ -716,6 +716,8 @@ void __jnative_fn_java_lang_Thread_start0___V(void* this_thread) {
  * =========================================================================
  */
 
+void __jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V(void* this_unsafe, void* thread) JNATIVE_WEAK;
+
 void __jnative_fn_java_lang_Thread_interrupt0___V(void* this_thread) {
     if (!this_thread) {
         __jnative_throw_null_pointer_exception();
@@ -727,6 +729,8 @@ void __jnative_fn_java_lang_Thread_interrupt0___V(void* this_thread) {
     s->interrupted = 1;
     jn_cond_broadcast(&s->cond);
     jn_mutex_unlock(&s->mutex);
+    if (__jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V)
+        __jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V(NULL, this_thread);
 }
 
 void __jnative_fn_java_lang_Thread_interrupt__V(void* this_thread) {
