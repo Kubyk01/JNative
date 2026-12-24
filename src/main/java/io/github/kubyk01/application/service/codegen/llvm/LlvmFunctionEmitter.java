@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.ssa.GraphUtils;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.application.service.codegen.llvm.speculative_optimisation.SpeculativeOptimization;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
@@ -1676,6 +1677,29 @@ public class LlvmFunctionEmitter {
                                 retType, inst.getResult(), resultName, ranges);
                         break;
                     }
+                    MethodReference byteView = VarHandleTargetResolver.byteArrayViewAccessor(owner, methodName, methodDesc);
+                    Function byteViewFunc = byteView == null ? null : module.getFunction(
+                            LlvmRuntime.mangleMethod(byteView.getOwner(), byteView.getName(), byteView.getDescriptor()));
+                    if (byteViewFunc != null && byteViewFunc.getEntryBlock() != null) {
+                        final List<Value> viewArgs = allArgs;
+                        final String viewSymbol = byteViewFunc.getName();
+                        emitCall(sb, retType, inst.getResult(), resultName, ranges, (callSb, resultReg) -> {
+                            StringBuilder argList = new StringBuilder();
+                            for (int i = 0; i < viewArgs.size(); i++) {
+                                if (i > 0) argList.append(", ");
+                                Value arg = viewArgs.get(i);
+                                Type paramType = callParamType(byteViewFunc, i);
+                                argList.append(LlvmTypeMapper.toLlvmType(paramType)).append(" ")
+                                        .append(castValueToType(callSb, getLlvmValue(callSb, arg), arg.getType(), paramType));
+                            }
+                            callSb.append("  ");
+                            if (resultReg != null) callSb.append(resultReg).append(" = ");
+                            callSb.append("call ").append(LlvmTypeMapper.toLlvmType(retType)).append(" @")
+                                    .append(viewSymbol).append("(").append(argList).append(")\n");
+                        });
+                        break;
+                    }
+
                     List<Type> paramTypes = argsWithoutReceiver.stream()
                             .map(Value::getType)
                             .collect(Collectors.toList());

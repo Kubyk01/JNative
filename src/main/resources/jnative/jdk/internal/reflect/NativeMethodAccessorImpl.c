@@ -436,8 +436,10 @@ void* __jnative_impl_reflect_NativeConstructorAccessorImpl_newInstance0__(
         ? ((ReflectionConstructor**)rc->constructors)[slot] : NULL;
 
     if (c == NULL || c->adaptor == NULL) {
-        reflect_throw("vtable_java_lang_InternalError",
-                      "no reflective entry point for constructor");
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "no reflective entry point for constructor %s (slot %d)",
+                 rc->cname != NULL ? rc->cname : "?", (int)slot);
+        reflect_throw("vtable_java_lang_InternalError", msg);
     }
 
     void* volatile kept = args_array;

@@ -468,6 +468,23 @@ public class DependencyResolver {
         }
     }
 
+    public List<String> peekSupertypes(String internalName) {
+        List<String> out = new ArrayList<>();
+        ClassNode loaded = classMap.get(internalName);
+        if (loaded != null) {
+            if (loaded.isExternal()) return out;
+            if (loaded.getSuperName() != null) out.add(loaded.getSuperName());
+            out.addAll(loaded.getInterfaces());
+            return out;
+        }
+        byte[] bytes = loadClassFromJdkImage(internalName);
+        if (bytes == null) return out;
+        ClassReader reader = new ClassReader(bytes);
+        if (reader.getSuperName() != null) out.add(reader.getSuperName());
+        out.addAll(List.of(reader.getInterfaces()));
+        return out;
+    }
+
     private byte[] loadClassFromJdkImage(String internalName) {
         try {
             return jdkImage().readClass(internalName);
