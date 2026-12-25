@@ -9,7 +9,7 @@
 
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
 extern void* __jnative_get_exception_object(void);
-extern int   __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* cls, void* obj);
+extern _Bool __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* cls, void* obj);
 
 extern void* fn_java_lang_Boolean_valueOf__Z_Ljava_lang_Boolean_(_Bool)        __attribute__((weak));
 extern void* fn_java_lang_Byte_valueOf__B_Ljava_lang_Byte_(int8_t)             __attribute__((weak));

@@ -9,8 +9,12 @@
 #include <time.h>
 
 void* __jnative_block_begin(void);
+#if defined(__linux__)
+int jn_turn_keeps(int fd);
+#else
+#define jn_turn_keeps(fd) 0
+#endif
 void  __jnative_block_end(void* token);
-void  __jnative_wait_prepare(void);
 #define JN_BLOCKING(expr) __extension__ ({ void* jn_bt__ = __jnative_block_begin(); __typeof__(expr) jn_br__ = (expr); __jnative_block_end(jn_bt__); jn_br__; })
 
 #ifdef _WIN32

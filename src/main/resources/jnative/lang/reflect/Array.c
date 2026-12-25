@@ -277,8 +277,8 @@ int32_t __jnative_fn_java_lang_reflect_Array_getLength__Ljava_lang_Object__I(
  * ===================================================================== */
 
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
-extern int   __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj);
-extern int   __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
+extern _Bool __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj);
+extern _Bool __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
 
 /* ========================================================================
  *  Helper routines used by Array.set.

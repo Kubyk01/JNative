@@ -5,6 +5,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Constants.h"
@@ -37,8 +38,10 @@
 
 #include <atomic>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <zlib.h>
@@ -172,6 +175,13 @@ private:
     DenseSet<CallBase *> Promoted;  // direct calls behind a guard
     size_t Budget = 40000;
     size_t HotCalls = 0;
+    struct Field {
+        uint64_t Address;
+        uint64_t Ready;  // the flag of its class, or 0
+    };
+    std::map<std::string, Field> Finals;  // by symbol
+    std::set<uint64_t> Objects;           // the objects in them
+    size_t Settled = 0;
 
     bool fail(const Twine &Why) {
         std::string Text = (Diagnostic.empty() ? Why : Why + ": " + Diagnostic).str();
@@ -208,6 +218,8 @@ private:
     void instrument();
     bool applyCounts();
     void markHotCalls();
+    Constant *constantOf(Instruction &I);
+    void settle();
     bool worthwhile();
     bool check();
     void optimize();
@@ -281,6 +293,13 @@ bool Builder::externalize(Source &S, GlobalVariable &G) {
             if (!G.hasExternalWeakLinkage()) return S.Globals[&G] = no("no address for " + Name);
         }
         Symbol = JN_SYMBOL_ADDRESS + utohexstr(Address);
+        if (R.settled && Address) {
+            uint64_t Ready = 0;
+            Attribute Final = G.getAttribute(JN_FINAL_FIELD);
+            if (G.getName().ends_with(JN_CLASS_READY)) Finals[Symbol] = {Address, Address};
+            else if (Final.isValid() && (Final.getValueAsString().empty()
+                     || Host->data_address(Final.getValueAsString().str().c_str(), nullptr, &Ready))) Finals[Symbol] = {Address, Ready};
+        }
     }
     if (GlobalVariable *Same = S.M->getGlobalVariable(Symbol, true)) {
         G.replaceAllUsesWith(Same);
@@ -666,6 +685,70 @@ bool Builder::applyCounts() {
     return true;
 }
 
+// ---------------------------------------------------------------- what is settled when the program runs
+
+Constant *constantWord(Type *T, uint64_t Word) {
+    if (T->isPointerTy()) return Word ? ConstantExpr::getIntToPtr(ConstantInt::get(Type::getInt64Ty(T->getContext()), Word), T)
+                                      : Constant::getNullValue(T);
+    if (T->isFloatTy() || T->isDoubleTy()) {
+        return ConstantFP::get(T->getContext(), APFloat(T->getFltSemantics(), APInt(T->getScalarSizeInBits(), Word, false, true)));
+    }
+    return T->isIntegerTy() && T->getIntegerBitWidth() <= 64
+        ? ConstantInt::get(T->getContext(), APInt(T->getIntegerBitWidth(), Word, false, true)) : nullptr;
+}
+
+Constant *Builder::constantOf(Instruction &I) {
+    const DataLayout &DL = Out->getDataLayout();
+    auto *L = dyn_cast<LoadInst>(&I);
+    if (!L) return I.getType()->isVoidTy() ? nullptr : ConstantFoldInstruction(&I, DL);
+    if (L->isVolatile()) return nullptr;
+    uint64_t Size = DL.getTypeStoreSize(L->getType()), Word = 0;
+    if (auto *G = dyn_cast<GlobalVariable>(L->getPointerOperand())) {
+        auto F = Finals.find(G->getName().str());
+        if (F == Finals.end() || Size > 8) return nullptr;
+        if (F->second.Ready && !__atomic_load_n(reinterpret_cast<const int32_t *>(F->second.Ready), __ATOMIC_ACQUIRE)) return nullptr;
+        memcpy(&Word, reinterpret_cast<const void *>(F->second.Address), Size);
+        Constant *C = constantWord(L->getType(), Word);
+        if (C && L->getType()->isPointerTy() && Word) Objects.insert(Word);
+        return C;
+    }
+    APInt Offset(64, 0);
+    auto *Base = dyn_cast<ConstantExpr>(L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true));
+    if (!Base || Base->getOpcode() != Instruction::IntToPtr) return nullptr;
+    auto *Number = dyn_cast<ConstantInt>(Base->getOperand(0));
+    if (!Number) return nullptr;
+    uint64_t Address = Number->getZExtValue() + Offset.getZExtValue();
+    auto Next = Objects.upper_bound(Address);
+    if (Next == Objects.begin()) return nullptr;
+    uint64_t Object = *std::prev(Next);
+    return Host->object_word(Object, Address - Object, Size, &Word) ? constantWord(L->getType(), Word) : nullptr;
+}
+
+// Checks of initialized classes disappear, and so does all that final static fields decide.
+void Builder::settle() {
+    std::vector<Instruction *> Work;
+    DenseSet<Instruction *> Waiting;
+    auto Look = [&](User *U) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (I && Waiting.insert(I).second) Work.push_back(I);
+    };
+    for (auto &F : Finals) {
+        if (GlobalVariable *G = Out->getGlobalVariable(F.first, true)) for (User *U : G->users()) Look(U);
+    }
+    while (!Work.empty()) {
+        Instruction *I = Work.back();
+        Work.pop_back();
+        Waiting.erase(I);
+        Constant *C = constantOf(*I);
+        if (!C) continue;
+        for (User *U : I->users()) if (U != I) Look(U);
+        I->replaceAllUsesWith(C);
+        if (I->isTerminator() || (I->mayHaveSideEffects() && !isa<LoadInst>(I))) continue;
+        Settled += isa<LoadInst>(I);
+        I->eraseFromParent();
+    }
+}
+
 // ---------------------------------------------------------------- code
 
 void Builder::markHotCalls() {
@@ -683,7 +766,7 @@ void Builder::markHotCalls() {
 
 /** Without anything to inline, guess or vectorize the new code would be the old one behind an extra jump. */
 bool Builder::worthwhile() {
-    if (Result.guards || HotCalls || R.counts) return true;
+    if (Result.guards || HotCalls || R.counts || Settled) return true;
     Function *Root = Out->getFunction(R.root);
     SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 8> Loops;
     FindFunctionBackedges(*Root, Loops);
@@ -746,6 +829,8 @@ bool Builder::run() {
         // A promoted callee brings its own virtual calls.
         for (int Round = 0; Round < 3 && promoteSampled() > 0; Round++) {}
     }
+    // Only now: counters and counts need the same code.
+    if (R.settled) settle();
     if (!R.instrument) {
         markHotCalls();
         if (!worthwhile()) return fail("nothing to gain");

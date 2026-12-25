@@ -70,7 +70,6 @@ final class RefCountPlanner {
     private final RefCountPlan plan = new RefCountPlan();
     private final BitSet counted = new BitSet();
     private final BitSet erasedArrayOwners = new BitSet();
-    private final List<Instruction> fallbackArrays = new ArrayList<>();
     private boolean managesArrays;
     private final BitSet captured = new BitSet();
     private final BitSet weakTargets = new BitSet();
@@ -84,9 +83,6 @@ final class RefCountPlanner {
     private final Set<String> trackedHolderFields = new HashSet<>();
     private final Map<String, List<FieldNode>> closureFields = new HashMap<>();
     private final BitSet cyclicCallbacks = new BitSet();
-    private Set<String> ownedObjectFields = Set.of();
-    private OwnedObjectFields.RegionPlan regionPlan = new OwnedObjectFields.RegionPlan(List.of(), Set.of());
-    private final BitSet containedSites = new BitSet();
     private final io.github.kubyk01.domain.analyzer.reflection.ReflectInfo reflectInfo;
 
     RefCountPlanner(Module module, DependencyResolver resolver, AliasAnalysisResult alias, LifetimeAnalysisResult lifetime,
@@ -135,8 +131,7 @@ final class RefCountPlanner {
         stored.or(captured);
         erasedArrayOwners.or(captured);
         freed.andNot(captured);
-        Set<String> uncovered = leakingClasses(freed, n);
-        Set<String> leaking = uncovered.isEmpty() ? uncovered : ownObjectFields(freed, uncovered, n);
+        Set<String> leaking = leakingClasses(freed, n);
         // Generated proxy constructors are called by reflection without a bytecode NEW.
         Set<String> proxies = new HashSet<>();
         for (String cls : resolver.getAllClasses()) {
@@ -178,7 +173,6 @@ final class RefCountPlanner {
         for (CountedSites part : countedParts) {
             counted.or(part.bits());
             for (Instruction allocation : part.arrays()) allocation.setRcManagedArray(true);
-            fallbackArrays.addAll(part.fallback());
             for (Instruction allocation : part.fallback()) {
                 Type type = allocation.getResult().getType();
                 String desc = type.getElementType().isPrimitive() ? null : siteArrayDescriptor(type);
@@ -256,63 +250,8 @@ final class RefCountPlanner {
         return leaking;
     }
 
-    private Set<String> ownObjectFields(BitSet freed, Set<String> leaking, int n) {
-        long started = System.nanoTime();
-        Set<String> excluded = new HashSet<>(indirectlyWrittenFields(false));
-        if (reflectInfo != null) {
-            for (String raw : reflectInfo.getTargetedFields()) {
-                String key = fieldKey(raw);
-                if (key != null) excluded.add(key);
-            }
-        }
-        FieldWriteSummary refWrites = FieldWriteSummary.buildReferenceStores(module, resolver,
-            inst -> fieldKey(extractFieldName(inst)), scheduler);
-        OwnedObjectFields fields = new OwnedObjectFields(module, resolver, alias, escape, lifetime,
-            this::fieldKey, this::countableClass, refWrites, reflectInfo, scheduler);
-        Set<String> owned = fields.candidates(excluded, freed, captured, weakTargets);
-        int candidates = owned.size();
-        Set<String> counted = leaking;
-        while (!owned.isEmpty()) {
-            BitSet withOwned = (BitSet) freed.clone();
-            withOwned.or(fields.sites(owned));
-            counted = leakingClasses(withOwned, n);
-            Set<String> kept = fields.retainUncounted(owned, counted);
-            if (kept.size() == owned.size()) break;
-            owned = kept;
-        }
-        if (owned.isEmpty()) counted = leaking;
-        else {
-            freed.or(fields.sites(owned));
-            containedSites.or(fields.sites(owned));
-        }
-        ownedObjectFields = owned;
-        regionPlan = fields.regions(owned);
-        System.out.println("RefCount: " + owned.size() + " of " + candidates + " uniquely owned object field(s) "
-            + owned.stream().limit(20).toList() + ", " + (leaking.size() - counted.size()) + " class(es) left uncounted in "
-            + (System.nanoTime() - started) / 1_000_000 + " ms");
-        return counted;
-    }
-
-    OwnedObjectFields.RegionPlan regionPlan() {
-        return regionPlan;
-    }
-
-    BitSet containedSites() {
-        return containedSites;
-    }
-
     boolean countedSite(int id) {
         return counted.get(id);
-    }
-
-    Set<String> ownedObjectFields() {
-        return ownedObjectFields;
-    }
-
-    String ownedObjectField(Instruction inst) {
-        if (ownedObjectFields.isEmpty()) return null;
-        String key = fieldKey(extractFieldName(inst));
-        return key != null && ownedObjectFields.contains(key) ? key : null;
     }
 
     private final Set<String> acyclicArrays = new HashSet<>();
@@ -1527,55 +1466,6 @@ final class RefCountPlanner {
 
     private record CountedSites(BitSet bits, List<Instruction> arrays, List<Instruction> fallback, boolean managesArrays) {}
 
-    int releaseStaticallyOwnedArrays(Set<String> ownedFields, Set<Instruction> keepStores) {
-        if (fallbackArrays.isEmpty()) return 0;
-        BitSet candidates = new BitSet();
-        for (Instruction allocation : fallbackArrays) {
-            PointsToSet pts = alias.getPointsTo(allocation.getResult());
-            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) candidates.set(pts.id(c));
-        }
-        PointsToGraph graph = alias.getGraph();
-        BitSet owned = new BitSet();
-        BitSet foreign = new BitSet();
-        for (int src = 0; src < AllocationSite.count(); src++) {
-            for (FieldCell cell : graph.fieldCells(src)) {
-                boolean ownedField = ownedFields.contains(cell.field());
-                PointsToSet pts = cell.get();
-                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
-                    int id = pts.id(c);
-                    if (candidates.get(id)) (ownedField ? owned : foreign).set(id);
-                }
-            }
-        }
-        graph.getStaticFieldPointsToMap().forEach((field, pts) -> {
-            for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) foreign.set(pts.id(c));
-        });
-        owned.andNot(foreign);
-        owned.andNot(lifetime.getReturnedSites().stream().mapToInt(AllocationSite::getId)
-            .collect(BitSet::new, BitSet::set, BitSet::or));
-        for (Map.Entry<AllocationSite, Set<DestructionPoint>> e : lifetime.getDestructionPoints().entrySet()) {
-            if (!e.getValue().isEmpty()) owned.clear(e.getKey().getId());
-        }
-        int released = 0;
-        BitSet releasedSites = new BitSet();
-        for (Instruction allocation : fallbackArrays) {
-            PointsToSet pts = alias.getPointsTo(allocation.getResult());
-            boolean all = !pts.isEmpty();
-            for (long c = pts.cursor(); all && pts.has(c); c = pts.next(c)) all = owned.get(pts.id(c));
-            if (all && !allocation.isRcCyclic()) {
-                allocation.setContainerOwnedArray(true);
-                allocation.setRcManagedArray(false);
-                for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) releasedSites.set(pts.id(c));
-                released++;
-            }
-        }
-        containedSites.or(releasedSites);
-        if (released > 0) remarkStores(releasedSites, keepStores);
-        System.out.println("RefCount: " + (fallbackArrays.size() - released) + " array allocation(s) counted as fallback, "
-            + released + " left to container-array ownership");
-        return released;
-    }
-
     private record Holders(List<String> arrayTypes, List<String[]> fields) {}
 
     private void collectHolders(int n) {
@@ -1685,27 +1575,6 @@ final class RefCountPlanner {
         if (e.isReference() && e.getClassName() != null) return "[L" + e.getClassName() + ";";
         if (e.isPrimitive() && !e.isVoid()) return "[" + primitiveDescriptor(e);
         return null;
-    }
-
-    private void remarkStores(BitSet releasedSites, Set<Instruction> keepStores) {
-        counted.andNot(releasedSites);
-        for (Function f : module.getFunctions()) {
-            if (f.getEntryBlock() == null) continue;
-            for (BasicBlock block : f.getBlocks()) {
-                for (Instruction inst : block.getInstructions()) {
-                    if (!keepStores.contains(inst)) inst.setRcStore(false);
-                    inst.setRcHold(-1);
-                }
-            }
-            f.setRcHolds(0);
-        }
-        pinned.clear();
-        weakStores = 0;
-        borrowedLoads = 0;
-        returnedParameters.clear();
-        int stores = markStores();
-        System.out.println("RefCount: " + releasedSites.cardinality() + " owned array site(s) uncounted, "
-            + stores + " counted store(s) after re-marking");
     }
 
     private int markStores() {
@@ -3204,7 +3073,7 @@ final class RefCountPlanner {
                     for (FieldNode f : node.getFields()) {
                         if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
                         String key = instanceReferenceField(c + "." + f.getName());
-                        if (key != null && !ownedObjectFields.contains(key)) {
+                        if (key != null) {
                             plan.getCountedFields().computeIfAbsent(cls, k -> new HashSet<>()).add(key);
                             trackedHolderFields.add(key);
                         }

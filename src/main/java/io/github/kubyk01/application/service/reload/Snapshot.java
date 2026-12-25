@@ -353,8 +353,6 @@ public final class Snapshot {
         plan.getCyclicClasses().forEach(c -> out.add("cyclic\t" + c));
         plan.getWeakFields().forEach(f -> out.add("weak field\t" + f));
         plan.getTrackedArrays().forEach(c -> out.add("tracked array\t" + c));
-        plan.getOwnedArrayFields().forEach((c, fields) -> fields.forEach(f -> out.add("owned array\t" + (f.contains(".") ? f : c + "." + f))));
-        plan.getOwnedObjectFields().forEach(f -> out.add("owned object\t" + f));
         plan.getCoAllocatedFields().forEach(f -> out.add("allocated together\t" + f));
         plan.getUnsharedClasses().forEach(c -> out.add("unshared\t" + c));
         plan.getUnsharedFields().forEach(f -> out.add("unshared field\t" + f));

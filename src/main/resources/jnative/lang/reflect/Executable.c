@@ -86,16 +86,13 @@ void* __jnative_fn_java_lang_reflect_Executable_getParameters0____Ljava_lang_ref
         }
 
         void* parameter_name = jnative_string(metadata[i].name);
-        __jnative_rc_inc(parameter_name);
-        JN_SET_FIELD_REF(parameter, JNATIVE_PARAMETER_NAME_OFFSET, parameter_name);
+        __jnative_rc_store_fresh((char*)parameter + JNATIVE_PARAMETER_NAME_OFFSET, parameter_name, parameter);
         *(int32_t*)((char*)parameter + JNATIVE_PARAMETER_MODIFIERS_OFFSET) =
             metadata[i].modifiers;
-        __jnative_rc_inc(this_executable);
-        JN_SET_FIELD_REF(parameter, JNATIVE_PARAMETER_EXECUTABLE_OFFSET,
-            this_executable);
+        __jnative_rc_store_fresh((char*)parameter + JNATIVE_PARAMETER_EXECUTABLE_OFFSET,
+            this_executable, parameter);
         *(int32_t*)((char*)parameter + JNATIVE_PARAMETER_INDEX_OFFSET) = i;
-        __jnative_rc_inc(parameter);
-        jn_arr_put(result, i, parameter);
+        __jnative_rc_store_fresh(&jn_arr_slots(result)[i], parameter, result);
     }
 
     return result;

@@ -47,12 +47,8 @@ static void* alloc_java_object(const char* class_name, size_t min_size) {
     size_t size = (size_t)cls->object_size;
     if (size < min_size) size = min_size;
     if (size < 64) size = 64;
-    void* obj = __jnative_obj_alloc(size);
-    if (!obj) return NULL;
     void* vt = lookup_class_vtable(cls);
-    if (!vt) { __jnative_obj_free(obj); return NULL; }
-    jn_obj_set_class(obj, vt);
-    return obj;
+    return vt ? __jnative_native_new(size, vt) : NULL;
 }
 
 static void* make_empty_string_array(void) {
@@ -340,10 +336,7 @@ static void* make_string_array(int32_t len) {
 static void string_array_set(void* arr, int32_t index, const char* value) {
     if (arr == NULL || value == NULL || index < 0) return;
     void* str = __jnative_make_string_obj(value, (int32_t)strlen(value));
-    __jnative_ref_acquire(arr, str);
-    void* old = jn_arr_get(arr, index);
-    jn_arr_put(arr, index, str);
-    __jnative_ref_release(arr, old);
+    __jnative_rc_store_ref(&jn_arr_slots(arr)[index], str, arr);
 }
 
 static int32_t jnative_string_hash(const char* s, int32_t len) {
@@ -422,22 +415,16 @@ static void cmd_props_put(void* table, int table_size, void* node_vtable,
     int32_t h = jnative_string_hash(key_cstr, klen);
     uint32_t spread = jnative_map_spread(h);
     int idx = (int)(spread & (uint32_t)(table_size - 1));
-    void* node = __jnative_obj_alloc(node_size("java/util/HashMap$Node"));
+    void* node = __jnative_native_new(node_size("java/util/HashMap$Node"), node_vtable);
     if (node == NULL) abort();
-    jn_obj_set_class(node, node_vtable);
     *(int32_t*)((char*)node + JN_OFF(HashMapNode_hash)) = (int32_t)spread;
     void* key = __jnative_make_string_obj(key_cstr, klen);
     void* val = __jnative_make_string_obj(val_cstr, (int32_t)strlen(val_cstr));
     void* head = jn_arr_get(table, idx);
-    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_key), key);
-    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_value), val);
-    __jnative_ref_acquire_at(node, (char*)node + JN_OFF(HashMapNode_next), head);
-    __jnative_ref_acquire(table, node);
-    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_key), key);
-    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_value), val);
-    JN_SET_FIELD_REF(node, JN_OFF(HashMapNode_next), head);
-    jn_arr_put(table, idx, node);
-    __jnative_ref_release(table, head);
+    __jnative_rc_store_fresh((char*)node + JN_OFF(HashMapNode_key), key, node);
+    __jnative_rc_store_fresh((char*)node + JN_OFF(HashMapNode_value), val, node);
+    __jnative_rc_store_fresh((char*)node + JN_OFF(HashMapNode_next), head, node);
+    __jnative_rc_store_ref(&jn_arr_slots(table)[idx], node, table);
 }
 
 void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_HashMap_(
@@ -490,8 +477,7 @@ void* __jnative_fn_jdk_internal_util_SystemProps_Raw_cmdProperties___Ljava_util_
         cmd_count++;
     }
 
-    __jnative_ref_acquire_at(map, (char*)map + JN_OFF(HashMap_table), table);
-    JN_SET_FIELD_REF(map, JN_OFF(HashMap_table), table);
+    __jnative_rc_store_fresh((char*)map + JN_OFF(HashMap_table), table, map);
     *(int32_t*)((char*)map + JN_OFF(HashMap_size))       = cmd_count;
     *(int32_t*)((char*)map + JN_OFF(HashMap_modCount))   = cmd_count;
     *(int32_t*)((char*)map + JN_OFF(HashMap_threshold))  = 12;
@@ -666,8 +652,7 @@ void* __jnative_make_bootstrap_props(
         "[Ljava/util/concurrent/ConcurrentHashMap$Node;");
     if (!chm_table) abort();
 
-    __jnative_ref_acquire_at(chm, (char*)chm + chm_table_off, chm_table);
-    JN_SET_FIELD_REF(chm, chm_table_off, chm_table);
+    __jnative_rc_store_fresh((char*)chm + chm_table_off, chm_table, chm);
     *(int32_t*)((char*)chm + chm_sizectl_off)    = 12;
 
     void* props = alloc_java_object("java/util/Properties", 128);
@@ -677,8 +662,7 @@ void* __jnative_make_bootstrap_props(
     }
 
     *(float*)((char*)props + props_loadfactor_off)  = 0.75f;
-    __jnative_ref_acquire_at(props, (char*)props + props_map_off, chm);
-    JN_SET_FIELD_REF(props, props_map_off, chm);
+    __jnative_rc_store_fresh((char*)props + props_map_off, chm, props);
 
     int32_t entry_count = 0;
 
@@ -691,24 +675,19 @@ void* __jnative_make_bootstrap_props(
         int32_t _hc = jnative_string_hash(_kc, _klen);                                   \
         uint32_t _h = jnative_spread(_hc);                                               \
         int _idx = (int)(_h & (uint32_t)(table_size - 1));                               \
-        void* _node = __jnative_obj_alloc(node_size("java/util/concurrent/ConcurrentHashMap$Node")); \
+        void* _node = __jnative_native_new(node_size("java/util/concurrent/ConcurrentHashMap$Node"), node_vtable); \
         if (_node) {                                                                      \
-            jn_obj_set_class(_node, node_vtable);                                         \
             *(int32_t*)((char*)_node + JN_OFF(CHMNode_hash)) = (int32_t)_h;               \
-            __jnative_ref_acquire_at(_node, (char*)_node + JN_OFF(CHMNode_key), _k);     \
-            __jnative_ref_acquire_at(_node, (char*)_node + JN_OFF(CHMNode_val), _v);     \
-            JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_key), _k);                             \
-            JN_SET_FIELD_REF(_node, JN_OFF(CHMNode_val), _v);                             \
+            __jnative_rc_store_fresh((char*)_node + JN_OFF(CHMNode_key), _k, _node);      \
+            __jnative_rc_store_fresh((char*)_node + JN_OFF(CHMNode_val), _v, _node);      \
             if (jn_arr_get(chm_table, _idx) == NULL) {                                    \
-                __jnative_ref_acquire(chm_table, _node);                                  \
-                jn_arr_put(chm_table, _idx, _node);                                       \
+                __jnative_rc_store_ref(&jn_arr_slots(chm_table)[_idx], _node, chm_table); \
             } else {                                                                      \
                 void* _cur = jn_arr_get(chm_table, _idx);                                 \
                 while (JN_FIELD_REF(_cur, JN_OFF(CHMNode_next)) != NULL) {                \
                     _cur = JN_FIELD_REF(_cur, JN_OFF(CHMNode_next));                      \
                 }                                                                         \
-                __jnative_ref_acquire_at(_cur, (char*)_cur + JN_OFF(CHMNode_next), _node); \
-                JN_SET_FIELD_REF(_cur, JN_OFF(CHMNode_next), _node);                      \
+                __jnative_rc_store_ref((char*)_cur + JN_OFF(CHMNode_next), _node, _cur);  \
             }                                                                             \
             entry_count++;                                                                \
         }                                                                                 \

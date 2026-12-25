@@ -41,8 +41,6 @@ public class DestructorInserter {
 
     private final Map<Function, DominatorTree> domTrees = new ConcurrentHashMap<>();
 
-    private ContainerArrayBorrows containerBorrows;
-
     private AtomicSlotArrays atomicSlots;
 
     private final Set<Instruction> deathStores = ConcurrentHashMap.newKeySet();
@@ -147,14 +145,11 @@ public class DestructorInserter {
         // the work is grouped by function and functions run in parallel.
         // Within a function the points keep their original order.
         List<PlacedPoint> points = pointsInOrder();
-        Set<DestructionPoint> regionPoints = applyRegions(points);
         Map<Function, List<PendingDestructor>> byFunction = new LinkedHashMap<>();
         Set<AllocationSite> withoutDestructor = new HashSet<>();
         for (PlacedPoint placedPoint : points) {
             AllocationSite site = placedPoint.site();
             DestructionPoint dp = placedPoint.point();
-            if (regionPoints.contains(dp)) continue;
-
             Function dtor = null;
             if (!lifetimeResult.getShallowSites().contains(site)) {
                 if (escapeResult.getSiteStatus(site) == EscapeStatus.STACK && !heapStackSite(site)) continue;
@@ -204,28 +199,20 @@ public class DestructorInserter {
                     if (prior != p.dtor()) mixedDestructionPoints.incrementAndGet();
                     continue;
                 }
-                int before = dp.getBlock().getInstructions().size();
-                insertDestructorCall(p.site(), dp, p.dtor());
-                if (dp.getBlock().getInstructions().size() != before) placed.put(dp, p.dtor());
+                if (insertDestructorCall(p.site(), dp, p.dtor())) placed.put(dp, p.dtor());
             }
             return null;
         });
         if (mixedDestructionPoints.get() > 0) {
             System.out.println("DestructorInserter: " + mixedDestructionPoints.get() + " destruction point(s) shared by sites with different destructors");
         }
-        containerBorrows = new ContainerArrayBorrows(module, resolver, aliasResult, escapeResult, scheduler);
-        containerBorrows.compute();
-        Set<String> ownedArrayFields = new HashSet<>();
-        for (List<String> keys : containerBorrows.ownedArrayFields().values()) ownedArrayFields.addAll(keys);
-        refCounts.releaseStaticallyOwnedArrays(ownedArrayFields, deathStores);
-        createStorageReleases();
-        instrumentContainerArrays();
+        refCounts.plan().getCoAllocatedFields().addAll(coAllocatedFields);
         atomicSlots = new AtomicSlotArrays(module, resolver, aliasResult, escapeResult, reflectInfo, scheduler);
         atomicSlots.compute();
         instrumentAtomicSlots();
         int instrumented = instrumentFieldOverwrites(lifetimeResult.getLiveOut());
         markFreshStores();
-        new UnsharedObjects(module, resolver, aliasResult, refCounts::countedSite, refCounts.containedSites(),
+        new UnsharedObjects(module, resolver, aliasResult, refCounts::countedSite,
             refCounts.plan(), scheduler).compute();
         if (instrumented > 0) {
             log.info("DestructorInserter: instrumented {} field-overwrite release(s)",
@@ -296,57 +283,6 @@ public class DestructorInserter {
         }
         byFunction.values().forEach(ordered::addAll);
         return ordered;
-    }
-
-    private Set<DestructionPoint> applyRegions(List<PlacedPoint> points) {
-        Set<DestructionPoint> handled = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (refCounts == null) return handled;
-        OwnedObjectFields.RegionPlan plan = refCounts.regionPlan();
-        if (plan.calls().isEmpty()) return handled;
-        for (Instruction x : plan.allocations()) x.setRegionAlloc(true);
-        Map<Value, Temporary> handles = new IdentityHashMap<>();
-        for (OwnedObjectFields.RegionCall rc : plan.calls()) {
-            Instruction call = rc.call();
-            BasicBlock block = null;
-            for (BasicBlock b : rc.function().getBlocks()) {
-                if (b.getInstructions().contains(call)) {
-                    block = b;
-                    break;
-                }
-            }
-            if (block == null) continue;
-            List<Instruction> insts = block.getInstructions();
-            int idx = insts.indexOf(call);
-            Instruction enter = runtimeCall(block, "__jnative_region_enter");
-            Temporary handle = new Temporary(Type.LONG);
-            enter.setResult(handle);
-            handle.setDefiningInstruction(enter);
-            insts.add(idx, enter);
-            insts.add(idx + 2, runtimeCall(block, "__jnative_region_leave", handle));
-            for (Value v : rc.aliases()) handles.put(v, handle);
-        }
-        Map<BasicBlock, Map<Instruction, Set<Temporary>>> placed = new IdentityHashMap<>();
-        Map<BasicBlock, Set<Temporary>> placedAtEnd = new IdentityHashMap<>();
-        for (PlacedPoint placedPoint : points) {
-            DestructionPoint dp = placedPoint.point();
-            Temporary handle = handles.get(dp.getObjectRef());
-            if (handle == null) continue;
-            handled.add(dp);
-            BasicBlock block = dp.getBlock();
-            Instruction before = dp.getBeforeInstruction();
-            Set<Temporary> done = before == null
-                ? placedAtEnd.computeIfAbsent(block, k -> Collections.newSetFromMap(new IdentityHashMap<>()))
-                : placed.computeIfAbsent(block, k -> new IdentityHashMap<>())
-                    .computeIfAbsent(before, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
-            if (!done.add(handle)) continue;
-            List<Instruction> insts = block.getInstructions();
-            int index = before == null ? insts.size() : insts.indexOf(before);
-            if (index < 0) index = insts.size();
-            insts.add(index, runtimeCall(block, "__jnative_region_free", handle));
-        }
-        System.out.println("DestructorInserter: " + plan.calls().size() + " region call(s), "
-            + plan.allocations().size() + " region allocation site(s)");
-        return handled;
     }
 
     private record PendingDestructor(AllocationSite site, DestructionPoint point, Function dtor) {}
@@ -423,7 +359,7 @@ public class DestructorInserter {
         inbound = new InboundEdges(aliasResult.getGraph(), AllocationSite.count());
         List<Function> functions = new ArrayList<>();
         for (Function func : new ArrayList<>(module.getFunctions())) {
-            if (func.getEntryBlock() == null || func.getName().startsWith(ContainerArrayBorrows.STORAGE_PREFIX)) continue;
+            if (func.getEntryBlock() == null) continue;
             functions.add(func);
         }
 
@@ -470,11 +406,8 @@ public class DestructorInserter {
                 || inst.isRcStore()
                 || inst.isRcWeak()
                 || deathStores.contains(inst)
-                || (containerBorrows != null && containerBorrows.instrumentedKey(inst) != null)
                 || !shouldInstrumentPutField(inst)
-                || (refCounts.ownedObjectField(inst) == null && !oldValueIsDead(inst, block, liveOut))
-                || (refCounts.ownedObjectField(inst) != null
-                    && firstConstructorStore(func, block, i, refCounts.ownedObjectField(inst)))) {
+                || !oldValueIsDead(inst, block, liveOut)) {
                 i++;
                 continue;
             }
@@ -528,8 +461,7 @@ public class DestructorInserter {
             Instruction x = block.getInstructions().get(k);
             switch (x.getOpcode()) {
                 case PUT_FIELD -> {
-                    if (key.equals(LlvmUtil.extractFieldName(x)) || key.equals(containerBorrows.keyOf(x))
-                            || key.equals(refCounts.ownedObjectField(x))) return false;
+                    if (sameField(key, LlvmUtil.extractFieldName(x))) return false;
                 }
                 case SPECIAL_CALL -> {
                     if (!"java/lang/Object.<init>()V".equals(LlvmUtil.extractCalleeName(x))) return false;
@@ -546,133 +478,23 @@ public class DestructorInserter {
         return true;
     }
 
-    private void createStorageReleases() {
-        refCounts.plan().getOwnedObjectFields().addAll(refCounts.ownedObjectFields());
-        refCounts.plan().getCoAllocatedFields().addAll(coAllocatedFields);
-        Map<String, List<String>> owned = new HashMap<>();
-        containerBorrows.ownedArrayFields().forEach((cls, keys) -> owned.put(cls, new ArrayList<>(keys)));
-        for (String key : refCounts.ownedObjectFields()) {
-            owned.computeIfAbsent(key.substring(0, key.lastIndexOf('.')), k -> new ArrayList<>()).add(key);
-        }
-        Set<String> instantiated = new HashSet<>();
-        for (int id = 0, n = AllocationSite.count(); id < n; id++) {
-            Type t = AllocationSite.byId(id).getType();
-            if (t != null && t.isReference() && !t.isArray() && !t.isUnknown() && t.getClassName() != null) {
-                instantiated.add(t.getClassName());
-            }
-        }
-        Set<String> classes = new TreeSet<>();
-        for (String owner : owned.keySet()) {
-            if (instantiated.contains(owner)) classes.add(owner);
-            for (String sub : resolver.getSubclasses(owner)) if (instantiated.contains(sub)) classes.add(sub);
-        }
-        int made = 0;
-        for (String cls : classes) {
-            ClassNode node = resolver.getClassNode(cls);
-            if (node == null || node.isExternal() || node.isInterface() || (node.getAccess() & Opcodes.ACC_ABSTRACT) != 0) continue;
-            List<FieldNode> fields = new ArrayList<>();
-            Set<String> seen = new HashSet<>();
-            for (String c = cls; c != null && seen.add(c); ) {
-                for (String key : owned.getOrDefault(c, List.of())) {
-                    if (coAllocatedFields.contains(key)) continue;
-                    int dot = key.lastIndexOf('.');
-                    FieldNode f = resolver.getField(key.substring(0, dot), key.substring(dot + 1));
-                    if (f != null && f.getType() != null && (f.getType().isArray()
-                            || refCounts.ownedObjectFields().contains(key))) fields.add(f);
-                }
-                ClassNode n = resolver.getClassNode(c);
-                c = n == null || n.getSuperName() == null || n.getSuperName().equals(c) ? null : n.getSuperName();
-            }
-            if (fields.isEmpty()) continue;
-            Set<String> ownedKeys = new LinkedHashSet<>();
-            for (FieldNode f : fields) if (f.getType().isArray()) ownedKeys.add(f.getOwner() + "." + f.getName());
-            if (!ownedKeys.isEmpty()) refCounts.plan().getOwnedArrayFields().put(cls, ownedKeys);
-            String name = ContainerArrayBorrows.STORAGE_PREFIX + cls.replace('/', '_').replace('.', '_');
-            if (module.getFunction(name) != null) continue;
-            Function func = new Function(name, Type.VOID);
-            func.setOwnerClass(cls);
-            Parameter self = new Parameter(Type.reference(cls), 0);
-            func.addParameter(self);
-            BasicBlock body = new BasicBlock(name + "_entry");
-            func.addBlock(body);
-            func.setEntryBlock(body);
-            for (FieldNode f : fields) {
-                String key = f.getOwner() + "." + f.getName();
-                Instruction get = new Instruction(Opcode.GET_FIELD);
-                get.addOperand(self);
-                get.addOperand(new Constant(Type.reference(key), key));
-                Temporary value = new Temporary(f.getType());
-                get.setResult(value);
-                value.setDefiningInstruction(get);
-                get.setParent(body);
-                body.addInstruction(get);
-                Instruction clear = new Instruction(Opcode.PUT_FIELD);
-                clear.addOperand(self);
-                clear.addOperand(new Constant(Type.reference(key), key));
-                clear.addOperand(new Constant(Type.NULL, null));
-                body.addInstruction(clear);
-                body.addInstruction(f.getType().isArray()
-                    ? runtimeCall(body, "__jnative_release_array_field", self, value)
-                    : runtimeCall(body, "__jnative_destruct_dispatch", value));
-            }
-            body.setTerminator(new ReturnTerminator(null));
-            module.addFunction(func);
-            made++;
-        }
-        System.out.println("DestructorInserter: " + made + " owned-field release function(s) generated");
+    private boolean sameField(String a, String b) {
+        if (a.equals(b)) return true;
+        int i = a.lastIndexOf('.'), j = b == null ? -1 : b.lastIndexOf('.');
+        return i > 0 && j > 0 && a.substring(i + 1).equals(b.substring(j + 1))
+            && resolver.getField(a.substring(0, i), a.substring(i + 1)) == resolver.getField(b.substring(0, j), b.substring(j + 1));
+    }
+
+    static boolean isDestructor(Function f) {
+        return f.getName().startsWith("__destruct_");
     }
 
     private List<Function> instrumentableFunctions() {
         List<Function> out = new ArrayList<>();
         for (Function f : module.getFunctions()) {
-            if (f.getEntryBlock() != null && !ContainerArrayBorrows.isDestructor(f)) out.add(f);
+            if (f.getEntryBlock() != null && !isDestructor(f)) out.add(f);
         }
         return out;
-    }
-
-    private boolean ownerMustOutlive(Instruction inst) {
-        return switch (inst.getOpcode()) {
-            case GET_FIELD -> containerBorrows.instrumentedKey(inst) != null || refCounts.ownedObjectField(inst) != null;
-            case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL ->
-                inst.getResult() != null && inst.getResult().getType() != null && inst.getResult().getType().isArray();
-            default -> false;
-        };
-    }
-
-    private void instrumentContainerArrays() {
-        LlvmUtil.parallelMapOrdered(instrumentableFunctions(), scheduler, f -> {
-            for (BasicBlock block : f.getBlocks()) {
-                List<Instruction> insts = block.getInstructions();
-                for (int i = 0; i < insts.size(); i++) {
-                    Instruction inst = insts.get(i);
-                    if (ownerMustOutlive(inst)) inst.setRcAnchor(true);
-                    if (inst.getOpcode() != Opcode.PUT_FIELD || inst.getOperands().size() < 3 || deathStores.contains(inst)) continue;
-                    String key = containerBorrows.instrumentedKey(inst);
-                    if (key == null || firstConstructorStore(f, block, i, key)) continue;
-                    Value base = inst.getOperands().get(0);
-                    Value rhs = inst.getOperands().get(2);
-                    Instruction getField = new Instruction(Opcode.GET_FIELD);
-                    getField.addOperand(base);
-                    getField.addOperand(inst.getOperands().get(1));
-                    Temporary oldValue = new Temporary(resolveFieldType(inst, rhs));
-                    getField.setResult(oldValue);
-                    oldValue.setDefiningInstruction(getField);
-                    getField.setParent(block);
-                    if (inst.isRcStore()) {
-                        // The legacy replacement hook also inspects the previous value.
-                        // Keep that borrow across the strong decrement emitted by PUT_FIELD.
-                        getField.setRcHold(f.getRcHolds());
-                        f.setRcHolds(f.getRcHolds() + 1);
-                    }
-                    insts.add(i, getField);
-                    i++;
-                    Constant mode = new Constant(Type.INT, containerBorrows.immediate(key) ? 1 : 0);
-                    insts.add(i + 1, runtimeCall(block, "__jnative_replace_array", base, oldValue, rhs, mode));
-                    i++;
-                }
-            }
-            return null;
-        });
     }
 
     private void instrumentAtomicSlots() {
@@ -1374,7 +1196,8 @@ public class DestructorInserter {
             return false;
         }
         for (AllocationSite site : fieldSites.getSites()) {
-            if (staticFieldSites.contains(site)) {
+            // The runtime finds out itself when a counted value dies.
+            if (staticFieldSites.contains(site) || refCounts.countedSite(site.getId())) {
                 return false;
             }
         }
@@ -2637,9 +2460,10 @@ private void emitDestructionGuard(BasicBlock entry,
         return new DestructorPlacement(insertIndex, lastStore);
     }
 
-    private Instruction insertDestructorCall(AllocationSite site, DestructionPoint dp, Function dtor) {
+    /** False if the site has no place for it here. */
+    private boolean insertDestructorCall(AllocationSite site, DestructionPoint dp, Function dtor) {
         DestructorPlacement placement = destructorPlacement(site, dp);
-        if (placement == null) return null;
+        if (placement == null) return false;
         BasicBlock block = dp.getBlock();
         List<Instruction> insts = block.getInstructions();
         int insertIndex = placement.index();
@@ -2653,10 +2477,11 @@ private void emitDestructionGuard(BasicBlock entry,
         // or an array type, so the call is well-typed.
         boolean countedSite = refCounts.isCountedType(site.getType());
         // A live closure can still reach this allocation after the local reference dies.
-        if (refCounts.isCapturedSite(site) && (isHeap || !countedSite)) return null;
-        String target = countedSite ? "__jnative_rc_drop" : dtor.getName();
+        if (refCounts.isCapturedSite(site) && (isHeap || !countedSite)) return false;
+        // The runtime finds out itself when a counted object dies.
+        if (countedSite) return true;
         Instruction call = new Instruction(Opcode.STATIC_CALL);
-        call.addOperand(new Constant(Type.reference(target), target));
+        call.addOperand(new Constant(Type.reference(dtor.getName()), dtor.getName()));
         call.addOperand(objRef);
         call.setParent(block);
         insts.add(insertIndex, call);
@@ -2672,12 +2497,10 @@ private void emitDestructionGuard(BasicBlock entry,
             nullOut.addOperand(lastStore.getOperands().get(1));  // field name
             nullOut.addOperand(new Constant(Type.NULL, null));
             nullOut.setParent(block);
-            if (countedSite) nullOut.setRcStore(true);
             insts.add(insertIndex + 1, nullOut);
             deathStores.add(nullOut);
-            return null;
         }
-        return call;
+        return true;
     }
 
     private boolean insertShallowFree(DestructionPoint dp, String callee) {

@@ -64,7 +64,7 @@ void* __jnative_fn_jdk_internal_misc_Unsafe_getReference__Ljava_lang_Object_J_Lj
     (void)this_unsafe;
     return unsafe_load_ref(obj, offset);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBoolean__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_getBoolean__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     return *(uint8_t*)effective_address(obj, offset);
 }
@@ -106,17 +106,17 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putBoolean__Ljava_lang_Object_JZ_V(vo
     (void)this_unsafe;
     *(uint8_t*)effective_address(obj, offset) = (uint8_t)x;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putByte__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int8_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putByte__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    *(int8_t*)effective_address(obj, offset) = x;
+    *(int8_t*)effective_address(obj, offset) = (int8_t)x;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putShort__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putShort__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    *(int16_t*)effective_address(obj, offset) = x;
+    *(int16_t*)effective_address(obj, offset) = (int16_t)x;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putChar__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, uint16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putChar__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    *(uint16_t*)effective_address(obj, offset) = x;
+    *(uint16_t*)effective_address(obj, offset) = (uint16_t)x;
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putFloat__Ljava_lang_Object_JF_V(void* this_unsafe, void* obj, int64_t offset, float x) {
     (void)this_unsafe;
@@ -140,7 +140,7 @@ void* __jnative_fn_jdk_internal_misc_Unsafe_getReferenceVolatile__Ljava_lang_Obj
     (void)this_unsafe;
     return unsafe_load_ref(obj, offset);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBooleanVolatile__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_getBooleanVolatile__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     uint8_t v; __atomic_load((uint8_t*)effective_address(obj, offset), &v, __ATOMIC_SEQ_CST); return v;
 }
@@ -177,23 +177,27 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putLongVolatile__Ljava_lang_Object_JJ
 void __jnative_fn_jdk_internal_misc_Unsafe_putReferenceVolatile__Ljava_lang_Object_JLjava_lang_Object__V(void* this_unsafe, void* obj, int64_t offset, void* x) {
     (void)this_unsafe;
     unsafe_store_ref(obj, offset, x);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putBooleanVolatile__Ljava_lang_Object_JZ_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
     uint8_t v = (uint8_t)x;
     __atomic_store((uint8_t*)effective_address(obj, offset), &v, __ATOMIC_SEQ_CST);
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putByteVolatile__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int8_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putByteVolatile__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((int8_t*)effective_address(obj, offset), &x, __ATOMIC_SEQ_CST);
+    int8_t v = (int8_t)x;
+    __atomic_store((int8_t*)effective_address(obj, offset), &v, __ATOMIC_SEQ_CST);
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putShortVolatile__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putShortVolatile__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((int16_t*)effective_address(obj, offset), &x, __ATOMIC_SEQ_CST);
+    int16_t v = (int16_t)x;
+    __atomic_store((int16_t*)effective_address(obj, offset), &v, __ATOMIC_SEQ_CST);
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putCharVolatile__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, uint16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putCharVolatile__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((uint16_t*)effective_address(obj, offset), &x, __ATOMIC_SEQ_CST);
+    uint16_t v = (uint16_t)x;
+    __atomic_store((uint16_t*)effective_address(obj, offset), &v, __ATOMIC_SEQ_CST);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_putFloatVolatile__Ljava_lang_Object_JF_V(void* this_unsafe, void* obj, int64_t offset, float x) {
     (void)this_unsafe;
@@ -219,45 +223,45 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putOrderedObject__Ljava_lang_Object_J
 }
 
 /* ---- CAS ---- */
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetInt__Ljava_lang_Object_JII_Z(void* this_unsafe, void* obj, int64_t offset, int32_t expected, int32_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetInt__Ljava_lang_Object_JII_Z(void* this_unsafe, void* obj, int64_t offset, int32_t expected, int32_t x) {
     (void)this_unsafe;
     int32_t exp = expected;
     return __atomic_compare_exchange_n((int32_t*)effective_address(obj, offset), &exp, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetLong__Ljava_lang_Object_JJJ_Z(void* this_unsafe, void* obj, int64_t offset, int64_t expected, int64_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetLong__Ljava_lang_Object_JJJ_Z(void* this_unsafe, void* obj, int64_t offset, int64_t expected, int64_t x) {
     (void)this_unsafe;
     int64_t exp = expected;
     return __atomic_compare_exchange_n((int64_t*)effective_address(obj, offset), &exp, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
     (void)this_unsafe;
     void* slot = effective_address(obj, offset);
     if (obj == NULL) return __jnative_rc_cas_in((void**)slot, expected, x, NULL);
     if (__jnative_ref_slot_weak(obj, slot)) return __jnative_weak_cas_ref(slot, expected, x);
     return __jnative_rc_cas_in_ref(slot, expected, x, obj);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetByte__Ljava_lang_Object_JBB_Z(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetByte__Ljava_lang_Object_JBB_Z(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
     (void)this_unsafe;
     int8_t exp = expected;
     return __atomic_compare_exchange_n((int8_t*)effective_address(obj, offset), &exp, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetShort__Ljava_lang_Object_JSS_Z(void* this_unsafe, void* obj, int64_t offset, int16_t expected, int16_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetShort__Ljava_lang_Object_JSS_Z(void* this_unsafe, void* obj, int64_t offset, int16_t expected, int16_t x) {
     (void)this_unsafe;
     int16_t exp = expected;
     return __atomic_compare_exchange_n((int16_t*)effective_address(obj, offset), &exp, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetChar__Ljava_lang_Object_JCC_Z(void* this_unsafe, void* obj, int64_t offset, uint16_t expected, uint16_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetChar__Ljava_lang_Object_JCC_Z(void* this_unsafe, void* obj, int64_t offset, uint16_t expected, uint16_t x) {
     (void)this_unsafe;
     uint16_t exp = expected;
     return __atomic_compare_exchange_n((uint16_t*)effective_address(obj, offset), &exp, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetFloat__Ljava_lang_Object_JFF_Z(void* this_unsafe, void* obj, int64_t offset, float expected, float x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetFloat__Ljava_lang_Object_JFF_Z(void* this_unsafe, void* obj, int64_t offset, float expected, float x) {
     (void)this_unsafe;
     uint32_t exp; memcpy(&exp, &expected, 4);
     uint32_t val; memcpy(&val, &x, 4);
     return __atomic_compare_exchange_n((uint32_t*)effective_address(obj, offset), &exp, val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetDouble__Ljava_lang_Object_JDD_Z(void* this_unsafe, void* obj, int64_t offset, double expected, double x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetDouble__Ljava_lang_Object_JDD_Z(void* this_unsafe, void* obj, int64_t offset, double expected, double x) {
     (void)this_unsafe;
     uint64_t exp; memcpy(&exp, &expected, 8);
     uint64_t val; memcpy(&val, &x, 8);
@@ -305,22 +309,22 @@ uint16_t __jnative_fn_jdk_internal_misc_Unsafe_compareAndExchangeChar__Ljava_lan
 }
 
 /* ---- Weak CAS ---- */
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetInt__Ljava_lang_Object_JII_Z(void* this_unsafe, void* obj, int64_t offset, int32_t expected, int32_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetInt__Ljava_lang_Object_JII_Z(void* this_unsafe, void* obj, int64_t offset, int32_t expected, int32_t x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetInt__Ljava_lang_Object_JII_Z(this_unsafe, obj, offset, expected, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetLong__Ljava_lang_Object_JJJ_Z(void* this_unsafe, void* obj, int64_t offset, int64_t expected, int64_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetLong__Ljava_lang_Object_JJJ_Z(void* this_unsafe, void* obj, int64_t offset, int64_t expected, int64_t x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetLong__Ljava_lang_Object_JJJ_Z(this_unsafe, obj, offset, expected, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(void* this_unsafe, void* obj, int64_t offset, void* expected, void* x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetReference__Ljava_lang_Object_JLjava_lang_Object_Ljava_lang_Object__Z(this_unsafe, obj, offset, expected, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetByte__Ljava_lang_Object_JBB_Z(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetByte__Ljava_lang_Object_JBB_Z(void* this_unsafe, void* obj, int64_t offset, int8_t expected, int8_t x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetByte__Ljava_lang_Object_JBB_Z(this_unsafe, obj, offset, expected, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetShort__Ljava_lang_Object_JSS_Z(void* this_unsafe, void* obj, int64_t offset, int16_t expected, int16_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetShort__Ljava_lang_Object_JSS_Z(void* this_unsafe, void* obj, int64_t offset, int16_t expected, int16_t x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetShort__Ljava_lang_Object_JSS_Z(this_unsafe, obj, offset, expected, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetChar__Ljava_lang_Object_JCC_Z(void* this_unsafe, void* obj, int64_t offset, uint16_t expected, uint16_t x) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_weakCompareAndSetChar__Ljava_lang_Object_JCC_Z(void* this_unsafe, void* obj, int64_t offset, uint16_t expected, uint16_t x) {
     return __jnative_fn_jdk_internal_misc_Unsafe_compareAndSetChar__Ljava_lang_Object_JCC_Z(this_unsafe, obj, offset, expected, x);
 }
 
@@ -426,7 +430,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putReferenceRelease__Ljava_lang_Objec
     (void)this_unsafe;
     unsafe_store_ref(obj, offset, x);
 }
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_getBooleanAcquire__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_getBooleanAcquire__Ljava_lang_Object_J_Z(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     uint8_t v; __atomic_load((uint8_t*)effective_address(obj, offset), &v, __ATOMIC_ACQUIRE); return v;
 }
@@ -438,25 +442,28 @@ int8_t __jnative_fn_jdk_internal_misc_Unsafe_getByteAcquire__Ljava_lang_Object_J
     (void)this_unsafe;
     int8_t v; __atomic_load((int8_t*)effective_address(obj, offset), &v, __ATOMIC_ACQUIRE); return v;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putByteRelease__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int8_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putByteRelease__Ljava_lang_Object_JB_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((int8_t*)effective_address(obj, offset), &x, __ATOMIC_RELEASE);
+    int8_t v = (int8_t)x;
+    __atomic_store((int8_t*)effective_address(obj, offset), &v, __ATOMIC_RELEASE);
 }
 int16_t __jnative_fn_jdk_internal_misc_Unsafe_getShortAcquire__Ljava_lang_Object_J_S(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     int16_t v; __atomic_load((int16_t*)effective_address(obj, offset), &v, __ATOMIC_ACQUIRE); return v;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putShortRelease__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putShortRelease__Ljava_lang_Object_JS_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((int16_t*)effective_address(obj, offset), &x, __ATOMIC_RELEASE);
+    int16_t v = (int16_t)x;
+    __atomic_store((int16_t*)effective_address(obj, offset), &v, __ATOMIC_RELEASE);
 }
 uint16_t __jnative_fn_jdk_internal_misc_Unsafe_getCharAcquire__Ljava_lang_Object_J_C(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     uint16_t v; __atomic_load((uint16_t*)effective_address(obj, offset), &v, __ATOMIC_ACQUIRE); return v;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_putCharRelease__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, uint16_t x) {
+void __jnative_fn_jdk_internal_misc_Unsafe_putCharRelease__Ljava_lang_Object_JC_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
     (void)this_unsafe;
-    __atomic_store((uint16_t*)effective_address(obj, offset), &x, __ATOMIC_RELEASE);
+    uint16_t v = (uint16_t)x;
+    __atomic_store((uint16_t*)effective_address(obj, offset), &v, __ATOMIC_RELEASE);
 }
 float __jnative_fn_jdk_internal_misc_Unsafe_getFloatAcquire__Ljava_lang_Object_J_F(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
@@ -484,22 +491,22 @@ int32_t __jnative_fn_jdk_internal_misc_Unsafe_getIntOpaque__Ljava_lang_Object_J_
 }
 
 /* ---- Direct absolute-address access ---- */
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_getInt__J_I(void* this_unsafe, void* addr) { (void)this_unsafe; return *(int32_t*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putInt__JI_V(void* this_unsafe, void* addr, int32_t x) { (void)this_unsafe; *(int32_t*)addr = x; }
-int64_t __jnative_fn_jdk_internal_misc_Unsafe_getLong__J_J(void* this_unsafe, void* addr) { (void)this_unsafe; return *(int64_t*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putLong__JJ_V(void* this_unsafe, void* addr, int64_t x) { (void)this_unsafe; *(int64_t*)addr = x; }
-int64_t __jnative_fn_jdk_internal_misc_Unsafe_getAddress__J_J(void* this_unsafe, void* addr) { (void)this_unsafe; return (int64_t)(uintptr_t)*(void**)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putAddress__JJ_V(void* this_unsafe, void* addr, int64_t x) { (void)this_unsafe; *(void**)addr = (void*)(uintptr_t)x; }
-int8_t __jnative_fn_jdk_internal_misc_Unsafe_getByte__J_B(void* this_unsafe, void* addr) { (void)this_unsafe; return *(int8_t*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putByte__JB_V(void* this_unsafe, void* addr, int8_t x) { (void)this_unsafe; *(int8_t*)addr = x; }
-int16_t __jnative_fn_jdk_internal_misc_Unsafe_getShort__J_S(void* this_unsafe, void* addr) { (void)this_unsafe; return *(int16_t*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putShort__JS_V(void* this_unsafe, void* addr, int16_t x) { (void)this_unsafe; *(int16_t*)addr = x; }
-uint16_t __jnative_fn_jdk_internal_misc_Unsafe_getChar__J_C(void* this_unsafe, void* addr) { (void)this_unsafe; return *(uint16_t*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putChar__JC_V(void* this_unsafe, void* addr, uint16_t x) { (void)this_unsafe; *(uint16_t*)addr = x; }
-float __jnative_fn_jdk_internal_misc_Unsafe_getFloat__J_F(void* this_unsafe, void* addr) { (void)this_unsafe; return *(float*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putFloat__JF_V(void* this_unsafe, void* addr, float x) { (void)this_unsafe; *(float*)addr = x; }
-double __jnative_fn_jdk_internal_misc_Unsafe_getDouble__J_D(void* this_unsafe, void* addr) { (void)this_unsafe; return *(double*)addr; }
-void __jnative_fn_jdk_internal_misc_Unsafe_putDouble__JD_V(void* this_unsafe, void* addr, double x) { (void)this_unsafe; *(double*)addr = x; }
+int32_t __jnative_fn_jdk_internal_misc_Unsafe_getInt__J_I(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(int32_t*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putInt__JI_V(void* this_unsafe, int64_t addr, int32_t x) { (void)this_unsafe; *(int32_t*)(uintptr_t)addr = x; }
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_getLong__J_J(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(int64_t*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putLong__JJ_V(void* this_unsafe, int64_t addr, int64_t x) { (void)this_unsafe; *(int64_t*)(uintptr_t)addr = x; }
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_getAddress__J_J(void* this_unsafe, int64_t addr) { (void)this_unsafe; return (int64_t)(uintptr_t)*(void**)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putAddress__JJ_V(void* this_unsafe, int64_t addr, int64_t x) { (void)this_unsafe; *(void**)(uintptr_t)addr = (void*)(uintptr_t)x; }
+int8_t __jnative_fn_jdk_internal_misc_Unsafe_getByte__J_B(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(int8_t*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putByte__JB_V(void* this_unsafe, int64_t addr, int32_t x) { (void)this_unsafe; *(int8_t*)(uintptr_t)addr = (int8_t)x; }
+int16_t __jnative_fn_jdk_internal_misc_Unsafe_getShort__J_S(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(int16_t*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putShort__JS_V(void* this_unsafe, int64_t addr, int32_t x) { (void)this_unsafe; *(int16_t*)(uintptr_t)addr = (int16_t)x; }
+uint16_t __jnative_fn_jdk_internal_misc_Unsafe_getChar__J_C(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(uint16_t*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putChar__JC_V(void* this_unsafe, int64_t addr, int32_t x) { (void)this_unsafe; *(uint16_t*)(uintptr_t)addr = (uint16_t)x; }
+float __jnative_fn_jdk_internal_misc_Unsafe_getFloat__J_F(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(float*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putFloat__JF_V(void* this_unsafe, int64_t addr, float x) { (void)this_unsafe; *(float*)(uintptr_t)addr = x; }
+double __jnative_fn_jdk_internal_misc_Unsafe_getDouble__J_D(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(double*)(uintptr_t)addr; }
+void __jnative_fn_jdk_internal_misc_Unsafe_putDouble__JD_V(void* this_unsafe, int64_t addr, double x) { (void)this_unsafe; *(double*)(uintptr_t)addr = x; }
 
 /* ---- Memory management ---- */
 void* __jnative_fn_jdk_internal_misc_Unsafe_allocateMemory__J_J(void* this_unsafe, int64_t bytes) {
@@ -620,7 +627,6 @@ void __jnative_fn_jdk_internal_misc_Unsafe_park__ZJ_V(void* this_unsafe, int32_t
     if (time < 0 || (abs && time == 0)) return;
     ParkEntry* e = park_entry_self();
     if (!e) return;
-    if (!__atomic_load_n(&e->permit, __ATOMIC_RELAXED)) __jnative_wait_prepare();
     jn_mutex_lock(&e->mutex);
     if (e->permit) {
         e->permit = 0;
@@ -964,7 +970,7 @@ static JNativeLazyClinitEntry* unsafe_lazy_clinit_entry(void* cls) {
     return NULL;
 }
 
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_shouldBeInitialized__Ljava_lang_Class_Z(void* this_unsafe, void* cls) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_shouldBeInitialized__Ljava_lang_Class_Z(void* this_unsafe, void* cls) {
     (void)this_unsafe;
     if (cls == NULL) __jnative_throw_null_pointer_exception();
     JNativeLazyClinitEntry* entry = unsafe_lazy_clinit_entry(cls);
@@ -1003,7 +1009,7 @@ void __jnative_fn_jdk_internal_misc_Unsafe_invokeCleaner__Ljava_nio_ByteBuffer_V
  * un-suffixed implementations. Keeping both symbol families present
  * makes the same C file usable across JDK 8 — 22 build targets.
  */
-int32_t __jnative_fn_jdk_internal_misc_Unsafe_shouldBeInitialized0__Ljava_lang_Class__Z(void* this_unsafe, void* cls) {
+_Bool __jnative_fn_jdk_internal_misc_Unsafe_shouldBeInitialized0__Ljava_lang_Class__Z(void* this_unsafe, void* cls) {
     return __jnative_fn_jdk_internal_misc_Unsafe_shouldBeInitialized__Ljava_lang_Class_Z(this_unsafe, cls);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_ensureClassInitialized0__Ljava_lang_Class__V(void* this_unsafe, void* cls) {

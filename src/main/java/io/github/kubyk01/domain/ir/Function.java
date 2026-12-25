@@ -5,6 +5,7 @@ import lombok.Setter;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 @Getter
 public class Function {
@@ -29,6 +30,12 @@ public class Function {
 
     @Setter
     private int rcHolds;
+
+    /** Whether the method looks for a waiting safepoint at its start, and the blocks that do so in every turn of a loop. */
+    @Setter
+    private boolean polling;
+    @Setter
+    private Set<BasicBlock> pollingBlocks = Set.of();
 
     /**
      * True when this function is an external JNI native that must be

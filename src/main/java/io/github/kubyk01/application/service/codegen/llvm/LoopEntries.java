@@ -52,7 +52,7 @@ public final class LoopEntries {
     private static final Pattern TOKEN = Pattern.compile("%[\\w.$-]+");
     private static final Pattern TARGET = Pattern.compile("label %([\\w.$-]+)");
     private static final Pattern INCOMING = Pattern.compile("\\[ ([^\\[\\]]*?), %([\\w.$-]+) \\](, )?");
-    private static final Pattern REAL_CALL = Pattern.compile("^  (?:%\\S+ = )?(?:tail )?(?:call|invoke) (?!.*@(?:llvm\\.|__jnative_throw_|__jnative_rc_temp_dead)).*$");
+    private static final Pattern REAL_CALL = Pattern.compile("^  (?:%\\S+ = )?(?:tail )?(?:call|invoke) (?!.*@(?:llvm\\.|__jnative_throw_)).*$");
     private static final Pattern RUNTIME_CALL = Pattern.compile("@(__jnative_\\w+|fn_\\w*(?:destroy|destructor)\\w*)\\((.*)");
     private static final Pattern LITERAL = Pattern.compile("@(?:jstr_|\\.str\\.)[0-9a-f]+");
     private static final Pattern NUMBERED = Pattern.compile("%local_\\d+");

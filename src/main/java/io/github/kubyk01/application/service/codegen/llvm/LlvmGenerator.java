@@ -119,6 +119,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private final Map<String, String> unitOfClass = new HashMap<>();
     private Map<String, String> knownUnits = Map.of();
     private String sourceDir;
+    private boolean patch;
+    private List<String> initializedFirst = List.of();
     private boolean loopEntries;
 
     @Override
@@ -134,6 +136,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         globalEmitter.setKnownIds(ids);
         knownUnits = ids.units();
         this.sourceDir = sourceDir;
+        patch = true;
     }
 
     @Override
@@ -211,6 +214,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 && !Boolean.getBoolean("jnative.absoluteFixups") ? rvas : null);
         ensureExternalDeclarations();
         generateLambdaAdaptors();
+        initializedFirst = InitializedClasses.apply(module, resolver, scheduler, patch);
+        SafepointPolls.plan(module, resolver, scheduler, patch);
         globalEmitter.prepareLayouts();
 
         Path spoolDir = outputDir.resolve(".jnative-spool");
@@ -1077,11 +1082,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             GlobalDecl d = knownGlobals.get(name);
             if (d != null) {
                 if (d.constant) {
-                    sb.append("@").append(name).append(" = external constant ")
+                    sb.append("@").append(name).append(" = external dso_local constant ")
                       .append(d.type).append("\n");
                 } else {
-                    sb.append("@").append(name).append(" = external global ")
-                      .append(d.type).append("\n");
+                    sb.append("@").append(name).append(" = external dso_local global ")
+                      .append(d.type).append(globalEmitter.finalFieldAttribute(name)).append("\n");
                 }
                 continue;
             }
@@ -1122,8 +1127,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         "__jnative_fn_java_lang_Double_doubleToRawLongBits__D_J",
         "__jnative_fn_java_lang_Double_longBitsToDouble__J_D");
 
-    // Natives that only touch memory, their return root or immortal class metadata. They keep the
-    // safepoint of a native call, so spin loops still acknowledge, but need no frame.
+    // Natives that only touch memory, their return root or immortal class metadata. They need no frame,
+    // and no safepoint either: the loops around them have one.
     private static final java.util.regex.Pattern FRAMELESS_NATIVES = java.util.regex.Pattern.compile(
         "__jnative_fn_(?:jdk_internal_misc_Unsafe_(?:"
             + "(?:get|put|compareAndSet|compareAndExchange|weakCompareAndSet|getAndSet|getAndAdd)"
@@ -1203,7 +1208,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             wrappers.append("define linkonce_odr hidden ").append(ret).append(" @").append(wrapped)
                 .append("(").append(formals).append(") {\n");
             boolean light = FRAMELESS_NATIVES.matcher(name).matches();
-            wrappers.append(light ? "  call void @__jnative_rc_poll()\n" : "  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
+            if (!light) wrappers.append("  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
             boolean isVoid = "void".equals(ret);
             wrappers.append("  ").append(isVoid ? "" : "%jn_r = ").append("call ").append(ret).append(" @").append(name)
                 .append("(").append(actuals).append(")\n");
@@ -1637,7 +1642,6 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (epollWait) sb.append("  %blocked = call i8* @__jnative_block_begin()\n");
             sb.append("  %r = call ").append(nativeRet).append(" %fn(").append(args).append(")\n");
             if (epollWait) sb.append("  call void @__jnative_block_end(i8* %blocked)\n");
-            if ("i8*".equals(ret)) sb.append("  call void @__jnative_rc_temp_dead(i8* %r)\n");
             if (boolRet) {
                 sb.append("  %b = icmp ne i8 %r, 0\n");
                 sb.append("  ret i1 %b\n");
@@ -1722,9 +1726,19 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         sb.append("define void @__jnative_run_all_initializers() {\n");
 
         String stringClinitName = "fn_java_lang_String__clinit____V";
+        String unsafeConstantsClinitName =
+            "fn_jdk_internal_misc_UnsafeConstants__clinit____V";
+        for (String base : List.of(unsafeConstantsClinitName, stringClinitName)) {
+            Function f = module.getFunction(base);
+            if (!clinitWrappers.containsKey(base) && f != null && f.getEntryBlock() != null)
+                sb.append("  call void @").append(base).append("()\n");
+        }
+        for (String wrapper : initializedFirst) sb.append("  call void @").append(wrapper).append("()\n");
+
         Function stringClinit = module.getFunction(stringClinitName);
         if (stringClinit != null && stringClinit.getEntryBlock() != null) {
-            sb.append("  call void @").append(eagerTarget(stringClinitName)).append("()\n");
+            if (clinitWrappers.containsKey(stringClinitName))
+                sb.append("  call void @").append(eagerTarget(stringClinitName)).append("()\n");
         } else {
             log.warn("java.lang.String.<clinit> is missing from the module; "
                 + "COMPACT_STRINGS will default to false and every String.length() "
@@ -1736,8 +1750,6 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         String systemClinitName = "fn_java_lang_System__clinit____V";
         String propsClinitName  = "fn_java_util_Properties__clinit____V";
         String unsafeClinitName = "fn_jdk_internal_misc_Unsafe__clinit____V";
-        String unsafeConstantsClinitName =
-            "fn_jdk_internal_misc_UnsafeConstants__clinit____V";
         String chmClinitName    = "fn_java_util_concurrent_ConcurrentHashMap__clinit____V";
         String arraysClinitName = "fn_jdk_internal_util_ArraysSupport__clinit____V";
         String setJlaName       = "fn_java_lang_System_setJavaLangAccess___V";

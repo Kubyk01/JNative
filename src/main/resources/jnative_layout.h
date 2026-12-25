@@ -1,9 +1,9 @@
 #ifndef JNATIVE_LAYOUT_H
 #define JNATIVE_LAYOUT_H
 
-#define JN_REF_SHIFT                 4
+#define JN_REF_SHIFT                 3
 #define JN_REF_SIZE                  4
-#define JN_HEAP_LIMIT_GB             64
+#define JN_HEAP_LIMIT_GB             32
 #define JN_HEAP_START_GB             4
 
 #define OBJECT_HEADER_SIZE           8
@@ -21,7 +21,6 @@
 #define JAVA_ARR_ELEM_MASK           0x000000ff
 #define JAVA_ARR_FLAG_PREFIXED       0x40000000
 #define JAVA_ARR_FLAG_MANAGED        0x20000000
-#define JAVA_ARR_FLAG_OWNED          0x10000000
 
 #define JNATIVE_ELEM_SIZE_BYTE       1
 #define JNATIVE_ELEM_SIZE_SHORT      2

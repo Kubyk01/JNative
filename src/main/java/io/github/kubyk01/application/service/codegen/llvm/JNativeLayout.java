@@ -25,7 +25,6 @@ public final class JNativeLayout {
     public static final int JAVA_ARR_LENGTH_OFFSET = get("JAVA_ARR_LENGTH_OFFSET");
     public static final int JAVA_ARR_ELEM_SIZE_OFFSET = get("JAVA_ARR_ELEM_SIZE_OFFSET");
     public static final int JAVA_ARR_HDR = get("JAVA_ARR_HDR");
-    public static final int JAVA_ARR_FLAG_OWNED = get("JAVA_ARR_FLAG_OWNED");
     public static final int JAVA_ARR_PREFIX = get("JAVA_ARR_PREFIX");
     public static final int JNATIVE_ELEM_SIZE_BYTE = get("JNATIVE_ELEM_SIZE_BYTE");
     public static final int JNATIVE_ELEM_SIZE_SHORT = get("JNATIVE_ELEM_SIZE_SHORT");

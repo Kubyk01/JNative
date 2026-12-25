@@ -76,27 +76,22 @@ extern void* gv_sun_util_calendar_ZoneInfoFile_versionId  __attribute__((weak));
  */
 void __jnative_override_sun_util_calendar_ZoneInfoFile_loadTZDB() {
     if (&gv_sun_util_calendar_ZoneInfoFile_regions != NULL) {
-        gv_sun_util_calendar_ZoneInfoFile_regions =
-            jnative_ref_array_of_class(NULL, 0, "[Ljava/lang/String;");
+        __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_regions, jnative_ref_array_of_class(NULL, 0, "[Ljava/lang/String;"), NULL);
     }
     if (&gv_sun_util_calendar_ZoneInfoFile_indices != NULL) {
-        gv_sun_util_calendar_ZoneInfoFile_indices =
-            jnative_int_array(NULL, 0);
+        __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_indices, jnative_int_array(NULL, 0), NULL);
     }
     if (&gv_sun_util_calendar_ZoneInfoFile_ruleArray != NULL) {
-        gv_sun_util_calendar_ZoneInfoFile_ruleArray =
-            jnative_ref_array_of_class(NULL, 0, "[[B");
+        __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_ruleArray, jnative_ref_array_of_class(NULL, 0, "[[B"), NULL);
     }
     if (&gv_sun_util_calendar_ZoneInfoFile_versionId != NULL) {
-        gv_sun_util_calendar_ZoneInfoFile_versionId =
-            jnative_string("unknown");
+        __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_versionId, jnative_string("unknown"), NULL);
     }
 
     if (&gv_sun_util_calendar_ZoneInfoFile_aliases != NULL) {
         ReflectionClass* hm_cls = jnative_class_by_name("java/util/HashMap");
         if (hm_cls != NULL) {
-            gv_sun_util_calendar_ZoneInfoFile_aliases =
-                jnative_alloc_object(hm_cls);
+            __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_aliases, jnative_alloc_object(hm_cls), NULL);
         }
     }
 
@@ -104,8 +99,7 @@ void __jnative_override_sun_util_calendar_ZoneInfoFile_loadTZDB() {
         ReflectionClass* chm_cls =
             jnative_class_by_name("java/util/concurrent/ConcurrentHashMap");
         if (chm_cls != NULL) {
-            gv_sun_util_calendar_ZoneInfoFile_zones =
-                jnative_alloc_object(chm_cls);
+            __jnative_rc_store(&gv_sun_util_calendar_ZoneInfoFile_zones, jnative_alloc_object(chm_cls), NULL);
         }
     }
 }
@@ -220,8 +214,7 @@ void* __jnative_override_sun_util_calendar_ZoneInfoFile_getZoneInfo0(
             "ZoneInfoFile.getZoneInfo0");
     }
 
-    __jnative_rc_inc(zone_id_str);
-    JN_SET_FIELD_REF(zi, JN_OFF(TimeZone_ID), zone_id_str);
+    __jnative_rc_store_fresh((char*)zi + JN_OFF(TimeZone_ID), zone_id_str, zi);
     *(int32_t*)((char*)zi + JN_OFF(ZoneInfo_rawOffset)) = raw_offset_ms;
 
     return zi;

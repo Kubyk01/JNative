@@ -10,9 +10,6 @@ public final class HotCode {
     /** One 5-byte nop at the entry; the runtime turns it into a jump to the new code. */
     static final String PATCHABLE = " \"patchable-function-entry\"=\"" + JNativeLayout.get("JN_PATCH_ENTRY_SIZE") + "\"";
 
-    /** The same for the C runtime. */
-    public static final String PATCHABLE_C = "-fpatchable-function-entry=" + JNativeLayout.get("JN_PATCH_ENTRY_SIZE");
-
     private HotCode() {}
 
     public static boolean supports(TargetPlatform target) {

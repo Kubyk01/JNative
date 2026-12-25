@@ -189,7 +189,9 @@ int32_t __jnative_fn_sun_nio_ch_SocketDispatcher_write0__Ljava_io_FileDescriptor
     }
     return (int32_t)n;
 #else
-    ssize_t n = write(fd, buf, (size_t)len);
+    // What an event loop writes can leave in one piece.
+    int keep = jn_turn_keeps(fd);
+    ssize_t n = keep ? sendto(fd, buf, (size_t)len, keep, NULL, 0) : write(fd, buf, (size_t)len);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return IOS_UNAVAILABLE;
         if (errno == EINTR)                          return IOS_INTERRUPTED;

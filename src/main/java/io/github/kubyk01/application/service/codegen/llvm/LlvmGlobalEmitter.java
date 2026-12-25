@@ -248,6 +248,7 @@ public class LlvmGlobalEmitter {
      * {@link #generateGlobalDefinitions()}.
      */
     private Map<String, String> lazyClinitWrappers = new HashMap<>();
+    private final Map<String, String> finalFields = new HashMap<>();
 
     /**
      * Supplies the lazy-{@code <clinit>} wrapper map to the emitter. Called
@@ -2978,7 +2979,7 @@ public class LlvmGlobalEmitter {
         // alignment of the emitted symbol's slot in _module.o's data segment,
         // which is not what the C side allocates.
         // ------------------------------------------------------------------
-        sb.append("@gv_jnative_in_shutdown = external global i32, align 4\n");
+        sb.append("@gv_jnative_in_shutdown = external dso_local global i32, align 4\n");
 
         for (String fullName : allFields) {
             // --------------------------------------------------------------
@@ -3027,6 +3028,11 @@ public class LlvmGlobalEmitter {
             String globalName = "gv_" + LlvmTypeMapper.sanitizeIdentifier(fullName);
             sb.append("@").append(globalName).append(" = global ").append(llvmType)
               .append(" ").append(init).append(", align 8\n");
+            if (isFinalStaticField(owner, fieldName) && !owner.equals("java/lang/System")) {
+                String holder = resolver.getField(owner, fieldName).getOwner();
+                boolean checked = lazyClinitWrappers.containsKey(LlvmRuntime.mangleMethod(holder, "<clinit>", "()V"));
+                finalFields.put(globalName, " \"jn-final\"=\"" + (checked ? LlvmTypeMapper.lazyClinitFlagGlobal(holder) : "") + "\"");
+            }
         }
         sb.append("\n");
         return sb.toString();
@@ -3880,6 +3886,11 @@ public class LlvmGlobalEmitter {
         FieldNode fn = resolver.getField(className, fieldName);
         int flags = Opcodes.ACC_FINAL | Opcodes.ACC_STATIC;
         return fn != null && (fn.getAccess() & flags) == flags;
+    }
+
+    /** Tells the JIT that a variable keeps its value once a class is initialized (JN_FINAL_FIELD in jit/llvm.h). */
+    String finalFieldAttribute(String globalName) {
+        return finalFields.getOrDefault(globalName, "");
     }
 
     public boolean isVolatileField(String className, String fieldName) {
@@ -5687,19 +5698,22 @@ public class LlvmGlobalEmitter {
         String vtableName = getVtableName(className);
         boolean counted = vtableName != null && hasCountHeader(className);
         if (counted) sb.append("  %root = call i8** @__jnative_rc_frame_enter(i32 1)\n");
-        sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
+        if (counted) {
+            boolean cyclic = module.getRefCountPlan().getCyclicClasses().contains(className);
+            sb.append("  %vtable = bitcast %JNativeVTable* ").append(vtableName).append(" to i8*\n");
+            sb.append("  %obj = call i8* @__jnative_new(i64 ").append(objectSize).append(", i8* %vtable, i32 ")
+                .append(cyclic ? 1 : 0).append(")\n");
+            sb.append("  store i8* %obj, i8** %root\n");
+        } else {
+            sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
+        }
 
-        if (vtableName != null) {
+        if (vtableName != null && !counted) {
             sb.append("  %vtable_int = ptrtoint %JNativeVTable* ").append(vtableName).append(" to i64\n");
             sb.append("  %vtable_shr = lshr i64 %vtable_int, ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
             sb.append("  %vtable_ref = trunc i64 %vtable_shr to i32\n");
             sb.append("  %vtable_slot = bitcast i8* %obj to i32*\n");
             sb.append("  store i32 %vtable_ref, i32* %vtable_slot\n");
-        }
-        if (counted) {
-            boolean cyclic = module.getRefCountPlan().getCyclicClasses().contains(className);
-            sb.append("  call void @__jnative_rc_birth(i8** %root, i8* %obj, i32 ")
-                .append(cyclic ? 1 : 0).append(")\n");
         }
 
         List<String> argLoads = new ArrayList<>();

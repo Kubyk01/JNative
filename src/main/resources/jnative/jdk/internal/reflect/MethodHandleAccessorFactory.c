@@ -8,7 +8,7 @@
 extern int64_t __jnative_fn_jdk_internal_misc_Unsafe_objectFieldOffset__Ljava_lang_reflect_Field_J(void* this_unsafe, void* field);
 extern int64_t __jnative_fn_jdk_internal_misc_Unsafe_staticFieldOffset__Ljava_lang_reflect_Field_J(void* this_unsafe, void* field);
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
-extern int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
+extern _Bool __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
 
 extern void fn_jdk_internal_reflect_MethodHandleAccessorFactory_ensureClassInitialized__Ljava_lang_Class__V(void* cls) __attribute__((weak));
 extern uint8_t fn_jdk_internal_reflect_MethodHandleFieldAccessorImpl_isReadOnly___Z(void* self) __attribute__((weak));

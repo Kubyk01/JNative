@@ -16,6 +16,11 @@ extern "C" {
 #define JN_SYMBOL_COUNTERS "jn$counters"
 #define JN_SYMBOL_LOOP     "jn_osr$"     /* each version has its own records of loops */
 
+/* On a global: a final static field. The value names the variable that tells when its class is initialized;
+ * it is empty for a class initialized before main. */
+#define JN_FINAL_FIELD     "jn-final"
+#define JN_CLASS_READY     "___clinit_done"
+
 /* One indirect call site in the counters: the hottest targets and a total. */
 #define JN_SITE_TARGETS 4
 #define JN_SITE_WORDS   (2 * JN_SITE_TARGETS + 1)
@@ -38,6 +43,8 @@ typedef struct {
     /* Does a virtual call that follows these offsets from a class reach the function? */
     int (*dispatches_to)(const char* name, const int64_t* offsets, int count);
     const char* (*function_name)(uint64_t address);
+    /* What size bytes at this offset of an object hold if that never changes. */
+    int (*object_word)(uint64_t object, uint64_t offset, uint64_t size, uint64_t* value);
 } JnLlvmHost;
 
 typedef struct {
@@ -51,6 +58,7 @@ typedef struct {
     const uint64_t* counts;       /* what the counting version collected, or NULL */
     size_t          count_words;
     int             guards;       /* count how often the guesses hit and miss */
+    int             settled;      /* initialized classes and final fields are constants: only for this run */
 } JnCompile;
 
 typedef struct {

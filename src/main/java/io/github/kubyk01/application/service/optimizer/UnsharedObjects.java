@@ -38,17 +38,15 @@ final class UnsharedObjects {
     private final AliasAnalysisResult alias;
     private final IntPredicate countedSite;
     private final RefCountPlan plan;
-    private final BitSet contained;
     private final Scheduler scheduler;
     private final Map<String, Set<String>> ancestors = new HashMap<>();
 
     UnsharedObjects(Module module, DependencyResolver resolver, AliasAnalysisResult alias,
-                    IntPredicate countedSite, BitSet contained, RefCountPlan plan, Scheduler scheduler) {
+                    IntPredicate countedSite, RefCountPlan plan, Scheduler scheduler) {
         this.module = module;
         this.resolver = resolver;
         this.alias = alias;
         this.countedSite = countedSite;
-        this.contained = contained;
         this.plan = plan;
         this.scheduler = scheduler;
     }
@@ -77,8 +75,8 @@ final class UnsharedObjects {
         }
         shared.set(unknown);
         for (int id = 0; id < n; id++) {
-            if (!shared.get(id) && (countedSite.test(id) || (!contained.get(id)
-                    && mayHoldUnknown(AllocationSite.byId(id).getType(), anyUnknown, unknownSlots)))) {
+            if (!shared.get(id) && (countedSite.test(id)
+                    || mayHoldUnknown(AllocationSite.byId(id).getType(), anyUnknown, unknownSlots))) {
                 shared.set(id);
             }
         }

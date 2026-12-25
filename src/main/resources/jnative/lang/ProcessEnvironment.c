@@ -32,8 +32,7 @@ static void* pe_make_string(const WCHAR* w, int32_t n)
     }
     d[bytes] = 0;
     d[bytes + 1] = 0;
-    __jnative_rc_inc(value);
-    JN_SET_FIELD_REF(s, JN_OFF(String_value), value);
+    __jnative_rc_store_fresh((char*)s + JN_OFF(String_value), value, s);
     *(uint8_t*)((char*)s + JN_OFF(String_coder)) = latin1 ? 0 : 1;
     return s;
 }
@@ -92,10 +91,8 @@ void* __jnative_fn_java_lang_ProcessEnvironment_environ_____B(void)
         if (name == NULL || value == NULL) {
             __jnative_throw_out_of_memory_error_ctx("ProcessEnvironment.environ");
         }
-        __jnative_rc_inc(name);
-        __jnative_rc_inc(value);
-        jn_arr_put(result, 2 * j, name);
-        jn_arr_put(result, 2 * j + 1, value);
+        __jnative_rc_store_fresh(&jn_arr_slots(result)[2 * j], name, result);
+        __jnative_rc_store_fresh(&jn_arr_slots(result)[2 * j + 1], value, result);
         j++;
     }
     return result;

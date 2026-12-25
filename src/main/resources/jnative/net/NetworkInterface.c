@@ -66,8 +66,7 @@ static void* make_java_string_array(int count, char** strings) {
     void* arr = jnative_ref_array_of_class(NULL, count, "[Ljava/lang/String;");
     if (!arr) return NULL;
     for (int i = 0; i < count; i++) {
-        jn_arr_put(arr, i, strings[i] ? __jnative_make_string_obj(strings[i], (int32_t)strlen(strings[i])) : NULL);
-        __jnative_ref_acquire(arr, jn_arr_get(arr, i));
+        if (strings[i]) __jnative_rc_store_fresh(&jn_arr_slots(arr)[i], __jnative_make_string_obj(strings[i], (int32_t)strlen(strings[i])), arr);
     }
     return arr;
 }
@@ -96,10 +95,7 @@ static void* make_iface_inet_address(struct sockaddr* sa, void* iface) {
     *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_id_set)) = 1;
     if (JN_OFF(Inet6AddressHolder_scope_ifname) < 0 || JN_OFF(Inet6AddressHolder_scope_ifname_set) < 0)
         return ia;
-    void* old_sif = JN_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname));
-    __jnative_ref_acquire_at(holder6, (char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), iface);
-    JN_SET_FIELD_REF(holder6, JN_OFF(Inet6AddressHolder_scope_ifname), iface);
-    __jnative_ref_release_at(holder6, (char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), old_sif);
+    __jnative_rc_store_ref((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname), iface, holder6);
     *(int8_t*)((char*)holder6 + JN_OFF(Inet6AddressHolder_scope_ifname_set)) = 1;
     return ia;
 }
@@ -187,27 +183,20 @@ static void* allocate_network_interface(void* name, void* display_name, int32_t 
     ReflectionClass* ni_cls = jnative_class_by_name("java/net/NetworkInterface");
     if (!ni_cls) return NULL;
     int size = ni_cls->object_size > 0 ? ni_cls->object_size : 64;
-    void* obj = __jnative_obj_alloc((size_t)size);
-    if (!obj) return NULL;
     void* vt = jnative_lookup_class_vtable(ni_cls);
-    if (!vt) { __jnative_obj_free(obj); return NULL; }
-    jn_obj_set_class(obj, vt);
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_name), name);
-    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_name), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_name)));
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName), display_name);
-    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_displayName), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_displayName)));
+    void* obj = vt ? __jnative_native_new((size_t)size, vt) : NULL;
+    if (!obj) return NULL;
+    __jnative_rc_store_fresh((char*)obj + JN_OFF(NetworkInterface_name), name, obj);
+    __jnative_rc_store_fresh((char*)obj + JN_OFF(NetworkInterface_displayName), display_name, obj);
     *(int32_t*)((char*)obj + JN_OFF(NetworkInterface_index)) = index;
 #if defined(_WIN32)
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(index, obj, list));
+    void* addrs = collect_iface_addrs(index, obj, list);
 #else
-    const char* label = __jnative_read_string_bytes(name, NULL);
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs), collect_iface_addrs(label, obj, list));
+    void* addrs = collect_iface_addrs(__jnative_read_string_bytes(name, NULL), obj, list);
 #endif
-    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_addrs), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_addrs)));
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings), jnative_empty_ref_array());
-    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_bindings), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_bindings)));
-    JN_SET_FIELD_REF(obj, JN_OFF(NetworkInterface_childs), jnative_empty_ref_array());
-    __jnative_ref_acquire_at(obj, (char*)obj + JN_OFF(NetworkInterface_childs), JN_FIELD_REF(obj, JN_OFF(NetworkInterface_childs)));
+    __jnative_rc_store_fresh((char*)obj + JN_OFF(NetworkInterface_addrs), addrs, obj);
+    __jnative_rc_store_fresh((char*)obj + JN_OFF(NetworkInterface_bindings), jnative_empty_ref_array(), obj);
+    __jnative_rc_store_fresh((char*)obj + JN_OFF(NetworkInterface_childs), jnative_empty_ref_array(), obj);
     return obj;
 }
 
@@ -429,8 +418,7 @@ void* __jnative_fn_java_net_NetworkInterface_getAll____Ljava_net_NetworkInterfac
     if (!arr) return jnative_empty_ref_array();
     void* list = ni_snapshot();
     for (int32_t i = 0; i < count; i++) {
-        jn_arr_put(arr, i, allocate_network_interface(jn_decode(nameSlots[i]), jn_decode(displaySlots[i]), idxSlots[i], list));
-        __jnative_ref_acquire(arr, jn_arr_get(arr, i));
+        __jnative_rc_store_fresh(&jn_arr_slots(arr)[i], allocate_network_interface(jn_decode(nameSlots[i]), jn_decode(displaySlots[i]), idxSlots[i], list), arr);
     }
     ni_release_snapshot(list);
     return arr;

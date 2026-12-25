@@ -1737,7 +1737,7 @@ public class Compiler implements CompilerPort {
         command.add("-fno-omit-frame-pointer");
         if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
         if (task.kind == SourceKind.C && HotCode.supports(target)) {
-            command.addAll(List.of("-DJN_HOTCODE", HotCode.PATCHABLE_C));
+            command.add("-DJN_HOTCODE");
         }
         if (task.kind == SourceKind.C && jit) command.add("-DJN_JIT");
 
@@ -1794,6 +1794,8 @@ public class Compiler implements CompilerPort {
             // Without --target clang compiles the C runtime for the HOST (e.g. MSVC headers on Windows).
             command.add("--target=" + target.triple());
             if (sysroot != null) command.add("--sysroot=" + sysroot);
+            // The generated data is part of the same executable.
+            if (task.kind == SourceKind.C && !target.isDarwin()) command.add("-fdirect-access-external-data");
         }
 
         runCompileCommand(compileProcess(command, task.src, task.obj, localSource ? includeDir : null),
@@ -2082,8 +2084,6 @@ public class Compiler implements CompilerPort {
         // ------------------------------------------------------------------
         for (String f : definedFunctions) {
             if (f.startsWith("__destruct_")) {
-                exports.add(f);
-            } else if (f.startsWith("__jnative_storage_")) {
                 exports.add(f);
             } else if (f.startsWith("fn_")
                 && (f.endsWith("__clinit____V") || f.endsWith("__init____V"))) {

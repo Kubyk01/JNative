@@ -1180,8 +1180,7 @@ static jarray jn_NewObjectArray(void* env, jsize len, jclass cls, jobject init) 
     void* arr = jnative_array_alloc(buf, len, JNATIVE_ELEM_SIZE_REFERENCE);
     if (arr != NULL && init != NULL) {
         for (jsize i = 0; i < len; i++) {
-            __jnative_ref_acquire(arr, init);
-            jn_arr_put(arr, i, init);
+            __jnative_rc_store_fresh(&jn_arr_slots(arr)[i], init, arr);
         }
     }
     return (jarray)arr;

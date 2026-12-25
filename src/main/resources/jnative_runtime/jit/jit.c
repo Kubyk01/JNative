@@ -48,6 +48,7 @@ static struct {
 } jn_jit_config;
 
 static uint64_t        jn_jit_epoch_ns;
+static int             jn_classes_ready;   /* all initializers that run before main are done */
 static __thread int    jn_jit_thread;
 static int             jn_jit_stopping;
 static pthread_mutex_t jn_jit_queue_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -264,9 +265,17 @@ static const char* jn_host_function_name(uint64_t address) {
     return ELF64_ST_BIND(jn_syms[jn_sym_functions[at]].st_info) == STB_LOCAL ? NULL : jn_sym_function_name(at);
 }
 
+static int jn_host_object_word(uint64_t object, uint64_t offset, uint64_t size, uint64_t* value) {
+    if (size != 4) return 0;
+    JnRcInfo* info = offset == JAVA_ARR_LENGTH_OFFSET ? jn_rc_of((void*)(uintptr_t)object) : NULL;
+    if (offset != OBJECT_CLASS_OFFSET && !(info != NULL && (info->flags & JN_RC_IS_ARRAY))) return 0;
+    *value = *(const uint32_t*)(uintptr_t)(object + offset);
+    return 1;
+}
+
 static const JnLlvmHost jn_llvm_host = {
     jn_host_find_function, jn_host_unit, jn_host_data_address, jn_host_tls_offset,
-    jn_host_has_function, jn_host_dispatches_to, jn_host_function_name,
+    jn_host_has_function, jn_host_dispatches_to, jn_host_function_name, jn_host_object_word,
 };
 
 static void jn_c_function_found(const char* name, uint32_t unit) {
@@ -655,6 +664,7 @@ static void jn_jit_compile(int32_t index) {
         .opt_level = jn_jit_config.opt, .instrument = v->counting,
         .counts = v->counting ? NULL : v->counters, .count_words = v->count_words,
         .guards = !v->counting,
+        .settled = jn_jit_config.cache[0] == '\0' && __atomic_load_n(&jn_classes_ready, __ATOMIC_ACQUIRE),
     };
     JnCompiled result;
     uint64_t started = jn_jit_now();

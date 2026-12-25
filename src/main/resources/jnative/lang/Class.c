@@ -11,7 +11,6 @@
 extern struct ReflectionClass* reflect_all_classes[];
 extern struct JNativeLazyClinitEntryC jnative_lazy_clinit_map[];
 extern const int64_t jnative_lazy_clinit_map_size;
-extern int __jnative_instanceof(void* obj, void** type_info);
 
 extern void* __jnative_make_string_obj(const char* bytes, int32_t len);
 extern const char* __jnative_read_string_bytes(void* s, int32_t* out_len);
@@ -110,9 +109,6 @@ static struct ReflectionClass* find_registered_class_dotted(const char* name) {
     return find_registered_class(buf);
 }
 
-extern int __jnative_type_pair(void* from, void* to);
-extern int __jnative_type_pair_set(void* from, void* to, int result);
-
 static int class_implements_interface(struct ReflectionClass* cls,
                                       struct ReflectionClass* target) {
     if (!cls || !target) return 0;
@@ -160,16 +156,8 @@ static void* allocate_reflection_object(struct ReflectionClass* cls) {
     int size = cls->object_size;
     if (size <= 0) size = 8;
 
-    void* obj = __jnative_obj_alloc((size_t)size);
-    if (!obj) return NULL;
-
     void** type_info = lookup_type_info(cls);
-    if (!type_info || !type_info[0]) {
-        __jnative_obj_free(obj);
-        return NULL;
-    }
-    jn_obj_set_class(obj, type_info[0]);
-    return obj;
+    return type_info && type_info[0] ? __jnative_native_new((size_t)size, type_info[0]) : NULL;
 }
 
 /* ========================================================================
@@ -311,19 +299,16 @@ static void* create_field_mirror(ReflectionClass* declaring_cls,
 
     JN_SET_FIELD_REF(field, JNATIVE_FIELD_CLAZZ_OFFSET, declaring_cls);
     *(int32_t*)((char*)field + JNATIVE_FIELD_SLOT_OFFSET)      = rf->offset;
-    __jnative_rc_inc(name_str);
-    JN_SET_FIELD_REF(field, JNATIVE_FIELD_NAME_OFFSET, name_str);
+    __jnative_rc_store_fresh((char*)field + JNATIVE_FIELD_NAME_OFFSET, name_str, field);
     JN_SET_FIELD_REF(field, JNATIVE_FIELD_TYPE_OFFSET, type_cls);
     *(int32_t*)((char*)field + JNATIVE_FIELD_MODIFIERS_OFFSET) = rf->modifiers;
 
     const JNativeAnnotationMember* am = jnative_annotation_member(declaring_cls, name, desc);
     if (am != NULL && JNATIVE_FIELD_ANNOTATIONS_OFFSET > 0) {
-        JN_SET_FIELD_REF(field, JNATIVE_FIELD_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len));
-        __jnative_rc_inc(JN_FIELD_REF(field, JNATIVE_FIELD_ANNOTATIONS_OFFSET));
+        __jnative_rc_store_fresh((char*)field + JNATIVE_FIELD_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len), field);
     }
     if (am != NULL && am->signature != NULL && JNATIVE_FIELD_SIGNATURE_OFFSET > 0) {
-        JN_SET_FIELD_REF(field, JNATIVE_FIELD_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)));
-        __jnative_rc_inc(JN_FIELD_REF(field, JNATIVE_FIELD_SIGNATURE_OFFSET));
+        __jnative_rc_store_fresh((char*)field + JNATIVE_FIELD_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)), field);
     }
 
     return field;
@@ -386,34 +371,27 @@ static void* create_method_mirror(ReflectionClass* declaring_cls,
 
     JN_SET_FIELD_REF(method, JNATIVE_METHOD_CLAZZ_OFFSET, declaring_cls);
     *(int32_t*)((char*)method + JNATIVE_METHOD_SLOT_OFFSET)      = rm->slot;
-    __jnative_rc_inc(name_str);
-    __jnative_rc_inc(param_types);
-    __jnative_rc_inc(exc_types);
-    JN_SET_FIELD_REF(method, JNATIVE_METHOD_NAME_OFFSET, name_str);
+    __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_NAME_OFFSET, name_str, method);
     JN_SET_FIELD_REF(method, JNATIVE_METHOD_RETURN_TYPE_OFFSET, return_type);
-    JN_SET_FIELD_REF(method, JNATIVE_METHOD_PARAM_TYPES_OFFSET, param_types);
-    JN_SET_FIELD_REF(method, JNATIVE_METHOD_EXC_TYPES_OFFSET, exc_types);
+    __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_PARAM_TYPES_OFFSET, param_types, method);
+    __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_EXC_TYPES_OFFSET, exc_types, method);
     *(int32_t*)((char*)method + JNATIVE_METHOD_MODIFIERS_OFFSET) = rm->modifiers;
 
     const JNativeAnnotationMember* am = jnative_annotation_member(declaring_cls, name, desc);
     if (am != NULL) {
         if (JNATIVE_METHOD_ANNOTATIONS_OFFSET > 0) {
-            JN_SET_FIELD_REF(method, JNATIVE_METHOD_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len));
-            __jnative_rc_inc(JN_FIELD_REF(method, JNATIVE_METHOD_ANNOTATIONS_OFFSET));
+            __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len), method);
         }
         if (JNATIVE_METHOD_PARAM_ANNOTATIONS_OFFSET > 0) {
-            JN_SET_FIELD_REF(method, JNATIVE_METHOD_PARAM_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->parameter_annotations, am->parameter_annotations_len));
-            __jnative_rc_inc(JN_FIELD_REF(method, JNATIVE_METHOD_PARAM_ANNOTATIONS_OFFSET));
+            __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_PARAM_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->parameter_annotations, am->parameter_annotations_len), method);
         }
         if (JNATIVE_METHOD_ANNOTATION_DEFAULT_OFFSET > 0) {
-            JN_SET_FIELD_REF(method, JNATIVE_METHOD_ANNOTATION_DEFAULT_OFFSET, jnative_annotation_bytes(am->annotation_default, am->annotation_default_len));
-            __jnative_rc_inc(JN_FIELD_REF(method, JNATIVE_METHOD_ANNOTATION_DEFAULT_OFFSET));
+            __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_ANNOTATION_DEFAULT_OFFSET, jnative_annotation_bytes(am->annotation_default, am->annotation_default_len), method);
         }
     }
 
     if (am != NULL && am->signature != NULL && JNATIVE_METHOD_SIGNATURE_OFFSET > 0) {
-        JN_SET_FIELD_REF(method, JNATIVE_METHOD_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)));
-        __jnative_rc_inc(JN_FIELD_REF(method, JNATIVE_METHOD_SIGNATURE_OFFSET));
+        __jnative_rc_store_fresh((char*)method + JNATIVE_METHOD_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)), method);
     }
 
     if (jnative_root_offset_is_sane(JNATIVE_METHOD_ROOT_OFFSET)) {
@@ -468,27 +446,22 @@ static void* create_constructor_mirror(ReflectionClass* declaring_cls,
 
     JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_CLAZZ_OFFSET, declaring_cls);
     *(int32_t*)((char*)ctor + JNATIVE_CTOR_SLOT_OFFSET)      = rc_ctor->slot;
-    __jnative_rc_inc(param_types);
-    __jnative_rc_inc(exc_types);
-    JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_PARAM_TYPES_OFFSET, param_types);
-    JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_EXC_TYPES_OFFSET, exc_types);
+    __jnative_rc_store_fresh((char*)ctor + JNATIVE_CTOR_PARAM_TYPES_OFFSET, param_types, ctor);
+    __jnative_rc_store_fresh((char*)ctor + JNATIVE_CTOR_EXC_TYPES_OFFSET, exc_types, ctor);
     *(int32_t*)((char*)ctor + JNATIVE_CTOR_MODIFIERS_OFFSET) = rc_ctor->modifiers;
 
     const JNativeAnnotationMember* am = jnative_annotation_member(declaring_cls, "<init>", desc);
     if (am != NULL) {
         if (JNATIVE_CTOR_ANNOTATIONS_OFFSET > 0) {
-            JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len));
-            __jnative_rc_inc(JN_FIELD_REF(ctor, JNATIVE_CTOR_ANNOTATIONS_OFFSET));
+            __jnative_rc_store_fresh((char*)ctor + JNATIVE_CTOR_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->annotations, am->annotations_len), ctor);
         }
         if (JNATIVE_CTOR_PARAM_ANNOTATIONS_OFFSET > 0) {
-            JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_PARAM_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->parameter_annotations, am->parameter_annotations_len));
-            __jnative_rc_inc(JN_FIELD_REF(ctor, JNATIVE_CTOR_PARAM_ANNOTATIONS_OFFSET));
+            __jnative_rc_store_fresh((char*)ctor + JNATIVE_CTOR_PARAM_ANNOTATIONS_OFFSET, jnative_annotation_bytes(am->parameter_annotations, am->parameter_annotations_len), ctor);
         }
     }
 
     if (am != NULL && am->signature != NULL && JNATIVE_CTOR_SIGNATURE_OFFSET > 0) {
-        JN_SET_FIELD_REF(ctor, JNATIVE_CTOR_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)));
-        __jnative_rc_inc(JN_FIELD_REF(ctor, JNATIVE_CTOR_SIGNATURE_OFFSET));
+        __jnative_rc_store_fresh((char*)ctor + JNATIVE_CTOR_SIGNATURE_OFFSET, __jnative_make_string_obj(am->signature, (int32_t)strlen(am->signature)), ctor);
     }
 
     if (jnative_root_offset_is_sane(JNATIVE_CTOR_ROOT_OFFSET)) {
@@ -620,15 +593,15 @@ static int class_assignable_test(void* this_cls, void* other_cls) {
 }
 
 JN_SLOW __attribute__((noinline)) int class_assignable(void* this_cls, void* other_cls) {
-    return __jnative_type_pair_set(other_cls, this_cls, class_assignable_test(this_cls, other_cls));
+    return jn_type_keep(jn_type_key(this_cls, jn_encode(other_cls)), class_assignable_test(this_cls, other_cls));
 }
 
-int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls) {
+_Bool __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls) {
     if (this_cls == NULL || other_cls == NULL) return 0;
     if (this_cls == other_cls) return 1;
-    int known = __jnative_type_pair(other_cls, this_cls);
-    if (known >= 0) return known;
-    return class_assignable(this_cls, other_cls);
+    uint64_t other = jn_type_look(jn_type_key(this_cls, jn_encode(other_cls)));
+    if (__builtin_expect(other > 1, 0)) return class_assignable(this_cls, other_cls);
+    return (_Bool)(other ^ 1);
 }
 
 static int array_descriptor_assignable(const char* src, const char* dst) {
@@ -797,17 +770,17 @@ static int class_instance_test(struct ReflectionClass* cls, void* header, void* 
     return __jnative_instanceof(obj, type_info);
 }
 
-JN_SLOW __attribute__((noinline)) int class_is_instance(void* this_cls, void* header, void* obj) {
-    return __jnative_type_pair_set(header, this_cls,
+JN_SLOW __attribute__((noinline)) int class_is_instance(void* this_cls, void* obj) {
+    void* header = jn_obj_class(obj);
+    return jn_type_keep(jn_type_key(this_cls, jn_encode(header)),
         class_instance_test((struct ReflectionClass*)this_cls, header, obj));
 }
 
-int __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj) {
+_Bool __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj) {
     if (this_cls == NULL || obj == NULL) return 0;
-    void* header = jn_obj_class(obj);
-    int known = __jnative_type_pair(header, this_cls);
-    if (known >= 0) return known;
-    return class_is_instance(this_cls, header, obj);
+    uint64_t other = jn_type_look(jn_type_key(this_cls, *(jn_ref_t*)obj));
+    if (__builtin_expect(other > 1, 0)) return class_is_instance(this_cls, obj);
+    return (_Bool)(other ^ 1);
 }
 
 void* __jnative_fn_java_lang_Class_getPrimitiveClass__Ljava_lang_String__Ljava_lang_Class_(
@@ -1019,8 +992,7 @@ void* __jnative_fn_java_lang_Class_getDeclaredMethods0__Z__Ljava_lang_reflect_Me
             if (public_only && !(rm->modifiers & JNATIVE_ACC_PUBLIC)) continue;
             if (hide_define_class && strcmp(rm->name, "defineClass") == 0) continue;
             void* mirror = create_method_mirror(rc, rm);
-            __jnative_rc_inc(mirror);
-            jn_ref_put(&slots[i++], mirror);
+            __jnative_rc_store_fresh(&slots[i++], mirror, array);
         }
     }
 
@@ -1060,8 +1032,7 @@ void* __jnative_fn_java_lang_Class_getDeclaredFields0__Z__Ljava_lang_reflect_Fie
             if (rf->name == NULL) continue;
             if (public_only && !(rf->modifiers & JNATIVE_ACC_PUBLIC)) continue;
             void* mirror = create_field_mirror(rc, rf);
-            __jnative_rc_inc(mirror);
-            jn_ref_put(&slots[i++], mirror);
+            __jnative_rc_store_fresh(&slots[i++], mirror, array);
         }
     }
 
@@ -1101,8 +1072,7 @@ void* __jnative_fn_java_lang_Class_getDeclaredConstructors0__Z__Ljava_lang_refle
             if (rc_ctor->descriptor == NULL) continue;
             if (public_only && !(rc_ctor->modifiers & JNATIVE_ACC_PUBLIC)) continue;
             void* mirror = create_constructor_mirror(rc, rc_ctor);
-            __jnative_rc_inc(mirror);
-            jn_ref_put(&slots[i++], mirror);
+            __jnative_rc_store_fresh(&slots[i++], mirror, array);
         }
     }
 
