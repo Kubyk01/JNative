@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public interface LlvmGeneratorPort {
 
@@ -24,6 +25,12 @@ public interface LlvmGeneratorPort {
 
     /** For a reload: the numbers and units of the running program, and the directory where its units were. */
     void setKnownIds(LlvmGlobalEmitter.Ids ids, String sourceDir);
+
+    /** For a reload: methods, as {@code class.name(descriptor)}, that the reflection data of the running program does not have. */
+    void setNewMethods(Set<String> methods);
+
+    /** Running loops of the application can move to code that replaces theirs. */
+    void setLoopEntries(boolean loopEntries);
 
     /** After {@link #generate}. */
     LlvmGlobalEmitter.Ids ids();

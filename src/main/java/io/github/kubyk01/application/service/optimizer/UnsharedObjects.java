@@ -102,7 +102,8 @@ final class UnsharedObjects {
                 String raw = cell.field();
                 if (raw == null || PointsToGraph.ARRAY_ELEMENT_FIELD.equals(raw)) continue;
                 String key = declaredKey(raw);
-                if (key == null) continue;
+                Type declared = key == null ? null : fieldType(raw);
+                if (key == null || (declared != null && declared.isPrimitive())) continue;
                 PointsToSet pts = cell.get();
                 boolean ok = pts != null && !pts.containsUnknown();
                 for (long c = pts == null ? 0 : pts.cursor(); ok && pts.has(c); c = pts.next(c)) {

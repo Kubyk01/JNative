@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static io.github.kubyk01.application.service.reload.ElfFile.*;
 
@@ -53,34 +54,50 @@ final class ProgramObjects {
     /** What a relocation points to: a piece plus an offset, or a name that these objects do not define. */
     record Target(Piece piece, String name, long offset) {}
 
-    private final Map<String, Piece> globals = new HashMap<>();
-    private final Map<String, Piece> statics = new HashMap<>();
+    private final List<ElfFile> files = new ArrayList<>();
+    /** Number of the file and of the symbol in it. */
+    private final SymbolIndex globals = new SymbolIndex(v -> file(v).symbolName((int) v));
+    private final SymbolIndex statics = new SymbolIndex(v -> staticKey(file(v), file(v).symbolName((int) v)));
     /** Statics of source files that share their name; the program does not record which is which. */
     private final Map<String, List<Piece>> twins = new HashMap<>();
     private final Map<ElfFile, String> sources = new HashMap<>();
     private final Map<Piece, String> fingerprints = new HashMap<>();
     private final Set<Piece> active = new HashSet<>();
+    /** The program that these objects are a part of, or null when they are all of it. */
+    private final ProgramObjects program;
 
-    ProgramObjects(Collection<ElfFile> objects) {
+    ProgramObjects(Collection<ElfFile> objects, ProgramObjects program) {
+        this.program = program;
         for (ElfFile elf : objects) {
             sources.put(elf, elf.sourceFile());
-            for (Symbol s : elf.symbols()) {
-                if (!s.defined() || (s.type() != STT_FUNC && s.type() != STT_OBJECT && s.type() != STT_TLS)) continue;
-                Piece piece = piece(elf, s);
-                if (s.local()) addStatic(sources.get(elf) + "|" + s.name(), piece);
-                else if (s.binding() != STB_WEAK) globals.put(s.name(), piece);
-                else globals.putIfAbsent(s.name(), piece);
-                String base = baseName(s.name());
-                if (!s.local() && !base.equals(s.name())) addStatic(sources.get(elf) + "|" + base, piece);
+            long first = (long) files.size() << 32;
+            files.add(elf);
+            for (int i = 0; i < elf.symbolCount(); i++) {
+                int type = elf.symbolType(i), section = elf.symbolSection(i), binding = elf.symbolBinding(i);
+                if (section == SHN_UNDEF || section >= SHN_LORESERVE || (type != STT_FUNC && type != STT_OBJECT && type != STT_TLS)) continue;
+                String name = elf.symbolName(i);
+                if (binding != STB_LOCAL && (binding != STB_WEAK || globals.get(name) == SymbolIndex.NONE)) globals.put(name, first + i);
+                if (binding == STB_LOCAL || name.indexOf(".llvm.") > 0) addStatic(staticKey(elf, name), first + i);
             }
         }
-        statics.keySet().removeAll(twins.keySet());
     }
 
-    private void addStatic(String key, Piece piece) {
-        Piece other = statics.putIfAbsent(key, piece);
-        if (other == null || other.elf() == piece.elf()) return;
-        twins.computeIfAbsent(key, k -> new ArrayList<>(List.of(other))).add(piece);
+    private void addStatic(String key, long symbol) {
+        long other = statics.get(key);
+        if (other == SymbolIndex.NONE) statics.put(key, symbol);
+        else if (file(other) != file(symbol)) twins.computeIfAbsent(key, k -> new ArrayList<>(List.of(piece(other)))).add(piece(symbol));
+    }
+
+    private String staticKey(ElfFile elf, String name) {
+        return sources.get(elf) + "|" + baseName(name);
+    }
+
+    private ElfFile file(long symbol) {
+        return files.get((int) (symbol >>> 32));
+    }
+
+    private Piece piece(long symbol) {
+        return symbol == SymbolIndex.NONE ? null : piece(file(symbol), file(symbol).symbol((int) symbol));
     }
 
     Map<String, List<Piece>> twins() {
@@ -106,12 +123,12 @@ final class ProgramObjects {
         return s.local() || s.name().indexOf(".llvm.") > 0;
     }
 
-    Collection<Piece> globals() {
-        return globals.values();
-    }
-
-    Collection<Piece> statics() {
-        return statics.values();
+    /** Every definition whose name means one thing. */
+    void forEach(Consumer<Piece> action) {
+        for (long symbol : globals) action.accept(piece(symbol));
+        for (long symbol : statics) {
+            if (!twins.containsKey(staticKey(file(symbol), file(symbol).symbolName((int) symbol)))) action.accept(piece(symbol));
+        }
     }
 
     String source(Piece p) {
@@ -120,16 +137,15 @@ final class ProgramObjects {
 
     /** The definition with the same meaning in these objects, or null. */
     Piece counterpart(Piece other, String source) {
-        if (!ownedByUnit(other.symbol())) return globals.get(other.symbol().name());
+        if (!ownedByUnit(other.symbol())) return global(other.symbol().name());
         String key = source + "|" + baseName(other.symbol().name());
-        if (twins.containsKey(key) && !constant(other)) {
-            throw new ReloadRefusedException("the change uses " + other.name() + " of " + source + ", and there are several files with that name");
-        }
-        return statics.get(key);
+        if (!twins.containsKey(key)) return piece(statics.get(key));
+        if (constant(other)) return null;
+        throw new ReloadRefusedException("the change uses " + other.name() + " of " + source + ", and there are several files with that name");
     }
 
     Piece global(String name) {
-        return globals.get(name);
+        return piece(globals.get(name));
     }
 
     static boolean readOnly(Section s) {
@@ -145,7 +161,7 @@ final class ProgramObjects {
     Target target(ElfFile elf, Relocation r) {
         Symbol s = elf.symbols().get(r.symbol());
         if (!s.defined()) {
-            Piece known = s.section() == SHN_ABS ? null : globals.get(s.name());
+            Piece known = s.section() == SHN_ABS ? null : global(s.name());
             return new Target(known, s.name(), r.addend());
         }
         boolean named = s.type() == STT_FUNC || s.type() == STT_OBJECT || s.type() == STT_TLS;
@@ -166,8 +182,8 @@ final class ProgramObjects {
 
     /** Several objects may define the same linkonce function; one of them stands for all. */
     private Piece canonical(ElfFile elf, Symbol s) {
-        Piece own = piece(elf, s);
-        return s.local() ? own : globals.getOrDefault(s.name(), own);
+        Piece known = s.local() ? null : global(s.name());
+        return known != null ? known : piece(elf, s);
     }
 
     String fingerprint(Piece p) {
@@ -202,14 +218,12 @@ final class ProgramObjects {
     private String identity(Piece from, Relocation r) {
         Target t = target(from.elf(), r);
         Piece p = t.piece();
-        if (p == null) return baseName(t.name()) + "+" + t.offset();
-        if (p.function()) {
-            // A part of a function without an entry of its own changes together with the function.
-            return baseName(p.name()) + "+" + t.offset() + (replaceable(p) || p.name().equals(from.name()) ? "" : fingerprint(p));
+        if (p == null) {
+            Piece unchanged = program == null ? null : program.global(t.name());
+            return unchanged == null ? baseName(t.name()) + "+" + t.offset() : program.identity(unchanged, from.name(), t.offset());
         }
-        if (!constant(p)) return baseName(p.name()) + "+" + t.offset();
         Section s = p.in();
-        if (p.symbol() == null && s.is(SHF_MERGE)) {
+        if (p.symbol() == null && constant(p) && s.is(SHF_MERGE)) {
             long bias = r.type() == R_64 || r.type() == R_32 || r.type() == R_32S ? 0 : 4;
             long at = t.offset() + bias;
             if (at >= 0 && at < s.size()) {
@@ -218,7 +232,14 @@ final class ProgramObjects {
                 return "constant " + HexFormat.of().formatHex(p.elf().bytes(s.offset() + entry, s.entrySize())) + (at - entry);
             }
         }
-        return "constant " + fingerprint(p) + "+" + t.offset();
+        return identity(p, from.name(), t.offset());
+    }
+
+    private String identity(Piece p, String user, long offset) {
+        if (constant(p)) return "constant " + fingerprint(p) + "+" + offset;
+        // A part of a function without an entry of its own changes together with the function.
+        boolean part = p.function() && !replaceable(p) && !p.name().equals(user);
+        return baseName(p.name()) + "+" + offset + (part ? fingerprint(p) : "");
     }
 
     /** The entry of such a function is a 5-byte nop that the runtime turns into a jump. */

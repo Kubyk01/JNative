@@ -3,8 +3,10 @@ package io.github.kubyk01.application.service.reload;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.util.Textifier;
 import org.objectweb.asm.util.TraceMethodVisitor;
@@ -19,7 +21,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -109,17 +114,21 @@ final class ClassChanges {
 
     // ------------------------------------------------------------------ what a running program can take
 
-    /** Classes that differ between two inputs; refuses changes that live objects or finished initializers contradict. */
-    static List<String> check(Path base, Path next) throws IOException {
+    /** Classes that differ from the built program and methods, as {@code class.name(descriptor)}, that it does not have. */
+    record Found(List<String> classes, Set<String> newMethods) {}
+
+    /** Compares two inputs; refuses changes that live objects or finished initializers contradict. */
+    static Found check(Path base, Path next) throws IOException {
         Map<String, byte[]> before = classes(base), after = classes(next);
         List<String> changed = new ArrayList<>(), problems = new ArrayList<>();
+        Set<String> newMethods = new TreeSet<>();
         after.forEach((name, bytes) -> {
             byte[] old = before.get(name);
             if (Arrays.equals(old, bytes)) return;
             changed.add(name);
-            if (old != null) compare(read(old), read(bytes), problems);
+            if (old != null) compare(read(old), read(bytes), newMethods, problems);
         });
-        if (problems.isEmpty()) return changed;
+        if (problems.isEmpty()) return new Found(changed, newMethods);
         throw new ReloadRefusedException(String.join("; ", problems.subList(0, Math.min(5, problems.size())))
             + (problems.size() > 5 ? " and " + (problems.size() - 5) + " more" : "") + ". Rebuild and restart the program");
     }
@@ -155,11 +164,13 @@ final class ClassChanges {
         return node;
     }
 
-    private static void compare(ClassNode before, ClassNode after, List<String> problems) {
+    private static void compare(ClassNode before, ClassNode after, Set<String> newMethods, List<String> problems) {
         String name = after.name.replace('/', '.');
+        if (before.version != after.version) problems.add(name + " was compiled for another Java version");
         if (!before.superName.equals(after.superName) || !before.interfaces.equals(after.interfaces) || before.access != after.access) {
             problems.add(name + " has another superclass, interfaces or modifiers");
         }
+        described(name, before.signature, after.signature, text(before.visibleAnnotations), text(after.visibleAnnotations), problems);
         Map<String, FieldNode> fields = new TreeMap<>();
         for (FieldNode f : before.fields) fields.put(f.name + " " + f.desc, f);
         for (FieldNode f : after.fields) {
@@ -168,6 +179,9 @@ final class ClassChanges {
             else if (old.access != f.access) problems.add("the field " + name + "." + f.name + " has other modifiers");
             else if (old.value == null ? f.value != null : !old.value.equals(f.value)) {
                 problems.add("the constant " + name + "." + f.name + " has another value");
+            } else {
+                described("the field " + name + "." + f.name, old.signature, f.signature, text(old.visibleAnnotations),
+                    text(f.visibleAnnotations), problems);
             }
         }
         for (FieldNode f : fields.values()) problems.add("the field " + name + "." + f.name + " is gone");
@@ -175,15 +189,52 @@ final class ClassChanges {
         for (MethodNode m : before.methods) methods.put(m.name + m.desc, m);
         for (MethodNode m : after.methods) {
             MethodNode old = methods.remove(m.name + m.desc);
+            // Every lambda is a class of its own, and code that runs now may count on knowing all classes.
+            if (!lambdas(m).equals(old == null ? List.of() : lambdas(old))) {
+                problems.add("the method " + name + "." + m.name + " has other lambdas or method references");
+            }
             if (old == null) {
-                if (dispatched(m)) problems.add("the method " + name + "." + m.name + " is new");
+                if (dispatched(m)) problems.add("the method " + name + "." + m.name + " is new and neither private nor static");
+                newMethods.add(after.name + "." + m.name + m.desc);
             } else if (((old.access ^ m.access) & ~Opcodes.ACC_SYNCHRONIZED) != 0) {
                 problems.add("the method " + name + "." + m.name + " has other modifiers");
             } else if (m.name.equals("<clinit>") && !code(old).equals(code(m))) {
                 problems.add("the static initializer of " + name + " differs, but it has already run");
+            } else {
+                described("the method " + name + "." + m.name, old.signature, m.signature, annotations(old), annotations(m), problems);
             }
         }
-        for (MethodNode m : methods.values()) if (dispatched(m)) problems.add("the method " + name + "." + m.name + " is gone");
+        // The running program still lists it for reflection.
+        for (MethodNode m : methods.values()) problems.add("the method " + name + "." + m.name + " is gone");
+    }
+
+    /** What reflection shows of a class or member stays as it was built, and frameworks have already read it. */
+    private static void described(String what, String oldSignature, String signature, String oldAnnotations, String annotations,
+                                  List<String> problems) {
+        if (!Objects.equals(oldSignature, signature)) problems.add(what + " has other generic types");
+        if (!oldAnnotations.equals(annotations)) problems.add(what + " has other annotations");
+    }
+
+    private static String annotations(MethodNode m) {
+        return text(m.visibleAnnotations) + text(m.visibleParameterAnnotations) + text(m.annotationDefault);
+    }
+
+    /** Annotations by their values: the class file has numbers of constants, which differ with any change of the class. */
+    private static String text(Object value) {
+        if (value instanceof AnnotationNode a) return "@" + a.desc + text(a.values);
+        if (value instanceof List<?> list) return list.stream().map(ClassChanges::text).toList().toString();
+        if (value instanceof Object[] array) return text(Arrays.asList(array));
+        return value == null ? "" : value.getClass().getSimpleName() + " " + value;
+    }
+
+    private static List<String> lambdas(MethodNode m) {
+        List<String> out = new ArrayList<>();
+        for (AbstractInsnNode i : m.instructions) {
+            if (i instanceof InvokeDynamicInsnNode d && d.bsm.getOwner().equals("java/lang/invoke/LambdaMetafactory")) {
+                out.add(d.name + d.desc + Arrays.toString(d.bsmArgs));
+            }
+        }
+        return out;
     }
 
     /** Such a method has a place in the method tables of all subclasses. */

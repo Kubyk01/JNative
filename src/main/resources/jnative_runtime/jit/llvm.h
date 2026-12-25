@@ -12,7 +12,9 @@ extern "C" {
 /* Names the runtime's loader resolves without a lookup: "jn$<hex address>", "jn$tls$<hex offset>". */
 #define JN_SYMBOL_ADDRESS  "jn$"
 #define JN_SYMBOL_TLS      "jn$tls$"
+#define JN_SYMBOL_GUARDS   "jn$tls$guards"  /* thread-local {hits, misses}; cached code gets another place in every run */
 #define JN_SYMBOL_COUNTERS "jn$counters"
+#define JN_SYMBOL_LOOP     "jn_osr$"     /* each version has its own records of loops */
 
 /* One indirect call site in the counters: the hottest targets and a total. */
 #define JN_SITE_TARGETS 4
@@ -48,7 +50,7 @@ typedef struct {
     int             instrument;   /* build the counting version */
     const uint64_t* counts;       /* what the counting version collected, or NULL */
     size_t          count_words;
-    int64_t         guard_offset; /* thread-local {hits, misses} of this version; 0 = none */
+    int             guards;       /* count how often the guesses hit and miss */
 } JnCompile;
 
 typedef struct {

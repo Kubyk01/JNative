@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <setjmp.h>
+#include <sys/mman.h>
 #include <zlib.h>
 
 using namespace llvm;
@@ -95,6 +96,10 @@ std::shared_ptr<Raw> unitData(uint32_t Unit) {
     uLongf Got = RawSize;
     if (uncompress(reinterpret_cast<Bytef *>(R->Own.get()), &Got, static_cast<const Bytef *>(Data), Size) != Z_OK
         || Got != RawSize) return nullptr;
+    // The packed pages belong to the file of the program and can be read again.
+    uintptr_t First = alignTo(reinterpret_cast<uintptr_t>(Data), 4096);
+    uintptr_t Last = alignDown(reinterpret_cast<uintptr_t>(Data) + Size, 4096);
+    if (First < Last) madvise(reinterpret_cast<void *>(First), Last - First, MADV_DONTNEED);
     R->Data = StringRef(R->Own.get(), RawSize);
     std::lock_guard<std::mutex> Hold(CacheLock);
     Cache.emplace_front(Unit, R);
@@ -243,6 +248,15 @@ bool Builder::externalize(Source &S, GlobalVariable &G) {
     // A literal has no identity: a copy is as good, and the linker may have merged the original.
     if (G.isConstant() && G.hasLocalLinkage() && G.hasGlobalUnnamedAddr() && G.hasInitializer()
         && (isa<ConstantData>(G.getInitializer()))) return true;
+    if (G.getName().starts_with(JN_SYMBOL_LOOP)) {
+        G.setComdat(nullptr);
+        G.setInitializer(nullptr);
+        G.setLinkage(GlobalValue::ExternalLinkage);
+        G.setVisibility(GlobalValue::DefaultVisibility);
+        G.setDSOLocal(true);
+        G.setSection("");
+        return true;
+    }
     bool Local = G.hasLocalLinkage();
     std::string Name = (G.hasPrivateLinkage() ? ".L" + G.getName() : Twine(G.getName())).str();
     std::string File = S.M->getSourceFileName();
@@ -447,13 +461,12 @@ bool dispatchPath(CallBase &CB, SmallVectorImpl<int64_t> &Offsets, const DataLay
 
 /** Which: 0 = the guess was right, 1 = no guess matched. */
 void Builder::countGuard(CallBase &Call, int Which) {
-    if (R.guard_offset == 0) return;
-    std::string Name = JN_SYMBOL_TLS + utohexstr(static_cast<uint64_t>(R.guard_offset));
+    if (!R.guards) return;
     Type *I32 = Type::getInt32Ty(Ctx);
     Type *Pair = ArrayType::get(I32, 2);
-    GlobalVariable *G = Out->getGlobalVariable(Name);
+    GlobalVariable *G = Out->getGlobalVariable(JN_SYMBOL_GUARDS);
     if (!G) {
-        G = new GlobalVariable(*Out, Pair, false, GlobalValue::ExternalLinkage, nullptr, Name, nullptr,
+        G = new GlobalVariable(*Out, Pair, false, GlobalValue::ExternalLinkage, nullptr, JN_SYMBOL_GUARDS, nullptr,
                                GlobalValue::LocalExecTLSModel);
         G->setDSOLocal(true);
     }
@@ -491,6 +504,11 @@ void Builder::sampledTargets(Function &F, CallBase &CB, const StringSet<> &Direc
     SmallVector<int64_t, 4> Path;
     if (!dispatchPath(CB, Path, Out->getDataLayout())) return;
     uint64_t Total = 0;
+    for (size_t I = 0; I < R.edge_count; I++) {
+        const JnEdge &E = R.edges[I];
+        if ((Tree.contains(E.caller) || F.getName() == E.caller) && !Direct.contains(E.callee)) Total += E.weight;
+    }
+    if (Total < R.hot_weight) return;
     // Samples name the function that contained the call in the program: this one, or the one it was inlined into.
     for (bool Own : {true, false}) {
         Total = 0;

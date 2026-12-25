@@ -1,0 +1,17 @@
+{
+  "lists": [
+    {
+      "id": "default",
+      "name": "Changes",
+      "comment": "",
+      "appliedCommit": null
+    }
+  ],
+  "active": "default",
+  "files": {
+    "C:/Users/oogryzko/Documents/JNative/README.md": "default",
+    "C:/Users/oogryzko/Documents/JNative/src/main/java/io/github/kubyk01/application/service/codegen/llvm/LlvmGenerator.java": "default",
+    "C:/Users/oogryzko/Documents/JNative/src/main/java/io/github/kubyk01/application/service/compiler/Compiler.java": "default",
+    "C:/Users/oogryzko/Documents/JNative/src/main/java/io/github/kubyk01/util/LlvmUtil.java": "default"
+  }
+}

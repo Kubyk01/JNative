@@ -4,7 +4,9 @@
 
 #include "jnative_runtime/jit/llvm.h"
 
+#include <cpuid.h>
 #include <math.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 
 enum { JN_JIT_OFF, JN_JIT_ON, JN_JIT_CACHE_ONLY };
@@ -184,22 +186,76 @@ static int jn_host_tls_offset(const char* name, const char* file, int64_t* offse
 
 static int jn_host_has_function(const char* name) { return jn_function_address(name) != 0; }
 
+/* The functions that one kind of virtual call can reach in any class. Programs have tens of thousands
+ * of classes, so a walk through them has to serve all questions about that kind of call. */
+typedef struct {
+    int64_t   offsets[4];
+    int       count;          /* 0: free */
+    uint32_t  target_count;
+    uint32_t* targets;        /* sorted addresses */
+    uint64_t  used;
+} JnDispatch;
+
+#define JN_DISPATCHES 64
+static JnDispatch      jn_dispatches[JN_DISPATCHES];
+static uint64_t        jn_dispatch_clock;
+static pthread_mutex_t jn_dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int jn_compare_addresses(const void* a, const void* b) {
+    uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    return x < y ? -1 : x > y;
+}
+
+static int jn_dispatch_collect(JnDispatch* d) {
+    uint32_t cap = 1024, n = 0;
+    while (cap < 2 * jn_sym_class_count) cap *= 2;
+    uint32_t* set = calloc(cap, sizeof(uint32_t));
+    if (set == NULL) return 0;
+    for (uint32_t i = 0; i < jn_sym_class_count; i++) {
+        uint64_t at = jn_sym_classes[i];
+        for (int k = 0; k < d->count && at != 0; k++) {
+            at += (uint64_t)d->offsets[k];
+            at = at < jnative_static_low || at + 8 > jnative_static_high || (at & 7) != 0 ? 0 : *(const uint64_t*)(uintptr_t)at;
+        }
+        if (at == 0 || at > UINT32_MAX) continue;
+        uint32_t slot = (uint32_t)(at * 0x9E3779B97F4A7C15ull >> 32) & (cap - 1);
+        while (set[slot] != 0 && set[slot] != at) slot = (slot + 1) & (cap - 1);
+        set[slot] = (uint32_t)at;
+    }
+    for (uint32_t i = 0; i < cap; i++) if (set[i] != 0) set[n++] = set[i];
+    qsort(set, n, sizeof(uint32_t), jn_compare_addresses);
+    uint32_t* fitting = realloc(set, (n + 1) * sizeof(uint32_t));
+    d->targets = fitting ? fitting : set;
+    d->target_count = n;
+    return 1;
+}
+
 static int jn_host_dispatches_to(const char* name, const int64_t* offsets, int count) {
     uint64_t wanted = jn_function_address(name);
-    if (wanted == 0) return 0;
-    for (uint32_t i = 0; i < jn_sym_class_count; i++) {
-        uint64_t at = jn_syms[jn_sym_classes[i]].st_value;
-        for (int k = 0; k < count; k++) {
-            at += (uint64_t)offsets[k];
-            if (at < jnative_static_low || at + 8 > jnative_static_high || (at & 7) != 0) {
-                at = 0;
-                break;
-            }
-            at = *(const uint64_t*)(uintptr_t)at;
-        }
-        if (at == wanted) return 1;
+    if (wanted == 0 || wanted > UINT32_MAX || count < 1 || count > 4) return 0;
+    pthread_mutex_lock(&jn_dispatch_lock);
+    JnDispatch *d = NULL, *oldest = &jn_dispatches[0];
+    for (int i = 0; i < JN_DISPATCHES && d == NULL; i++) {
+        JnDispatch* x = &jn_dispatches[i];
+        if (x->count == count && memcmp(x->offsets, offsets, (size_t)count * sizeof(*offsets)) == 0) d = x;
+        else if (x->used < oldest->used) oldest = x;
     }
-    return 0;
+    if (d == NULL) {
+        free(oldest->targets);
+        memset(oldest, 0, sizeof(*oldest));
+        memcpy(oldest->offsets, offsets, (size_t)count * sizeof(*offsets));
+        oldest->count = count;
+        if (jn_dispatch_collect(oldest)) d = oldest;
+        else oldest->count = 0;
+    }
+    int found = 0;
+    if (d != NULL) {
+        uint32_t key = (uint32_t)wanted;
+        d->used = ++jn_dispatch_clock;
+        found = bsearch(&key, d->targets, d->target_count, sizeof(uint32_t), jn_compare_addresses) != NULL;
+    }
+    pthread_mutex_unlock(&jn_dispatch_lock);
+    return found;
 }
 
 static const char* jn_host_function_name(uint64_t address) {
@@ -379,17 +435,26 @@ static int jn_version_has(const JnVersion* v, int32_t function) {
         && bsearch(&function, v->inside, v->inside_count, sizeof(int32_t), jn_compare_positions) != NULL;
 }
 
+/* Position of the method when the function is one of its loop entries, or -1. */
+static int32_t jn_loop_owner(int32_t function) {
+    uintptr_t method = jn_loop_method(jn_sym_address(function));
+    return method != 0 ? jn_sym_at(method) : -1;
+}
+
 /* Share of the samples spent in the root itself or in calls that are part of the version. */
 static double jn_version_share(const JnVersion* v, uint64_t from, uint64_t* seen, uint64_t* entered) {
     uint64_t first = jn_trace_count > JN_TRACES ? jn_trace_count - JN_TRACES : 0;
     if (from > first) first = from;
     uint64_t hits = 0;
+    /* Before a loop got code of its own, its time was that of the method. */
+    int32_t owner = jn_loop_owner(v->root);
+    if (owner < 0) owner = v->root;
     *entered = 0;
     for (uint64_t k = first; k < jn_trace_count; k++) {
         const JnTrace* t = &jn_traces[k % JN_TRACES];
         *entered += t->patch == (int32_t)(v - jn_versions);
-        for (int i = 0; i < t->n && jn_version_has(v, t->at[i]); i++) {
-            if (t->at[i] != v->root) continue;
+        for (int i = 0; i < t->n && (t->at[i] == owner || jn_version_has(v, t->at[i])); i++) {
+            if (t->at[i] != v->root && t->at[i] != owner) continue;
             hits++;
             break;
         }
@@ -403,12 +468,23 @@ static double jn_version_share(const JnVersion* v, uint64_t from, uint64_t* seen
 typedef struct {
     char     magic[8];
     uint32_t version, root_size, bodies_size, object_size;
+    uint64_t cpu, checksum;
 } JnCacheHeader;
 
+/* The code uses every instruction set of the processor that it was compiled on. */
+static uint64_t jn_cpu_features(void) {
+    unsigned f[12] = {0}, a, b, c;
+    if (__get_cpuid(1, &a, &b, &f[0], &f[1])) {
+        if (f[0] & bit_OSXSAVE) __asm__("xgetbv" : "=a"(f[2]), "=d"(f[3]) : "c"(0));
+    }
+    if (__get_cpuid_count(7, 0, &a, &f[4], &f[5], &f[6])) __get_cpuid_count(7, 1, &f[7], &f[8], &c, &f[9]);
+    __get_cpuid(0x80000001, &a, &b, &f[10], &f[11]);
+    return jn_name_hash((const char*)f, sizeof(f));
+}
+
 static void jn_cache_path(char* path, size_t size, const char* root) {
-    const char* cpu = jn_llvm_ready > 0 ? jn_llvm_cpu() : "";
     snprintf(path, size, "%s/%s/%016llx.jnc", jn_jit_config.cache, jn_build_id,
-             (unsigned long long)(jn_name_hash(root, strlen(root)) ^ jn_name_hash(cpu, strlen(cpu))));
+             (unsigned long long)(jn_name_hash(root, strlen(root)) ^ jn_cpu_features()));
 }
 
 static void jn_cache_store(const char* root, const JnCompiled* c) {
@@ -425,7 +501,8 @@ static void jn_cache_store(const char* root, const JnCompiled* c) {
         jn_jit_log(1, "cannot write the cache %s: %s", path, strerror(errno));
         return;
     }
-    JnCacheHeader h = {"JNCACHE", JN_BITCODE_VERSION, (uint32_t)strlen(root) + 1, (uint32_t)c->bodies_size, (uint32_t)c->object_size};
+    JnCacheHeader h = {"JNCACHE", JN_BITCODE_VERSION, (uint32_t)strlen(root) + 1, (uint32_t)c->bodies_size, (uint32_t)c->object_size,
+                       jn_cpu_features(), jn_name_hash(c->bodies, c->bodies_size) ^ jn_name_hash(c->object, c->object_size) * 31};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h)
         && write(fd, root, h.root_size) == (ssize_t)h.root_size
         && write(fd, c->bodies, h.bodies_size) == (ssize_t)h.bodies_size
@@ -442,6 +519,7 @@ static int jn_version_install(int32_t index, const char* object, size_t size, ui
     memset(&load, 0, sizeof(load));
     load.patch = index;
     load.counters = counters;
+    load.guards = (char*)jn_jit_guards[index % JN_GUARD_SLOTS] - (char*)__builtin_thread_pointer();
     *error = load.error;
     if (!jn_code_load(object, size, &load)) return 0;
     v->target = jn_code_newest(&load, jn_sym_function_name(v->root));
@@ -457,7 +535,8 @@ static int jn_version_install(int32_t index, const char* object, size_t size, ui
     return 1;
 }
 
-static void jn_version_roll_back(JnVersion* v, const char* why) {
+/* The caller holds jn_code_lock and calls jn_loops_update afterwards. */
+static void jn_version_drop(JnVersion* v, const char* why) {
     if (jn_version_of[v->root] - 1 == (int32_t)(v - jn_versions)) {
         jn_code_switch(v->root, 0);
         jn_version_of[v->root] = 0;
@@ -465,6 +544,11 @@ static void jn_version_roll_back(JnVersion* v, const char* why) {
     }
     v->state = JN_V_DROPPED;
     jn_jit_log(1, "roll back  %s: %s", jn_sym_function_name(v->root), why);
+}
+
+static void jn_version_roll_back(JnVersion* v, const char* why) {
+    jn_version_drop(v, why);
+    jn_loops_update();
 }
 
 static void jn_version_bodies(JnVersion* v, char* bodies, size_t size) {
@@ -520,8 +604,12 @@ static void jn_cache_load(void) {
             uint32_t symbol = 0;
             if (memcmp(h.magic, "JNCACHE", 8) == 0 && h.version == JN_BITCODE_VERSION
                 && sizeof(h) + (uint64_t)h.root_size + h.bodies_size + h.object_size == (uint64_t)st.st_size
-                && h.root_size > 0 && root[h.root_size - 1] == '\0') {
+                && h.root_size > 0 && root[h.root_size - 1] == '\0' && h.cpu == jn_cpu_features()
+                && h.checksum == (jn_name_hash(root + h.root_size, h.bodies_size)
+                                  ^ jn_name_hash(root + h.root_size + h.bodies_size, h.object_size) * 31)) {
                 symbol = jn_sym_find(root, NULL, STT_FUNC);
+            } else {
+                jn_jit_log(1, "ignoring the cache file %s: damaged or made for another processor", e->d_name);
             }
             int32_t at = symbol ? jn_sym_at(jn_syms[symbol].st_value) : -1;
             pthread_mutex_lock(&jn_code_lock);
@@ -546,6 +634,10 @@ static void jn_cache_load(void) {
         free(data);
     }
     closedir(dir);
+    pthread_mutex_lock(&jn_code_lock);
+    jn_loops_update();
+    pthread_mutex_unlock(&jn_code_lock);
+    jn_symbols_drop();
     jn_jit_log(1, "%d compiled function(s) from the cache", loaded);
 }
 
@@ -562,8 +654,7 @@ static void jn_jit_compile(int32_t index) {
         .hot_weight = (uint32_t)(jn_jit_config.edge * 10000), .inline_size = jn_jit_config.inline_size,
         .opt_level = jn_jit_config.opt, .instrument = v->counting,
         .counts = v->counting ? NULL : v->counters, .count_words = v->count_words,
-        .guard_offset = v->counting ? 0
-            : (int64_t)((char*)jn_jit_guards[index % JN_GUARD_SLOTS] - (char*)__builtin_thread_pointer()),
+        .guards = !v->counting,
     };
     JnCompiled result;
     uint64_t started = jn_jit_now();
@@ -594,6 +685,7 @@ static void jn_jit_compile(int32_t index) {
     if (ok) {
         v->ready_ns = v->installed_ns + jn_jit_config.profile_time;
         __atomic_store_n(&v->state, v->counting ? JN_V_COUNTING : JN_V_ACTIVE, __ATOMIC_RELEASE);
+        jn_loops_update();
     } else {
         __atomic_store_n(&v->state, JN_V_DROPPED, __ATOMIC_RELEASE);
         /* The same input would fail again. */
@@ -618,11 +710,13 @@ static void jn_jit_compile(int32_t index) {
         jn_jit_log(1, "no code    %s: %s", name, error);
     }
     jn_llvm_free(&result);
+    jn_symbols_drop();
 }
 
 static void* jn_jit_worker(void* unused) {
     (void)unused;
     jn_jit_thread = 1;
+    prctl(PR_SET_NAME, "jn-jit-compile");
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), (int)jn_env_count("JN_JIT_NICE", 10));
     for (;;) {
         pthread_mutex_lock(&jn_jit_queue_lock);
@@ -653,6 +747,18 @@ static int jn_can_compile(int32_t function, uint32_t* size) {
         && jn_host_find_function(jn_sym_function_name(function), &unit, size);
 }
 
+/* Such a function keeps its own frame, which its loops can hand over: no caller contains it. */
+static int jn_has_loops(int32_t function) {
+    uint64_t address = jn_sym_address(function);
+    int found = 0;
+    pthread_mutex_lock(&jn_code_lock);
+    for (size_t i = 0; i < jn_loop_count && !found; i++) found = jn_loops[i].method == address || jn_loops[i].entry == address;
+    pthread_mutex_unlock(&jn_code_lock);
+    return found;
+}
+
+static int jn_worth_again(int32_t root);
+
 /* A small hot function gains most inside its hottest caller, where the call itself disappears. A static
  * function of the runtime has no entry of its own and is only reached through a caller. */
 static int32_t jn_choose_root(int32_t function) {
@@ -660,7 +766,7 @@ static int32_t jn_choose_root(int32_t function) {
     for (int depth = 0; depth < 4; depth++) {
         uint32_t size;
         int own = jn_can_compile(root, &size);
-        if (own ? size > jn_jit_config.inline_size : jn_attempts[root] != 0) break;
+        if (own ? size > jn_jit_config.inline_size || jn_has_loops(root) : jn_attempts[root] != 0) break;
         double all = 0, best = 0;
         int32_t caller = -1;
         for (uint32_t i = 0; i < JN_EDGE_CAP; i++) {
@@ -675,7 +781,7 @@ static int32_t jn_choose_root(int32_t function) {
         if (caller < 0 || best < all * 0.4 || best < jn_total * jn_jit_config.edge) break;
         if (own && (!jn_can_compile(caller, &size) || size > 5000)) break;
         int32_t version = jn_version_of[caller] - 1;
-        if (version >= 0 && jn_version_has(&jn_versions[version], root)) break;
+        if (version >= 0 && (jn_version_has(&jn_versions[version], root) || (own && !jn_worth_again(caller)))) break;
         root = caller;
     }
     return root;
@@ -700,6 +806,8 @@ static int jn_worth_again(int32_t root) {
 }
 
 static void jn_version_edges(JnVersion* v) {
+    /* The calls that the profile knows of the method are those of its loops. */
+    int32_t owner = jn_loop_owner(v->root);
     double least = jn_total * jn_jit_config.edge / 4;
     size_t n = 0;
     for (uint32_t i = 0; i < JN_EDGE_CAP; i++) n += jn_edges[i].callee >= 0 && jn_edges[i].weight >= least;
@@ -708,7 +816,8 @@ static void jn_version_edges(JnVersion* v) {
     for (uint32_t i = 0; i < JN_EDGE_CAP; i++) {
         const JnEdgeCount* e = &jn_edges[i];
         if (e->callee < 0 || e->weight < least) continue;
-        v->edges[v->edge_count++] = (JnEdge){jn_sym_function_name(e->caller), jn_sym_function_name(e->callee),
+        int32_t caller = e->caller == owner ? v->root : e->caller;
+        v->edges[v->edge_count++] = (JnEdge){jn_sym_function_name(caller), jn_sym_function_name(e->callee),
                                              (uint32_t)(e->weight / jn_total * 10000)};
     }
 }
@@ -723,6 +832,22 @@ static int jn_jit_request(int32_t root) {
     jn_version_edges(v);
     jn_attempts[root]++;
     return jn_jit_enqueue(index);
+}
+
+/* The method is hot, but nothing calls it: the time goes into a loop that runs all along. */
+static void jn_jit_request_loops(int32_t method) {
+    int32_t entries[16];
+    int n = 0;
+    jn_attempts[method] = 255;
+    pthread_mutex_lock(&jn_code_lock);
+    for (size_t i = 0; i < jn_loop_count && n < 16; i++) {
+        const JnLoop* l = &jn_loops[i];
+        uint32_t size;
+        if (l->patch < 0 && l->current && l->position >= 0 && l->method == jn_sym_address(method)
+            && jn_version_of[l->position] == 0 && jn_can_compile(l->position, &size)) entries[n++] = l->position;
+    }
+    pthread_mutex_unlock(&jn_code_lock);
+    for (int i = 0; i < n; i++) jn_jit_request(entries[i]);
 }
 
 static void jn_jit_check_versions(void) {
@@ -751,6 +876,7 @@ static void jn_jit_check_versions(void) {
             }
             pthread_mutex_unlock(&jn_code_lock);
             if (next >= 0) jn_jit_enqueue(next);
+            else jn_jit_request_loops(v->root);
             continue;
         }
         if (state != JN_V_ACTIVE || jn_version_of[v->root] - 1 != i) continue;
@@ -782,7 +908,7 @@ static void jn_jit_check_versions(void) {
             pthread_mutex_lock(&jn_code_lock);
             jn_version_roll_back(v, "it is hot, but not called again");
             pthread_mutex_unlock(&jn_code_lock);
-            jn_attempts[v->root] = 255;
+            jn_jit_request_loops(v->root);
             continue;
         }
         jn_jit_log(2, "share      %s: %.1f%% -> %.1f%%", jn_sym_function_name(v->root), 100 * v->share_before, 100 * share);
@@ -837,7 +963,7 @@ static void jn_jit_forget(const int32_t* replaced, size_t count, void (*old)(con
         int stale = 0;
         for (size_t k = 0; k < count && !stale; k++) stale = jn_version_has(v, replaced[k]);
         if (!stale) continue;
-        if (v->state == JN_V_ACTIVE || v->state == JN_V_COUNTING) jn_version_roll_back(v, "its source was reloaded");
+        if (v->state == JN_V_ACTIVE || v->state == JN_V_COUNTING) jn_version_drop(v, "its source was reloaded");
         old(v);
     }
     for (size_t k = 0; k < count; k++) jn_attempts[replaced[k]] = 0;
@@ -871,8 +997,12 @@ static int jn_prof_begin(void) {
 static void* jn_jit_main(void* unused) {
     (void)unused;
     jn_jit_thread = 1;
+    prctl(PR_SET_NAME, "jn-jit");
     jn_jit_epoch_ns = jn_jit_now();
-    if (!jn_code_start()) return NULL;
+    pthread_mutex_lock(&jn_code_lock);
+    int ready = jn_code_start();
+    pthread_mutex_unlock(&jn_code_lock);
+    if (!ready) return NULL;
     size_t functions = jn_sym_function_count + 1;
     jn_version_of = calloc(functions, sizeof(int32_t));
     jn_attempts = calloc(functions, 1);

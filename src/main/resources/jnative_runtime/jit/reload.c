@@ -7,6 +7,7 @@
 
 #include <limits.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -48,6 +49,7 @@ static struct {
 
 static int32_t* jn_replaced;    /* positions of the functions that the last patch replaced */
 static size_t   jn_replaced_count;
+static uint32_t jn_reload_body;  /* number of the last patch */
 
 static __attribute__((format(printf, 1, 2))) void jn_reload_log(const char* format, ...) {
     if (jn_reload_config.log < 1) return;
@@ -90,7 +92,14 @@ int jn_reload_decide(uint32_t generation, const uintptr_t* sp) {
     if (top == UINTPTR_MAX || top <= (uintptr_t)sp) return 0;
     const uintptr_t* hi = (const uintptr_t*)(top & ~(uintptr_t)7);
     if (t->blocked_at >= sp && t->blocked_at < hi && *t->blocked_at == t->blocked_by) return 0;
+    uint32_t husk = t->husk_count;
+    while (husk > 0 && t->husks[husk - 1].at < sp) husk--;
     for (const volatile uintptr_t* at = sp; at < hi; at++) {
+        if (husk > 0 && at == t->husks[husk - 1].at) {
+            /* Nothing of that frame runs again but its end; what called it comes next. */
+            at = t->husks[--husk].frame;
+            continue;
+        }
         uintptr_t word = *at;
         if (word > UINT32_MAX || !jn_is_old_code(word, t->generation, generation)) continue;
         t->blocked_at = (const uintptr_t*)at;
@@ -100,6 +109,52 @@ int jn_reload_decide(uint32_t generation, const uintptr_t* sp) {
     t->blocked_at = NULL;
     t->generation = generation;
     return 1;
+}
+
+/* A loop asks where to go on: the loop entry that takes over its frame, or NULL to stay. */
+__attribute__((noinline)) void* __jnative_osr(JnLoopRecord* record) {
+    uint32_t target = __atomic_load_n(&record->target, __ATOMIC_ACQUIRE);
+    /* The frame of the loop may be old code: it stops being used. The frames that called it may not. */
+    const uintptr_t* loop = *(const uintptr_t* const*)__builtin_frame_address(0);
+    if (target == 0 || !jn_reload_decide(__atomic_load_n(&jn_generation, __ATOMIC_ACQUIRE), loop + 1)) return NULL;
+    return (void*)(uintptr_t)target;
+}
+
+/* The loop that newer code has in place of this one, or NULL. */
+static const JnLoop* jn_loop_successor(const JnLoop* old) {
+    const JnLoop* found = NULL;
+    for (size_t i = 0; i < jn_loop_count; i++) {
+        const JnLoop* l = &jn_loops[i];
+        if (l->method != old->method || l->patch >= 0 || !l->current || l->record->state != old->record->state) continue;
+        if (l->entry == old->entry) return l;
+        if (found == NULL) found = l;
+    }
+    return found;
+}
+
+static void jn_loops_update(void) {
+    for (size_t i = 0; i < jn_loop_count; i++) {
+        JnLoop* l = &jn_loops[i];
+        uint64_t target = 0;
+        int runs = l->current;
+#ifdef JN_JIT
+        if (l->patch >= 0) runs = jn_versions[l->patch].state == JN_V_ACTIVE || jn_versions[l->patch].state == JN_V_COUNTING;
+        else if (runs && l->position >= 0 && jn_version_of != NULL && jn_version_of[l->position] != 0) target = l->entry;
+#endif
+        if (!runs) {
+            const JnLoop* next = jn_loop_successor(l);
+            if (next != NULL) target = next->entry;
+            else if (!l->reported) {
+                l->reported = 1;
+                int32_t at = jn_sym_at(l->method);
+                jn_reload_log("a loop that already runs in %s stays on its old code: what comes before the loop changed",
+                              at >= 0 && !jn_in_arena(l->method) ? jn_sym_function_name(at) : "an added function");
+            }
+        }
+        if (l->record->target == (uint32_t)target) continue;
+        __atomic_store_n(&l->record->target, (uint32_t)target, __ATOMIC_RELEASE);
+        __atomic_store_n(&l->record->ask, target != 0, __ATOMIC_RELEASE);
+    }
 }
 
 /* Generation in r11d; the result is in the zero flag. */
@@ -411,6 +466,13 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
             jn_code_redirect(e->site ? e->site : touched[k].address, e->base);
         }
     }
+    jn_reload_body++;
+    for (size_t i = 1; i < symbols; i++) {
+        if (load.own[i] == 0 || strncmp(symbol_names + symbol[i].st_name, "jn_osr$", 7) != 0) continue;
+        jn_loop_add((JnLoopRecord*)(uintptr_t)load.own[i], -1, jn_reload_body);
+    }
+    for (size_t k = 0; k < touched_count; k++) jn_loops_replace(touched[k].address, touched[k].target ? jn_reload_body : 0);
+    jn_loops_update();
     size_t back = touched_count;
     for (size_t k = 0; k < touched_count; k++) back -= touched[k].target != 0;
     if (jn_reload_config.log >= 2) {
@@ -563,6 +625,7 @@ static void jn_reload_watch(void) {
 
 static void* jn_reload_main(void* unused) {
     (void)unused;
+    prctl(PR_SET_NAME, "jn-reload");
     pthread_mutex_lock(&jn_code_lock);
     int ready = jn_code_start();
     pthread_mutex_unlock(&jn_code_lock);

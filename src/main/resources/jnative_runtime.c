@@ -4193,8 +4193,30 @@ typedef struct JnReloadThread {
     uint32_t         generation;
     const uintptr_t* blocked_at;
     uintptr_t        blocked_by;
+    struct JnHusk*   husks;
+    uint32_t         husk_count, husk_cap;
 } JnReloadThread;
 static __thread JnReloadThread jn_reload_thread;
+
+/* A frame whose loop goes on in newer code and that only waits to pass on the result. */
+typedef struct JnHusk {
+    const uintptr_t* at;       /* where the return address into it lies */
+    const uintptr_t* frame;    /* its frame pointer */
+} JnHusk;
+
+/* An exception has removed the frames below "stack". */
+static inline void jn_husks_cut(const void* stack) {
+    JnReloadThread* t = &jn_reload_thread;
+    while (__builtin_expect(t->husk_count > 0, 0) && (const void*)t->husks[t->husk_count - 1].at < stack) t->husk_count--;
+}
+
+static void jn_husks_free(void) {
+    free(jn_reload_thread.husks);
+    jn_reload_thread.husks = NULL;
+    jn_reload_thread.husk_count = jn_reload_thread.husk_cap = 0;
+}
+#else
+#define jn_husks_cut(stack) ((void)0)
 #endif
 
 JN_LINE(uint64_t, jn_epoch, 1);
@@ -5660,6 +5682,9 @@ void __jnative_rc_thread_exit(void) {
         __atomic_store_n(&t->live, 0, __ATOMIC_SEQ_CST);
         jn_mutex_unlock(&jn_hold_list_lock);
     }
+#ifdef JN_HOTCODE
+    jn_husks_free();
+#endif
     jn_ebr_thread_exit();
     jn_arb_thread_exit();
     // Graph teardown can itself enqueue zero-count references.
@@ -6828,6 +6853,7 @@ static void jn_catch_restore(void** top, int depth, void* region) {
 static JN_NORETURN void jn_catch_longjmp(void* buf) {
     CatchContext* ctx = current_catch_ctx();
     mark_abandoned_clinits(ctx->clinit);
+    jn_husks_cut(buf);
     jn_catch_restore(ctx->rc_top, ctx->rc_depth, ctx->region);
 #ifdef _WIN64
     ((_JUMP_BUFFER*)buf)->Frame = 0;
@@ -6869,6 +6895,7 @@ void __jnative_try_mark(JnTryMark* m) {
 
 void* __jnative_try_landed(JnTryMark* m) {
     mark_abandoned_clinits(m->clinit);
+    jn_husks_cut((char*)__builtin_frame_address(0) + 2 * sizeof(void*));
     jn_catch_restore(m->top, (int)m->depth, m->region);
     return current_exception;
 }
@@ -7246,9 +7273,21 @@ const JNativeFunctionEntry* __jnative_function_entry(int64_t row) {
     return &jnative_function_index[row];
 }
 
+/* Row of the function that starts here, or -1. */
+static int64_t function_row_at(uintptr_t start) {
+    const FunctionIndexSortedEntry* e = function_index_lookup(start);
+    if (e != NULL && function_pc(e) == start) return (int64_t)e->row;
+#ifdef JN_HOTCODE
+    uintptr_t method = jn_loop_method(start);
+    if (method != 0) return function_row_at(method);
+#endif
+    return -1;
+}
+
 static int64_t function_row_lookup(uintptr_t pc) {
     jn_once(&function_index_once, build_function_index);
 #ifdef JN_HOTCODE
+    if (jn_is_husk(pc)) return -1;
     if (jn_in_arena(pc)) {
         const JnCodeRange* r = jn_code_range(pc - 1);
         if (r == NULL) return -1;
@@ -7257,13 +7296,13 @@ static int64_t function_row_lookup(uintptr_t pc) {
             while (added > 0 && strcmp(jn_reload_rows[added - 1].entry.symbol, r->name) != 0) added--;
             return added > 0 ? jnative_function_index_size + added - 1 : -1;
         }
-        const FunctionIndexSortedEntry* e = function_index_lookup(r->origin);
-        return e && function_pc(e) == r->origin ? (int64_t)e->row : -1;
+        return function_row_at(r->origin);
     }
 #endif
     uintptr_t start = function_start(pc);
-    const FunctionIndexSortedEntry* e = function_index_lookup(start ? start : pc);
-    return e && (!start || function_pc(e) == start) ? (int64_t)e->row : -1;
+    if (start != 0) return function_row_at(start);
+    const FunctionIndexSortedEntry* e = function_index_lookup(pc);
+    return e ? (int64_t)e->row : -1;
 }
 
 uint64_t __jnative_image_offset(uintptr_t p) {

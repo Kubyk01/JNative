@@ -119,6 +119,15 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private final Map<String, String> unitOfClass = new HashMap<>();
     private Map<String, String> knownUnits = Map.of();
     private String sourceDir;
+    private boolean loopEntries;
+
+    @Override
+    public void setLoopEntries(boolean loopEntries) {
+        this.loopEntries = loopEntries && HotCode.supports(targetPlatform);
+    }
+
+    @Override
+    public void setNewMethods(Set<String> methods) { globalEmitter.setNewMethods(methods); }
 
     @Override
     public void setKnownIds(LlvmGlobalEmitter.Ids ids, String sourceDir) {
@@ -209,6 +218,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Files.createDirectories(spoolDir);
         Path moduleSpool = spoolDir.resolve(".module.body");
         Map<String, Path> classSpools = new LinkedHashMap<>();
+        globalEmitter.setPatchable(HotCode.supports(targetPlatform));
         globalEmitter.setAdaptorSink((className, text) -> {
             try (java.io.Writer w = openSpool(classSpools.computeIfAbsent(className, k -> spoolPath(spoolDir, k)))) {
                 w.write(text);
@@ -241,6 +251,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         preludeDefs.putAll(parseSingleLineDefinitions(extraStructsText));
         preludeDefs.putAll(parseSingleLineDefinitions(structDefs));
         preludeDefs.putAll(parseSingleLineDefinitions(LlvmRuntime.getDeclarations()));
+        preludeDefs.putAll(parseSingleLineDefinitions(LoopEntries.DECLARATIONS));
         globalFunctionDecls.keySet().removeIf(name -> preludeDefs.containsKey("@" + name));
         RegionSet preludeKeys = new RegionSet(preludeDefs.size());
         for (String k : preludeDefs.keySet()) preludeKeys.add(k);
@@ -286,6 +297,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                             module, globalEmitter, polymorphicResolverRef, resolver);
                         emitter.setUnwinding(!targetPlatform.isWindows());
                         emitter.setPatchable(HotCode.supports(targetPlatform));
+                        emitter.setLoopEntries(loopEntries);
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();

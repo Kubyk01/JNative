@@ -5,6 +5,7 @@ import io.github.kubyk01.domain.ir.TargetPlatform;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Set;
 
 public interface OrchestratorPort {
 
@@ -35,5 +36,5 @@ public interface OrchestratorPort {
     }
 
     /** Analyzes a changed version of a running program; its units are written to {@code generated}. */
-    ReloadBuild rebuild(Snapshot snapshot, Path input, Path generated, int cores);
+    ReloadBuild rebuild(Snapshot snapshot, Path input, Set<String> newMethods, Path generated, int cores);
 }

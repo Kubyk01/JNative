@@ -109,6 +109,8 @@ public class LlvmFunctionEmitter {
     private boolean unwinding;
     @lombok.Setter
     private boolean patchable;
+    @lombok.Setter
+    private boolean loopEntries;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -278,7 +280,9 @@ public class LlvmFunctionEmitter {
 
         sb.append("}\n\n");
         String text = unwinding && !catchLabelByRangeSet.isEmpty() ? TryInvokes.rewrite(sb.toString()) : sb.toString();
-        return SpeculativeOptimization.emit(func, signature.toString(), text);
+        String finished = SpeculativeOptimization.emit(func, signature.toString(), text);
+        return loopEntries && finished.equals(text) && func.getOwnerClass() != null
+                && !LlvmUtil.isSystemClassName(func.getOwnerClass()) ? LoopEntries.add(funcName, text) : finished;
     }
 
     private static List<Integer> emissionOrder(List<BasicBlock> blocks, int entryIdx) {

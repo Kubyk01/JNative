@@ -16,10 +16,11 @@ static uint32_t         jn_sym_count;
 static uint32_t*        jn_sym_index;      /* open addressing by name, symbol number + 1 */
 static uint32_t         jn_sym_mask;
 static uint32_t*        jn_sym_files;      /* FILE symbols: each starts the local symbols of one unit */
+static uint32_t*        jn_sym_file_names; /* hash of the name of each */
 static uint32_t         jn_sym_file_count;
 static uint32_t*        jn_sym_functions;  /* by address */
 static uint32_t         jn_sym_function_count;
-static uint32_t*        jn_sym_classes;    /* vtable_* */
+static uint32_t*        jn_sym_classes;    /* addresses of vtable_* */
 static uint32_t         jn_sym_class_count;
 static int64_t          jn_tls_end;
 static char             jn_build_id[41];
@@ -85,38 +86,66 @@ static int jn_symbols_map(void) {
     return jn_syms != NULL;
 }
 
+/* The names alone can take more memory than the program: read pages go back to the file cache. */
+static void jn_symbols_drop(void) { madvise((void*)jn_exe, jn_exe_size, MADV_DONTNEED); }
+
+#define JN_SYMBOL_STEP 65536
+#define JN_SYMBOL_LOOKUPS 256    /* each one can bring in several blocks of 64 KB */
+
+/* A variable or function that other units could use, although the linker made it local. */
+static int jn_sym_shared(const Elf64_Sym* s) {
+    return ELF64_ST_BIND(s->st_info) != STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) == STV_HIDDEN;
+}
+
+/* Thousands of units have a static ".str.1": two of them already show that the name alone finds none. */
+static void jn_sym_insert(uint32_t symbol, uint64_t hash, uint32_t* tags) {
+    uint32_t slot = (uint32_t)hash & jn_sym_mask, same = 0;
+    uint32_t tag = (uint32_t)(hash >> 32) + ELF64_ST_TYPE(jn_syms[symbol].st_info) * 0x9E3779B9u;
+    for (; jn_sym_index[slot] != 0; slot = (slot + 1) & jn_sym_mask) same += tags[slot] == tag;
+    if (same > 1 && !jn_sym_shared(&jn_syms[symbol])) return;
+    jn_sym_index[slot] = symbol + 1;
+    tags[slot] = tag;
+}
+
 static int jn_symbols_load(void) {
     if (!jn_symbols_map()) return 0;
     uint32_t functions = 0, files = 0, classes = 0, cap = 1024;
-    while (cap < jn_sym_count + jn_sym_count / 2) cap *= 2;
     for (uint32_t i = 1; i < jn_sym_count; i++) {
+        if (i % JN_SYMBOL_STEP == 0) jn_symbols_drop();
         int type = ELF64_ST_TYPE(jn_syms[i].st_info);
         functions += type == STT_FUNC && jn_syms[i].st_shndx != SHN_UNDEF;
         files += type == STT_FILE;
         classes += type == STT_OBJECT && strncmp(jn_sym_name(i), "vtable_", 7) == 0;
     }
+    while (cap < jn_sym_count + jn_sym_count / 4) cap *= 2;
     jn_sym_index = calloc(cap, sizeof(uint32_t));
     jn_sym_functions = malloc((functions + 1) * sizeof(uint32_t));
     jn_sym_files = malloc((files + 1) * sizeof(uint32_t));
+    jn_sym_file_names = malloc((files + 1) * sizeof(uint32_t));
+    uint32_t* tags = calloc(cap, sizeof(uint32_t));
     jn_sym_classes = malloc((classes + 1) * sizeof(uint32_t));
-    if (!jn_sym_index || !jn_sym_functions || !jn_sym_files || !jn_sym_classes) return 0;
+    if (!jn_sym_index || !jn_sym_functions || !jn_sym_files || !jn_sym_file_names || !jn_sym_classes || !tags) {
+        free(tags);
+        return 0;
+    }
     jn_sym_mask = cap - 1;
     for (uint32_t i = 1; i < jn_sym_count; i++) {
+        if (i % JN_SYMBOL_STEP == 0) jn_symbols_drop();
         const char* name = jn_sym_name(i);
         int type = ELF64_ST_TYPE(jn_syms[i].st_info);
         if (type == STT_FILE) {
+            jn_sym_file_names[jn_sym_file_count] = (uint32_t)jn_name_hash(name, strlen(name));
             jn_sym_files[jn_sym_file_count++] = i;
             continue;
         }
         if (jn_syms[i].st_shndx == SHN_UNDEF || name[0] == '\0') continue;
         if (type == STT_FUNC) jn_sym_functions[jn_sym_function_count++] = i;
         if (type == STT_OBJECT && strncmp(name, "vtable_", 7) == 0 && strncmp(name, "vtable_methods_", 15) != 0) {
-            jn_sym_classes[jn_sym_class_count++] = i;
+            jn_sym_classes[jn_sym_class_count++] = (uint32_t)jn_syms[i].st_value;
         }
-        uint32_t slot = (uint32_t)jn_name_hash(name, jn_name_length(name)) & jn_sym_mask;
-        while (jn_sym_index[slot] != 0) slot = (slot + 1) & jn_sym_mask;
-        jn_sym_index[slot] = i + 1;
+        jn_sym_insert(i, jn_name_hash(name, jn_name_length(name)), tags);
     }
+    free(tags);
     qsort(jn_sym_functions, jn_sym_function_count, sizeof(uint32_t), jn_compare_functions);
     uint32_t n = 0;
     for (uint32_t i = 0; i < jn_sym_function_count; i++) {
@@ -124,16 +153,8 @@ static int jn_symbols_load(void) {
         jn_sym_functions[n++] = jn_sym_functions[i];
     }
     jn_sym_function_count = n;
+    jn_symbols_drop();
     return 1;
-}
-
-static const char* jn_sym_file(uint32_t symbol) {
-    uint32_t lo = 0, hi = jn_sym_file_count;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        if (jn_sym_files[mid] < symbol) lo = mid + 1; else hi = mid;
-    }
-    return lo == 0 ? "" : jn_sym_name(jn_sym_files[lo - 1]);
 }
 
 /* Where the current code of a function is chosen. Hot reload may put a check in front of it. */
@@ -168,23 +189,49 @@ static uint64_t jn_added_address(const char* name, int function) {
     return a != NULL ? a->address : 0;
 }
 
-/* file != NULL finds the static symbol of that unit, otherwise a name that is unique in the program.
+static int jn_sym_matches(uint32_t i, const char* name, size_t n, int want_type) {
+    int type = ELF64_ST_TYPE(jn_syms[i].st_info);
+    if (type != want_type && !(want_type == STT_OBJECT && type == STT_NOTYPE)) return 0;
+    const char* other = jn_sym_name(i);
+    return jn_syms[i].st_shndx != SHN_UNDEF && strncmp(other, name, n) == 0 && jn_name_length(other) == n;
+}
+
+static uint32_t jn_sym_find_static(const char* name, const char* file, int want_type) {
+    size_t n = strlen(name);
+    uint32_t key = (uint32_t)jn_name_hash(file, strlen(file)), found = 0;
+    for (uint32_t f = 0; f < jn_sym_file_count; f++) {
+        if (jn_sym_file_names[f] != key || strcmp(jn_sym_name(jn_sym_files[f]), file) != 0) continue;
+        uint32_t end = f + 1 < jn_sym_file_count ? jn_sym_files[f + 1] : jn_sym_count;
+        for (uint32_t i = jn_sym_files[f] + 1; i < end && ELF64_ST_BIND(jn_syms[i].st_info) == STB_LOCAL; i++) {
+            if (!jn_sym_matches(i, name, n, want_type)) continue;
+            if (found != 0 && jn_syms[found].st_value != jn_syms[i].st_value) return 0;
+            found = i;
+        }
+    }
+    return found;
+}
+
+/* file != NULL finds the static symbol of that unit. Otherwise the name must stand for one symbol of the
+ * program; one that stayed visible to other units wins over static ones.
  * 0 when missing or ambiguous: the linker may have split, shrunk or removed the variable. */
 static uint32_t jn_sym_find(const char* name, const char* file, int want_type) {
+    static uint32_t lookups;
+    if (__atomic_add_fetch(&lookups, 1, __ATOMIC_RELAXED) % JN_SYMBOL_LOOKUPS == 0) jn_symbols_drop();
+    if (file != NULL) return jn_sym_find_static(name, file, want_type);
     size_t n = strlen(name);
     uint32_t found = 0;
+    int shared = 0, ambiguous = 0;
     for (uint32_t slot = (uint32_t)jn_name_hash(name, n) & jn_sym_mask; jn_sym_index[slot] != 0;
          slot = (slot + 1) & jn_sym_mask) {
         uint32_t i = jn_sym_index[slot] - 1;
-        const char* other = jn_sym_name(i);
-        if (strncmp(other, name, n) != 0 || jn_name_length(other) != n) continue;
-        int type = ELF64_ST_TYPE(jn_syms[i].st_info);
-        if (type != want_type && !(want_type == STT_OBJECT && type == STT_NOTYPE)) continue;
-        if (file != NULL && strcmp(jn_sym_file(i), file) != 0) continue;
-        if (found != 0 && jn_syms[found].st_value != jn_syms[i].st_value) return 0;
+        if (!jn_sym_matches(i, name, n, want_type)) continue;
+        int visible = jn_sym_shared(&jn_syms[i]);
+        if (visible < shared) continue;
+        ambiguous = visible == shared && (ambiguous || (found != 0 && jn_syms[found].st_value != jn_syms[i].st_value));
+        shared = visible;
         found = i;
     }
-    return found;
+    return ambiguous ? 0 : found;
 }
 
 /* Only exported functions keep the calling convention of the source; the linker rewrites others. */
@@ -288,6 +335,8 @@ static void jn_code_sync(void) {
     if (jn_code_barrier) syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0);
 }
 
+#include "jnative_runtime/jit/loops.c"
+
 static int jn_code_ready;
 
 static int jn_code_start(void) {
@@ -307,6 +356,7 @@ static int jn_code_start(void) {
     }
     jn_code_protect(jn_code_arena, 4096, PROT_READ | PROT_EXEC);
     jn_code_barrier = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
+    jn_loops_start();
     jn_code_ready = 1;
     return 1;
 }
@@ -372,6 +422,7 @@ typedef struct {
     uint64_t*   own;          /* hot reload: address of each symbol inside this object */
     uint64_t*   known;        /* hot reload: address that stands for the name of each symbol */
     uint64_t    counters;     /* address of jn$counters */
+    int64_t     guards;       /* offset of jn$tls$guards */
     char        error[200];
     uint64_t    text;
     size_t      text_size;
@@ -441,8 +492,17 @@ static int jn_object_symbol(JnObject* o, const Elf64_Sym* s, JnLoad* load, uint6
         }
         return 1;
     }
+    if (strncmp(name, "jn_osr$", 7) == 0) {
+        *value = jn_loop_copy(name + 7, load->patch);
+        if (*value == 0) snprintf(load->error, sizeof(load->error), "no record for %.150s", name);
+        return *value != 0;
+    }
     if (strcmp(name, "jn$counters") == 0) {
         *value = load->counters;
+        return *value != 0;
+    }
+    if (strcmp(name, "jn$tls$guards") == 0) {
+        *value = (uint64_t)load->guards;
         return *value != 0;
     }
     if (strncmp(name, "jn$tls$", 7) == 0) {

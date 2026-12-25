@@ -76,7 +76,7 @@ public final class SpeculativeOptimization {
                 arg = "%bits" + i;
                 type = bits;
             }
-            globals.append(key).append(" = private thread_local global ").append(type).append(" 0\n");
+            globals.append(key).append(" = internal thread_local global ").append(type).append(" 0\n");
             guard.append("  %old").append(i).append(" = load ").append(type).append(", ")
                     .append(type).append("* ").append(key).append("\n")
                     .append("  %eq").append(i).append(" = icmp eq ").append(type).append(" ")
@@ -124,8 +124,8 @@ public final class SpeculativeOptimization {
                   ret $ret %fresh
                 }
 
-                $base.state = private thread_local global i8 0
-                $base.value = private thread_local global $ret zeroinitializer
+                $base.state = internal thread_local global i8 0
+                $base.value = internal thread_local global $ret zeroinitializer
                 """.replace("$guard", guard).replace("$match", match).replace("$save", save)
                 .replace("$args", args.toString()).replace("$ret", result).replace("$base", base);
         return signature + wrapper + globals + "\ndefine internal " + result + " " + base

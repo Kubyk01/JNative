@@ -287,6 +287,19 @@ public class LlvmGlobalEmitter {
 
     private Ids known = Ids.NONE;
 
+    /** Reflection does not show them: the tables of the running program stay in use as they are. */
+    private Set<String> newMethods = Set.of();
+    private String adaptorAttributes = "";
+
+    void setNewMethods(Set<String> methods) { newMethods = methods; }
+
+    /** An adaptor may contain a copy of its method, so a new version of the method needs a new adaptor. */
+    void setPatchable(boolean patchable) { adaptorAttributes = patchable ? HotCode.PATCHABLE : ""; }
+
+    private boolean isNew(MethodReference m) {
+        return !newMethods.isEmpty() && newMethods.contains(m.toString());
+    }
+
     void setKnownIds(Ids ids) {
         known = ids;
     }
@@ -3962,9 +3975,8 @@ public class LlvmGlobalEmitter {
         for (MethodNode mn : jnLoop58) {
             if (mn.getName().equals("<init>") || mn.getName().equals("<clinit>")) continue;
             if (mn.getDescriptor() == null || mn.getDescriptor().isEmpty()) continue;
-            if (present.add(mn.getName() + mn.getDescriptor())) {
-                info.addMethod(new MethodReference(info.getClassName(), mn.getName(), mn.getDescriptor()));
-            }
+            MethodReference declared = new MethodReference(info.getClassName(), mn.getName(), mn.getDescriptor());
+            if (present.add(mn.getName() + mn.getDescriptor()) && !isNew(declared)) info.addMethod(declared);
         }
     }
 
@@ -4382,6 +4394,7 @@ public class LlvmGlobalEmitter {
 
             // ---- Methods ----
             List<MethodReference> sortedMethods = new ArrayList<>(info.getMethods());
+            sortedMethods.removeIf(this::isNew);
             sortedMethods.sort(Comparator.comparing(MethodReference::toString));
             List<String> methodPtrs = new ArrayList<>();
             int methodSlot = 0;
@@ -4592,6 +4605,7 @@ public class LlvmGlobalEmitter {
 
             // ---- Constructors ----
             List<MethodReference> sortedCtors = new ArrayList<>(info.getConstructors());
+            sortedCtors.removeIf(this::isNew);
             sortedCtors.sort(Comparator.comparing(MethodReference::toString));
             List<String> ctorPtrs = new ArrayList<>();
             int constructorSlot = 0;
@@ -5585,7 +5599,7 @@ public class LlvmGlobalEmitter {
         boolean isStatic = mn != null && mn.isStatic();
 
         StringBuilder sb = new StringBuilder();
-        sb.append("define i8* @").append(adaptorName).append("(i8* %obj, i8** %args) {\n");
+        sb.append("define i8* @").append(adaptorName).append("(i8* %obj, i8** %args)").append(adaptorAttributes).append(" {\n");
 
         List<String> argLoads = new ArrayList<>();
         for (int i = 0; i < paramTypes.size(); i++) {
@@ -5669,7 +5683,7 @@ public class LlvmGlobalEmitter {
         List<Type> paramTypes = TypeResolver.descToParamTypes(desc);
 
         StringBuilder sb = new StringBuilder();
-        sb.append("define i8* @").append(adaptorName).append("(i8** %args) {\n");
+        sb.append("define i8* @").append(adaptorName).append("(i8** %args)").append(adaptorAttributes).append(" {\n");
         String vtableName = getVtableName(className);
         boolean counted = vtableName != null && hasCountHeader(className);
         if (counted) sb.append("  %root = call i8** @__jnative_rc_frame_enter(i32 1)\n");

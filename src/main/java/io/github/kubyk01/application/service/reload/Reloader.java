@@ -74,28 +74,31 @@ public final class Reloader implements ReloadPort {
         if (!exe.buildId().equals(snapshot.get("build-id"))) {
             throw new ReloadRefusedException(snapshot.get("exe") + " was rebuilt without \"--snapshot\"");
         }
-        List<String> changed = ClassChanges.check(snapshot.input(), next);
+        ClassChanges.Found found = ClassChanges.check(snapshot.input(), next);
+        List<String> changed = found.classes();
         System.out.println(changed.size() + " class(es) differ from the built program" + (changed.isEmpty() ? "" : ": "
             + String.join(", ", changed.subList(0, Math.min(8, changed.size()))) + (changed.size() > 8 ? ", ..." : "")));
-        ProgramObjects none = new ProgramObjects(List.of());
-        PatchBuilder.Input input = new PatchBuilder.Input(new ProgramImage(exe), none, none, Map.of(), true);
+        ProgramObjects base = new ProgramObjects(List.of(), null), now = base;
+        Map<String, byte[]> units = new HashMap<>();
         if (!changed.isEmpty()) {
             snapshot.restoreProperties();
-            ReloadBuild build = orchestrator.rebuild(snapshot, next, work.resolve("generated"), request.cores());
+            ReloadBuild build = orchestrator.rebuild(snapshot, next, found.newMethods(), work.resolve("generated"), request.cores());
             Snapshot.Rebuilt rebuilt = build.compile(work.resolve("changed"), false);
-            ProgramObjects base = new ProgramObjects(baseObjects(snapshot));
-            ProgramObjects now = new ProgramObjects(open(rebuilt.linked(), rebuilt.plain().values()));
-            if (request.verify()) verify(base, now, build.compile(work.resolve("everything"), true));
+            Snapshot.Rebuilt everything = request.verify() ? build.compile(work.resolve("everything"), true) : null;
+            // The analysis of a large program and the symbols of its objects do not fit into memory together.
+            build = null;
+            base = new ProgramObjects(baseObjects(snapshot), null);
+            now = new ProgramObjects(open(rebuilt.linked(), rebuilt.plain().values()), base);
+            if (everything != null) verify(base, now, everything);
             Map<Path, byte[]> bitcode = new HashMap<>();
-            Map<String, byte[]> units = new HashMap<>();
             for (Map.Entry<String, Path> e : rebuilt.bitcode().entrySet()) {
                 byte[] bytes = bitcode.get(e.getValue());
                 if (bytes == null) bitcode.put(e.getValue(), bytes = Files.readAllBytes(e.getValue()));
                 units.put(e.getKey(), bytes);
             }
-            input = new PatchBuilder.Input(input.image(), base, now, units, request.verify());
         }
-        PatchBuilder.Patch patch = PatchBuilder.build(input);
+        PatchBuilder.Patch patch = PatchBuilder.build(new PatchBuilder.Input(new ProgramImage(exe), base, now, units,
+            changed.isEmpty() || request.verify()));
         System.out.println(patch.replaced().size() + " function(s) replaced, " + patch.added().size() + " added, "
             + patch.bytes().length + " bytes" + (patch.contract() ? "; threads switch when they have left the old code" : ""));
         for (String name : patch.replaced().subList(0, Math.min(40, patch.replaced().size()))) System.out.println("  " + name);
@@ -106,7 +109,7 @@ public final class Reloader implements ReloadPort {
     /** The code of the running program and the patch together have to be the code of a full build. */
     private static void verify(ProgramObjects base, ProgramObjects changed, Snapshot.Rebuilt everything) throws IOException {
         List<String> wrong = PatchBuilder.differences(base, changed,
-            new ProgramObjects(open(everything.linked(), everything.plain().values())));
+            new ProgramObjects(open(everything.linked(), everything.plain().values()), null));
         if (wrong.isEmpty()) {
             System.out.println("Verified against a full build");
             return;
@@ -116,11 +119,12 @@ public final class Reloader implements ReloadPort {
     }
 
     private static List<ElfFile> baseObjects(Snapshot snapshot) throws IOException {
-        List<Path> plain = new ArrayList<>();
+        List<ElfFile> out = new ArrayList<>();
+        for (Path p : snapshot.cachedObjects()) out.add(ElfFile.map(p));
         for (Snapshot.Unit unit : snapshot.units().values()) {
-            if (!unit.thinLto()) plain.add(snapshot.file("link").resolve(unit.object()));
+            if (!unit.thinLto()) out.add(ElfFile.map(snapshot.file("link").resolve(unit.object())));
         }
-        return open(snapshot.cachedObjects(), plain);
+        return out;
     }
 
     private static List<ElfFile> open(Collection<Path> first, Collection<Path> second) throws IOException {
@@ -213,7 +217,7 @@ public final class Reloader implements ReloadPort {
                     }
                     Snapshot.deleteTree(next);
                     jar = ClassChanges.substitute(snapshot.input(), classes, next);
-                } else if (first && ClassChanges.check(snapshot.input(), watched).isEmpty()) {
+                } else if (first && ClassChanges.check(snapshot.input(), watched).classes().isEmpty()) {
                     first = false;
                     continue;
                 }

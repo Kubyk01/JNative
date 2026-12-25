@@ -125,14 +125,14 @@ public class Orchestrator implements OrchestratorPort {
                     enableReachability, showReachability,
                     outputFile, noCompile, includeSystem, debugName,
                     effectiveCores, optimizationLevel, ltoMode, scheduler, targetPlatform,
-                    snapshot && !noCompile, null, null);
+                    snapshot && !noCompile, null, Set.of(), null);
         } finally {
             scheduler.dispose();
         }
     }
 
     @Override
-    public ReloadBuild rebuild(Snapshot snapshot, Path input, Path generated, int cores) {
+    public ReloadBuild rebuild(Snapshot snapshot, Path input, Set<String> newMethods, Path generated, int cores) {
         int workers = cores <= 0 ? Runtime.getRuntime().availableProcessors() : cores;
         Scheduler scheduler = Schedulers.newParallel("jnative-analysis", workers);
         try {
@@ -141,7 +141,7 @@ public class Orchestrator implements OrchestratorPort {
                     Boolean.parseBoolean(snapshot.get("reachability")), false, null, false, false, null,
                     workers, Integer.parseInt(snapshot.get("optimization")), "thin", scheduler,
                     TargetPlatform.resolve(snapshot.get("target"), snapshot.get("data-layout")),
-                    false, snapshot, generated);
+                    false, snapshot, newMethods, generated);
             if (build == null) throw new ReloadRefusedException("the analysis of the changed program failed, see above");
             return build;
         } finally {
@@ -172,6 +172,7 @@ public class Orchestrator implements OrchestratorPort {
                              TargetPlatform targetPlatform,
                              boolean makeSnapshot,
                              Snapshot running,
+                             Set<String> newMethods,
                              Path reloadDir) {
 
         // --- 1. Dependency resolution -------------------------------------
@@ -207,11 +208,12 @@ public class Orchestrator implements OrchestratorPort {
         ClassAnalysis analysis = new ClassAnalysis(resolver, reachabilityObj);
         analysis.setScheduler(scheduler);
         analysis.analyze();
+        Map<String, byte[]> cglibClasses = Map.of();
         if (!noCompile) {
-            try (RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(path, resolver.getScannedJars(),
+            try (RuntimeClasspath runtimeClasspath = running != null ? null : RuntimeClasspath.create(path, resolver.getScannedJars(),
                     Paths.get("target", "generated-jnative", ".jnative-spool"))) {
-                Map<String, byte[]> cglibClasses =
-                    CglibPregenerator.generate(runtimeClasspath.entries(), analysis.annotatedApplicationClasses());
+                cglibClasses = running != null ? running.proxies()
+                    : CglibPregenerator.generate(runtimeClasspath.entries(), analysis.annotatedApplicationClasses());
                 if (!cglibClasses.isEmpty()) {
                     System.out.println("Pre-generated " + cglibClasses.size() + " CGLIB class(es)");
                     cglibClasses.forEach(analysis::define);
@@ -454,7 +456,11 @@ public class Orchestrator implements OrchestratorPort {
         llvmGen.setClinitWrappers(clinitWrappers);
         llvmGen.setEmbeddedResources(embedded);
         llvmGen.setTargetPlatform(targetPlatform);
-        if (running != null) llvmGen.setKnownIds(running.ids(), running.get("generated"));
+        llvmGen.setLoopEntries(makeSnapshot || running != null);
+        if (running != null) {
+            llvmGen.setKnownIds(running.ids(), running.get("generated"));
+            llvmGen.setNewMethods(newMethods);
+        }
 
         Path genDir = (running != null ? reloadDir : Paths.get("target", "generated-jnative"))
                 .toAbsolutePath().normalize();
@@ -577,6 +583,7 @@ public class Orchestrator implements OrchestratorPort {
                     snapshot.set("generated", genDir.toString().replace('\\', '/'));
                     snapshot.recordProperties();
                     snapshot.recordIds(ids);
+                    snapshot.recordProxies(cglibClasses);
                     Set<String> eager = new HashSet<>(allClasses);
                     eager.removeAll(lazyOnlyClasses);
                     snapshot.recordClasses(allClasses, eager);

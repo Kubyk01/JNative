@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.reload;
 
 import io.github.kubyk01.application.service.codegen.llvm.JNativeLayout;
+import io.github.kubyk01.application.service.codegen.llvm.LoopEntries;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -8,14 +9,15 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
@@ -38,6 +40,7 @@ final class PatchBuilder {
     /** Tables that only describe the program: the running one keeps its own, rows for new functions travel in the patch. */
     private static final Pattern DESCRIPTIVE = Pattern.compile("jnative_function_index(_size)?|jnative_function_info(_strings)?"
         + "|__jnative_ref_fixups(_count)?|__jnative_literal_pool(_size)?|jnative_symbol_class_map(_size)?"
+        + "|__jnative_annot_[a-z]+_\\d+|jnative_annotation_classes(_size)?"
         + "|jnative_caller_sensitive_symbols(_size)?|jnative_package_locations(_size)?|jnative_package_manifest_\\d+"
         + "|jnative_bitcode.*|jnative_runtime_.*|jnative_embedded_.*");
 
@@ -111,21 +114,36 @@ final class PatchBuilder {
     // ------------------------------------------------------------------ what changed
 
     private void findChanges() {
-        List<String> data = new ArrayList<>();
-        Collection<Piece> all = new ArrayList<>(in.next().globals());
-        all.addAll(in.next().statics());
+        List<String> data = new ArrayList<>(), classes = new ArrayList<>();
+        Set<String> withLoops = new HashSet<>(), changedLoops = new HashSet<>();
+        List<Piece> all = new ArrayList<>();
+        in.next().forEach(all::add);
         for (Piece p : all) {
             String source = in.next().source(p);
             Piece before = in.base().counterpart(p, source);
-            if (before == null) continue;
+            if (loopRecord(p)) withLoops.add(methodOf(p));
+            if (before == null) {
+                if (p.name().startsWith("vtable_") && !p.name().startsWith("vtable_methods_")) classes.add(p.name().substring(7));
+                continue;
+            }
             if (p.function()) {
                 if (!replaceable(p) || in.next().fingerprint(p).equals(in.base().fingerprint(before))) continue;
                 Symbol image = image(p);
                 if (image != null) replaced.put(p, image);
+                changedLoops.add(methodOf(p));
+            } else if (loopRecord(p)) {
+                if (!in.next().fingerprint(p).equals(in.base().fingerprint(before))) changedLoops.add(methodOf(p));
             } else if (!constant(p) && !DESCRIPTIVE.matcher(baseName(p.name())).matches()
                 && !in.next().fingerprint(p).equals(in.base().fingerprint(before)) && image(p) != null) {
                 data.add(p.name());
             }
+        }
+        // A method and its loop entries are one: loops that run now look for all of them in the same patch.
+        changedLoops.retainAll(withLoops);
+        for (Piece p : all) {
+            if (p.symbol().local() || !p.function() || !changedLoops.contains(methodOf(p)) || !replaceable(p)) continue;
+            Symbol image = image(p);
+            if (image != null) replaced.put(p, image);
         }
         for (Map.Entry<String, List<Piece>> twins : in.next().twins().entrySet()) {
             if (twins.getValue().stream().allMatch(ProgramObjects::constant)) continue;
@@ -135,9 +153,27 @@ final class PatchBuilder {
             }
         }
         if (data.isEmpty()) return;
+        if (!classes.isEmpty()) {
+            classes.sort(Comparator.naturalOrder());
+            throw new ReloadRefusedException("the change brings " + classes.size() + " new class(es): "
+                + String.join(", ", classes.subList(0, Math.min(8, classes.size()))) + (classes.size() > 8 ? ", ..." : "")
+                + ". Rebuild and restart the program");
+        }
         data.sort(Comparator.naturalOrder());
         throw new ReloadRefusedException("the change alters " + data.size() + " data item(s) that the running program already uses: "
-            + String.join(", ", data.subList(0, Math.min(8, data.size()))) + (data.size() > 8 ? ", ..." : ""));
+            + String.join(", ", data.subList(0, Math.min(8, data.size()))) + (data.size() > 8 ? ", ..." : "") + ". Rebuild and restart the program");
+    }
+
+    private static boolean loopRecord(Piece p) {
+        return !p.function() && p.symbol() != null && p.name().startsWith(LoopEntries.RECORD);
+    }
+
+    /** Name of the method that a function, a loop entry or the record of a loop belongs to. */
+    private static String methodOf(Piece p) {
+        String name = baseName(p.name());
+        if (loopRecord(p)) return name.substring(LoopEntries.RECORD.length(), name.lastIndexOf('$'));
+        int mark = name.indexOf(LoopEntries.MARK);
+        return mark > 0 ? name.substring(0, mark) : name;
     }
 
     /** The symbol of the running program that a piece of the new objects stands for, or null when it is new. */
@@ -153,15 +189,13 @@ final class PatchBuilder {
     /** Functions of a full build that neither the program nor the changed units contain in this form. */
     static List<String> differences(ProgramObjects base, ProgramObjects changed, ProgramObjects full) {
         List<String> out = new ArrayList<>();
-        Collection<Piece> all = new ArrayList<>(full.globals());
-        all.addAll(full.statics());
-        for (Piece p : all) {
-            if (!p.function()) continue;
+        full.forEach(p -> {
+            if (!p.function()) return;
             String source = full.source(p);
             Piece now = changed.counterpart(p, source);
             Piece known = now != null ? now : base.counterpart(p, source);
             if (known == null || !full.fingerprint(p).equals((now != null ? changed : base).fingerprint(known))) out.add(p.name());
-        }
+        });
         out.sort(Comparator.naturalOrder());
         return out;
     }
@@ -196,7 +230,7 @@ final class PatchBuilder {
                 : new Reference(null, symbol(new OutSymbol(t.name(), STT_NOTYPE, STB_GLOBAL, SHN_UNDEF, 0, 0)), t.offset());
         }
         if (p.function() && !whole) return new Reference(ship(p), 0, t.offset());
-        if (constant(p)) return new Reference(ship(p), 0, t.offset());
+        if (constant(p) || loopRecord(p)) return new Reference(ship(p), 0, t.offset());
         Symbol s = image(p);
         if (p.function() && s != null && !replaceable(p)) {
             Piece before = in.base().counterpart(p, in.next().source(p));
@@ -336,7 +370,7 @@ final class PatchBuilder {
         List<Out> added = new ArrayList<>();
         List<Out> locals = new ArrayList<>(), globals = new ArrayList<>();
         for (Out out : pieces) {
-            boolean stays = replaced.containsKey(out.piece) || constant(out.piece) || out.piece.symbol() == null
+            boolean stays = replaced.containsKey(out.piece) || constant(out.piece) || loopRecord(out.piece) || out.piece.symbol() == null
                 || (out.piece.function() && !replaceable(out.piece));
             (stays ? locals : globals).add(out);
             if (!stays && out.piece.function()) added.add(out);
@@ -371,7 +405,7 @@ final class PatchBuilder {
             replacedNames.add(baseName(e.getKey().name()));
         }
         for (Out out : added) {
-            Row row = rows().get(out.piece.name());
+            Row row = rows().get(methodOf(out.piece));
             Reference mirror = row == null || row.mirror() == null ? null : resolve(row.mirror(), true);
             int mirrorSymbol = mirror == null || mirror.out() != null && mirror.out().symbol == 0 ? 0 : number(mirror, numbers);
             addedRows.u32(out.symbol).u32(mirrorSymbol).u32(row == null ? 0 : names.add(row.method()))
@@ -393,7 +427,7 @@ final class PatchBuilder {
         }
 
         // One function alone cannot disagree with others about who owns an object; several can.
-        boolean contract = replaced.size() > 1;
+        boolean contract = replaced.keySet().stream().map(PatchBuilder::methodOf).distinct().count() > 1;
         int header = JNativeLayout.get("JN_PATCH_HEADER_SIZE");
         Bytes body = new Bytes();
         ByteBuffer head = ByteBuffer.allocate(header).order(ByteOrder.LITTLE_ENDIAN);
