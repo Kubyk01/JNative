@@ -43,6 +43,7 @@ import java.util.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.UnaryOperator;
 
 import static io.github.kubyk01.util.LlvmUtil.getElementSizeOfType;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
@@ -293,6 +294,12 @@ public class LlvmGlobalEmitter {
     private String adaptorAttributes = "";
 
     void setNewMethods(Set<String> methods) { newMethods = methods; }
+
+    private ReceiverProfile receivers = ReceiverProfile.none();
+
+    void setReceivers(ReceiverProfile receivers) { this.receivers = receivers; }
+
+    ReceiverProfile receivers() { return receivers; }
 
     /** An adaptor may contain a copy of its method, so a new version of the method needs a new adaptor. */
     void setPatchable(boolean patchable) { adaptorAttributes = patchable ? HotCode.PATCHABLE : ""; }
@@ -920,7 +927,46 @@ public class LlvmGlobalEmitter {
         return structNames.getOrDefault(className, LlvmTypeMapper.toLlvmStruct(className));
     }
 
+    /** How the number of a class tells its types. */
     record TypeTest(int[] ranges, String bits, String only) {
+
+        /** Compares with all ranges. Returns the result and how far the class is from the end of the last range. */
+        String[] inRanges(StringBuilder sb, UnaryOperator<String> names, String vtable) {
+            String field = names.apply("iof_field"), id = names.apply("iof_id"), match = null, offset = null;
+            sb.append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ").append(vtable)
+                    .append(", i32 0, i32 4\n")
+                    .append("  ").append(id).append(" = load i64, i64* ").append(field).append("\n");
+            for (int i = 0; i < ranges.length; i += 2) {
+                int low = ranges[i], high = ranges[i + 1];
+                offset = names.apply("iof_off");
+                String same = names.apply("iof_in");
+                sb.append("  ").append(offset).append(" = add i64 ").append(id).append(", ").append(high).append("\n")
+                        .append("  ").append(same).append(" = icmp ule i64 ").append(offset).append(", ").append(high - low).append("\n");
+                if (match != null) {
+                    String either = names.apply("iof_either");
+                    sb.append("  ").append(either).append(" = or i1 ").append(match).append(", ").append(same).append("\n");
+                    same = either;
+                }
+                match = same;
+            }
+            return new String[]{match, offset};
+        }
+
+        /** Looks up a class within the range. */
+        String inBits(StringBuilder sb, UnaryOperator<String> names, String offset) {
+            String type = "[" + ((ranges[1] - ranges[0]) / 8 + 1) + " x i8]";
+            String index = names.apply("iof_idx"), cell = names.apply("iof_cell"), byteOfClass = names.apply("iof_bits");
+            String narrow = names.apply("iof_narrow"), shift = names.apply("iof_shift"), moved = names.apply("iof_moved"), bit = names.apply("iof_bit");
+            sb.append("  ").append(index).append(" = lshr i64 ").append(offset).append(", 3\n")
+                    .append("  ").append(cell).append(" = getelementptr ").append(type).append(", ").append(type).append("* ")
+                    .append(bits).append(", i64 0, i64 ").append(index).append("\n")
+                    .append("  ").append(byteOfClass).append(" = load i8, i8* ").append(cell).append("\n")
+                    .append("  ").append(narrow).append(" = trunc i64 ").append(offset).append(" to i8\n")
+                    .append("  ").append(shift).append(" = and i8 ").append(narrow).append(", 7\n")
+                    .append("  ").append(moved).append(" = lshr i8 ").append(byteOfClass).append(", ").append(shift).append("\n")
+                    .append("  ").append(bit).append(" = trunc i8 ").append(moved).append(" to i1\n");
+            return bit;
+        }
     }
 
     private static final Set<String> ARRAY_SUPERTYPES = Set.of("java/lang/Object", "java/lang/Cloneable", "java/io/Serializable");
@@ -1906,6 +1952,7 @@ public class LlvmGlobalEmitter {
                 ResolvedFn fn = resolution.vtable()[i];
                 entries.set(i, vtableSlotEntry(className, null, sig, fn, sb, emittedThunks));
             }
+            receivers.table(className, null, entries);
 
             String methodsName = "@vtable_methods_" + LlvmTypeMapper.sanitizeIdentifier(className);
             sb.append(methodsName).append(" = constant [")
@@ -1942,6 +1989,7 @@ public class LlvmGlobalEmitter {
                     ResolvedFn fn = itable.fns()[i];
                     entries.set(i, vtableSlotEntry(className, iface, sig, fn, sb, emittedThunks));
                 }
+                receivers.table(className, iface, entries);
 
                 String itableName = "@itable_"
                     + LlvmTypeMapper.sanitizeIdentifier(className) + "_"
@@ -2009,6 +2057,7 @@ public class LlvmGlobalEmitter {
         }
 
         indexGuardedTargets(concreteClasses, resolutions);
+        receivers.index(module);
         // Lambda vtables can refer to the same unresolved Object slots as class vtables.
         emitLambdaVtables(sb, emittedThunks);
         return sb.toString();
@@ -2254,6 +2303,7 @@ public class LlvmGlobalEmitter {
                 ResolvedFn fn = resolveVtableEntry("java/lang/Object", sig);
                 methodEntries.set(i, vtableSlotEntry("java/lang/Object", null, sig, fn, sb, emittedThunks));
             }
+            receivers.table(lambdaClassName, null, methodEntries);
 
             String methodsName = "@vtable_methods_"
                     + LlvmTypeMapper.sanitizeIdentifier(lambdaClassName);
@@ -2390,6 +2440,7 @@ public class LlvmGlobalEmitter {
                             "i8* bitcast (i8* (i8*, ...)* @" + info.adaptorName
                                     + " to i8*)");
                 }
+                receivers.table(lambdaClassName, iface, entries);
 
                 String itableName = "@itable_"
                         + LlvmTypeMapper.sanitizeIdentifier(lambdaClassName) + "_"
@@ -3646,6 +3697,7 @@ public class LlvmGlobalEmitter {
 
             List<String> exact = sorted.stream().filter(v -> !abstractVtables.contains(v)).toList();
             if (!ARRAY_SUPERTYPES.contains(className)) sb.append(buildTypeTest(className, exact, idOfVtable));
+            receivers.instances(className, exact);
 
             sb.append(typeInfoName).append(" = constant [")
                 .append(sorted.size() + 1).append(" x i8*] [");
@@ -4538,7 +4590,13 @@ public class LlvmGlobalEmitter {
                 }
                 sortedFields = new ArrayList<>(byName.values());
             }
-            sortedFields.sort(Comparator.comparing(FieldReference::toString));
+            // As declared: the JVM does it like that, and Jackson writes JSON in this order.
+            Map<String, Integer> declared = new HashMap<>();
+            if (classNode != null && classNode.getFields() != null) {
+                for (FieldNode f : classNode.getFields()) declared.put(f.getName(), declared.size());
+            }
+            sortedFields.sort(Comparator.comparingInt((FieldReference f) -> declared.getOrDefault(f.getName(), Integer.MAX_VALUE))
+                .thenComparing(FieldReference::toString));
             List<String> fieldPtrs = new ArrayList<>();
             List<? extends FieldReference> jnLoop75 = sortedFields;
             for (FieldReference field : jnLoop75) {

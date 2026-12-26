@@ -155,7 +155,7 @@ public class LlvmRuntime {
             declare i8** @__jnative_rc_frame_enter(i32)
             declare void @__jnative_rc_frame_exit(i8**, i32, i8*)
             declare void @__jnative_rc_return_born(i8**, i32, i8*)
-            declare void @__jnative_rc_poll()
+            declare void @__jnative_rc_poll() "call-inline-cost"="0"
             declare void @__jnative_rc_leaf_return(i8*)
             declare i32 @__jnative_rc_native_enter()
             declare i8* @__jnative_block_begin()
@@ -232,6 +232,7 @@ public class LlvmRuntime {
             declare i1 @__jnative_catch_matches(i8*, i8**)
 
             declare i8** @__jnative_lookup_itable(%JNativeIfaceMap*, i32)
+            declare void @__jnative_saw_receiver(%JNativeVTable*, i64)
 
             ; ----- dispatch receiver resolution -----
             declare i1 @__jnative_is_class_mirror(i8*)

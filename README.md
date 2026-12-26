@@ -196,6 +196,8 @@ llvm-profdata merge -o app.profdata profiles
 java "-Djnative.pgoUse=app.profdata" -jar jnative.jar analyze app.jar -O3 --output app.exe
 ```
 
+The recording also notes which classes each virtual call, interface call and type check meets, in a `.receivers` file next to the raw profile. `llvm-profdata merge` puts both into the same `app.profdata`. A call that nearly always meets one or two classes then compares the class first, so the linker can inline the method, and safepoint polls move to the methods that ran least. This needs `-flto=thin` or `-flto=full`.
+
 ### Linker settings
 
 By default, the linker and LTO backends use the full `--cores` limit. To cap only LTO links, set `-Djnative.ltoJobs=N` before `-jar` with a positive integer. With ThinLTO, JNative compiles data-only global units (`_globals*.data.ll`) and the Windows self-symbol lookup table directly to native objects. This keeps large tables out of the ThinLTO index. Global units containing functions still use ThinLTO.

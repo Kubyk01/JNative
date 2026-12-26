@@ -36,20 +36,24 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>A thread must not run on forever without looking, and that takes a loop or a recursion. So there is a
  * poll in every loop that calls something, except for innermost loops that count up to a limit and call
- * nothing but short straight-line methods, and one at the start of so many methods that no cycle in the call graph is
- * left without one. For those the biggest methods of a cycle are taken: there it matters least, while the
- * short methods, which are called most often and inlined everywhere, stay free of it.</p>
+ * nothing but short straight-line methods, and one at the start of so many methods that every cycle in the call graph
+ * that can fan out has one. For those the methods of a cycle are taken that ran least in the recording, then the
+ * biggest: there it matters least, while the short methods, which are called most often and inlined
+ * everywhere, stay free of it. A build that records has a poll in all of them.</p>
  *
  * <p>Methods with a frame and native calls are safepoints anyway.</p>
  */
 final class SafepointPolls {
     private static final int SHARE = 16;
     private static final int[] NONE = new int[0];
-    private static final Set<String> QUIET_RUNTIME = Set.of("__jnative_clinit_enter", "__jnative_clinit_exit");
+    private static final Set<String> QUIET_RUNTIME = Set.of("__jnative_clinit_enter", "__jnative_clinit_exit",
+            "__jnative_get_exception_object", "__jnative_free_container", "__jnative_free_container_storage");
+    private static final String VAR_HANDLE = "java/lang/invoke/VarHandle.";
 
     private final Module module;
     private final DependencyResolver resolver;
     private final Scheduler scheduler;
+    private final ReceiverProfile profile;
     private final List<Function> functions = new ArrayList<>();
     private final Map<String, Integer> index = new HashMap<>();
     private final Map<String, Integer> dispatchIds = new ConcurrentHashMap<>();
@@ -57,15 +61,16 @@ final class SafepointPolls {
 
     private record Facts(int[] direct, Set<String> dispatched, boolean opaque, boolean framed, boolean loops, int size) {}
 
-    private SafepointPolls(Module module, DependencyResolver resolver, Scheduler scheduler) {
+    private SafepointPolls(Module module, DependencyResolver resolver, Scheduler scheduler, ReceiverProfile profile) {
         this.module = module;
         this.resolver = resolver;
         this.scheduler = scheduler;
+        this.profile = profile;
     }
 
     /** With {@code patch}, only some of the methods replace those of a running program, whose polls are elsewhere. */
-    static void plan(Module module, DependencyResolver resolver, Scheduler scheduler, boolean patch) {
-        new SafepointPolls(module, resolver, scheduler).run(patch);
+    static void plan(Module module, DependencyResolver resolver, Scheduler scheduler, ReceiverProfile profile, boolean patch) {
+        new SafepointPolls(module, resolver, scheduler, profile).run(patch);
     }
 
     private void run(boolean patch) {
@@ -145,9 +150,10 @@ final class SafepointPolls {
                 if (!isCall(op) || LlvmUtil.isLambdaCreation(i) || throwing.contains(b)) continue;
                 String callee = calleeOf(i);
                 if (callee == null || i.isPolymorphicSignature()) {
-                    opaque = true;
+                    // An access to a variable never comes back here, a method handle can.
+                    opaque |= callee == null || !callee.startsWith(VAR_HANDLE);
                 } else if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) {
-                    String key = (op == Opcode.INTERFACE_CALL ? "I" : "V") + callee;
+                    String key = dispatchKey(op, callee);
                     dispatchIds.putIfAbsent(key, 0);
                     dispatched.add(key);
                 } else if (!LlvmUtil.isLazyClinitWrapper(callee)) {
@@ -160,6 +166,10 @@ final class SafepointPolls {
         }
         return new Facts(direct.isEmpty() ? NONE : direct.stream().mapToInt(Integer::intValue).toArray(),
                 dispatched, opaque, framed, !backEdges(f).isEmpty(), size);
+    }
+
+    private static String dispatchKey(Opcode op, String callee) {
+        return (op == Opcode.INTERFACE_CALL ? "I" : "V") + callee;
     }
 
     /** The blocks after which the method can only end with an exception. What they call to create it is no recursion. */
@@ -250,26 +260,85 @@ final class SafepointPolls {
 
         boolean[] done = new boolean[edges.length];
         for (int i = 0; i < n; i++) done[i] = polls[i] || facts.get(i).framed();
-        Integer[] order = new Integer[n];
-        for (int i = 0; i < n; i++) order[i] = i;
-        while (true) {
+        long[] runs = functions.stream().mapToLong(f -> profile.runs(f.getName())).toArray();
+        for (boolean all = profile.active(); ; all = false) {
             List<int[]> cycles = cycles(edges, done);
-            if (cycles.isEmpty()) return;
+            for (int[] cycle : all ? cycles : List.<int[]>of()) {
+                for (int i : cycle) {
+                    if (i >= n) continue;
+                    functions.get(i).setPollingRecorded(true);
+                    polls[i] = profile.isRecording();
+                }
+            }
+            if (cycles.isEmpty() || profile.isRecording()) return;
             boolean[] left = new boolean[edges.length];
+            boolean[] on = new boolean[edges.length];
             for (int[] cycle : cycles) {
                 int[] methods = Arrays.stream(cycle).filter(i -> i < n).toArray();
-                Integer[] bySize = Arrays.stream(methods).boxed().toArray(Integer[]::new);
-                Arrays.sort(bySize, Comparator.comparingInt((Integer i) -> -facts.get(i).size()).thenComparing(i -> functions.get(i).getName()));
-                int take = Math.max(1, bySize.length / SHARE);
+                for (int i : cycle) on[i] = true;
+                boolean fansOut = Arrays.stream(methods).anyMatch(i -> fansOut(functions.get(i), on));
+                for (int i : cycle) on[i] = false;
+                if (!fansOut) continue;
+                Integer[] first = Arrays.stream(methods).boxed().toArray(Integer[]::new);
+                Arrays.sort(first, Comparator.comparingLong((Integer i) -> runs[i])
+                        .thenComparingInt(i -> -facts.get(i).size()).thenComparing(i -> functions.get(i).getName()));
+                int take = Math.max(1, first.length / SHARE);
+                // One that ran is taken only when no cycle has another left.
+                while (runs[first[0]] == 0 && runs[first[take - 1]] > 0) take--;
                 for (int i : cycle) left[i] = true;
                 for (int i = 0; i < take; i++) {
-                    polls[bySize[i]] = true;
-                    left[bySize[i]] = false;
+                    polls[first[i]] = true;
+                    left[first[i]] = false;
                 }
             }
             // Whatever is on no cycle now never will be.
             for (int i = 0; i < done.length; i++) done[i] = !left[i];
         }
+    }
+
+    /**
+     * Whether a method calls back into its cycle twice on one way through it. If none does, the calls between two polls
+     * are one chain, which is over when the stack is: the loops that call something have a poll of their own.
+     */
+    private boolean fansOut(Function f, boolean[] on) {
+        List<BackEdge> polled = backEdges(f);
+        Set<BasicBlock> throwing = throwingBlocks(f);
+        Map<BasicBlock, Integer> calls = new IdentityHashMap<>();   // from a block to the end, -1 for those on the path to it
+        Deque<BasicBlock> path = new ArrayDeque<>();
+        path.push(f.getEntryBlock());
+        while (!path.isEmpty()) {
+            BasicBlock b = path.peek();
+            Set<BasicBlock> next = Collections.newSetFromMap(new IdentityHashMap<>());
+            next.addAll(successors(b));
+            next.addAll(b.getExceptionalSuccessors());
+            Integer known = calls.putIfAbsent(b, -1);
+            if (known == null) {
+                for (BasicBlock s : next) if (!calls.containsKey(s)) path.push(s);
+                continue;
+            }
+            path.pop();
+            if (known >= 0) continue;
+            int most = 0;
+            for (BasicBlock s : next) {
+                most = Math.max(most, calls.get(s));
+                // A loop through a handler has no poll.
+                if (calls.get(s) < 0 && polled.stream().noneMatch(e -> e.latch() == b && e.head() == s)) return true;
+            }
+            if (!throwing.contains(b)) for (Instruction i : b.getInstructions()) if (leadsInto(i, on)) most++;
+            if (most > 1) return true;
+            calls.put(b, most);
+        }
+        return false;
+    }
+
+    private boolean leadsInto(Instruction i, boolean[] on) {
+        Opcode op = i.getOpcode();
+        if (!isCall(op) || LlvmUtil.isLambdaCreation(i)) return false;
+        String callee = calleeOf(i);
+        if (callee == null || i.isPolymorphicSignature() || LlvmUtil.isLazyClinitWrapper(callee)) return false;
+        if (op == Opcode.VIRTUAL_CALL || op == Opcode.INTERFACE_CALL) return on[dispatchIds.get(dispatchKey(op, callee))];
+        Function g = target(callee);
+        return g != null && g.getEntryBlock() != null && on[index.get(g.getName())];
     }
 
     /** The strongly connected components with a cycle, without the nodes that are done. */
@@ -397,7 +466,8 @@ final class SafepointPolls {
 
     private boolean isBrief(Instruction call, boolean[] brief) {
         String callee = calleeOf(call);
-        if (callee == null || call.isPolymorphicSignature()) return false;
+        if (callee == null) return false;
+        if (call.isPolymorphicSignature()) return callee.startsWith(VAR_HANDLE);
         List<Function> targets = new ArrayList<>();
         switch (call.getOpcode()) {
             case STATIC_CALL, SPECIAL_CALL, CALL -> {

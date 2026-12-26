@@ -135,13 +135,13 @@ final class InitializedClasses {
         seen.add(initializer);
         work.add(initializer);
         int size = 0;
+        boolean neverFails = LlvmUtil.isSystemClassName(owner);
         while (!work.isEmpty()) {
             Function f = work.poll();
             for (BasicBlock b : f.getBlocks()) {
                 size += b.getInstructions().size();
-                if (b.getTerminator() instanceof IndirectBranchTerminator
-                        || b.getTerminator() instanceof ThrowTerminator
-                        && (f.getOwnerClass() == null || !LlvmUtil.isSystemClassName(f.getOwnerClass()))) return null;
+                if (b.getTerminator() instanceof ThrowTerminator && neverFails) continue;
+                if (b.getTerminator() instanceof ThrowTerminator || b.getTerminator() instanceof IndirectBranchTerminator) return null;
                 for (Instruction i : b.getInstructions()) {
                     if (!isQuiet(i, owner, needs, seen, work)) return null;
                 }

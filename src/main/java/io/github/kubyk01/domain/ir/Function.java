@@ -34,6 +34,9 @@ public class Function {
     /** Whether the method looks for a waiting safepoint at its start, and the blocks that do so in every turn of a loop. */
     @Setter
     private boolean polling;
+    /** The method does so in the build that records a profile. */
+    @Setter
+    private boolean pollingRecorded;
     @Setter
     private Set<BasicBlock> pollingBlocks = Set.of();
 

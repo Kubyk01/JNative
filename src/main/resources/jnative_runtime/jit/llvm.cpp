@@ -35,6 +35,7 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/CallPromotionUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <atomic>
 #include <list>
@@ -329,7 +330,10 @@ bool Builder::reference(Source &S, Function &F, std::vector<std::string> &Calls)
         return admit(S, F, Calls);
     }
     if (F.hasExternalWeakLinkage()) return true;
-    if (!Host->has_function(F.getName().str().c_str())) return no("no address for " + F.getName());
+    // These were inlined everywhere: the program has only their bitcode.
+    if (!F.getName().starts_with(JN_RECORDED) && !Host->has_function(F.getName().str().c_str())) {
+        return no("no address for " + F.getName());
+    }
     Calls.push_back(F.getName().str());
     return true;
 }
@@ -434,7 +438,8 @@ bool Builder::importQueue() {
         Queue.clear();
         for (Candidate &C : Now) {
             if (Tree.contains(C.Name) || Refused.contains(C.Name)) continue;
-            double Limit = weightOf(C.Name) >= R.hot_weight ? R.inline_size : C.Limit;
+            bool Needed = StringRef(C.Name).starts_with(JN_RECORDED);
+            double Limit = Needed || weightOf(C.Name) >= R.hot_weight ? R.inline_size : C.Limit;
             if (import(C.Name, false, Limit)) Progress = true;
             else if (!Refused.contains(C.Name)) Later.push_back(std::move(C));
         }
@@ -460,6 +465,18 @@ bool Builder::link() {
         F.addFnAttr("target-cpu", Cpu);
         F.addFnAttr("target-features", Features);
     }
+    SmallVector<CallBase *, 16> Guarded;
+    for (Function &F : *Out) {
+        for (Instruction &I : instructions(F)) {
+            auto *CB = dyn_cast<CallBase>(&I);
+            Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+            if (Callee && !Callee->isDeclaration() && Callee->getName().starts_with(JN_RECORDED)) Guarded.push_back(CB);
+        }
+    }
+    for (CallBase *CB : Guarded) {
+        InlineFunctionInfo Inlined;
+        InlineFunction(*CB, Inlined);
+    }
     return true;
 }
 
@@ -468,6 +485,10 @@ bool Builder::link() {
 /** Offsets of the loads that lead from a class to the called function, first load first. */
 bool dispatchPath(CallBase &CB, SmallVectorImpl<int64_t> &Offsets, const DataLayout &DL) {
     Value *V = CB.getCalledOperand()->stripPointerCasts();
+    // Behind the classes of the recorded run comes the lookup for all others.
+    if (auto *Guarded = dyn_cast<PHINode>(V)) {
+        for (Value *In : Guarded->incoming_values()) if (isa<LoadInst>(In)) V = In;
+    }
     while (auto *L = dyn_cast<LoadInst>(V)) {
         if (!L->getType()->isPointerTy() || Offsets.size() == 4) break;
         APInt Offset(DL.getIndexTypeSizeInBits(L->getPointerOperandType()), 0);

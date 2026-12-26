@@ -14,7 +14,7 @@ final class TryInvokes {
     private static final Pattern INCOMING = Pattern.compile(", %([\\w.$-]+) \\]");
     private static final Pattern NO_THROW = Pattern.compile("@(?:llvm\\.|__jnative_(?:rc_(?!new_array)|weak_"
             + "|borrow_|try_|instanceof|array_instanceof|catch_matches|stateless_lambda"
-            + "|block_|new\\())");
+            + "|block_|new\\(|recorded_|saw_receiver))");
 
     private TryInvokes() {}
 

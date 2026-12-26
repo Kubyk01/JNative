@@ -4801,9 +4801,11 @@ static int jn_busy_threads(int limit) {
     return busy;
 }
 
-static int jn_epoll_spare_cpu(void) {
+static int jn_epoll_spare_cpu(int polling) {
     int cpus = jn_cpu_count();
-    return cpus > 1 && jn_busy_threads(cpus) < cpus;
+    // On recheck this thread already occupies one of the counted CPUs.
+    int limit = cpus + polling;
+    return cpus > 1 && jn_busy_threads(limit) < limit;
 }
 
 /* What an event loop writes to a TCP socket between two waits.
@@ -4878,16 +4880,16 @@ int epoll_wait(int ep, struct epoll_event* events, int n, int ms) {
                    || __atomic_load_n(&jn_young_fresh, __ATOMIC_RELAXED) >= jn_round_bytes * 3 / 4)
         && !__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE)) jn_recon_step(NULL);
-    if (r == 0 && short_wait && jn_epoll_spare_cpu()) {
+    if (r == 0 && short_wait && jn_epoll_spare_cpu(0)) {
         __atomic_add_fetch(&jn_epoll_pollers, 1, __ATOMIC_RELAXED);
         for (unsigned i = 1; jn_clock_monotonic_ns() - start < budget; i++) {
             // Keep the blocking cancellation point outside the poller reservation.
             r = (int)syscall(SYS_epoll_pwait, ep, events, n, 0, NULL, (size_t)8);
-            if (r != 0 || ((i & 15) == 0 && !jn_epoll_spare_cpu())) break;
+            if (r != 0 || ((i & 15) == 0 && !jn_epoll_spare_cpu(1))) break;
             // Whoever has something to do here goes first.
-            sched_yield();
+            if ((i & 3) == 0) sched_yield();
             // Mostly pauses: the other hardware thread of the core has it nearly for itself.
-            for (int k = 0; k < 128; k++) jn_spin_pause(0);
+            for (int k = 0; k < 32; k++) jn_spin_pause(0);
         }
         __atomic_sub_fetch(&jn_epoll_pollers, 1, __ATOMIC_RELAXED);
     }
@@ -7853,6 +7855,10 @@ static void jnative_tune_malloc(void) {
     if (getenv("MALLOC_TOP_PAD_") == NULL) mallopt(M_TOP_PAD, 64 * 1024 * 1024);
     if (getenv("MALLOC_TRIM_THRESHOLD_") == NULL) mallopt(M_TRIM_THRESHOLD, 256 * 1024 * 1024);
 }
+#endif
+
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+#include "jnative_runtime/receivers.c"
 #endif
 
 #ifdef JN_JIT

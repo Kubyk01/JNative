@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.reload.ReloadRefusedException;
 import io.github.kubyk01.application.service.reload.Snapshot;
 import io.github.kubyk01.application.service.codegen.llvm.HotCode;
 import io.github.kubyk01.application.service.codegen.llvm.LlvmRuntime;
+import io.github.kubyk01.application.service.codegen.llvm.ReceiverProfile;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.ir.Module;
@@ -352,6 +353,11 @@ public class Compiler implements CompilerPort {
                 linkCmd.add("-no-pie");
             }
             appendRuntimeImageLayout(linkCmd, target, tempDir);
+            for (Path ll : llPaths) {
+                Path script = ll.resolveSibling(ReceiverProfile.LINKER_SCRIPT);
+                if (!ll.endsWith(ReceiverProfile.UNIT) || !Files.exists(script)) continue;
+                linkCmd.add(Files.copy(script, tempDir.resolve(script.getFileName())).toAbsolutePath().toString());
+            }
 
             List<String> objectLines = new ArrayList<>(tasks.size());
             for (CompileTask task : tasks) {
@@ -1387,6 +1393,20 @@ public class Compiler implements CompilerPort {
             throw new IOException("Missing or unreadable function order file " + order);
     }
 
+    @Override
+    public ReceiverProfile receivers(TargetPlatform target, String ltoMode) throws IOException, InterruptedException {
+        validateProfileOptions(target);
+        Path use = profilePath("jnative.pgoUse");
+        if (profilePath("jnative.pgoGenerate") != null) return ReceiverProfile.recording();
+        // Only the linker can inline the comparisons.
+        if (use == null || "-fno-lto".equals(resolveLtoFlag(ltoMode))) return ReceiverProfile.none();
+        Process process = new ProcessBuilder(detectCompiler(target), "-print-prog-name=llvm-profdata")
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        String tool = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        process.waitFor();
+        return ReceiverProfile.read(tool.isEmpty() ? "llvm-profdata" : tool, use);
+    }
+
     private static String resolveLtoFlag(String ltoMode) {
         if (ltoMode == null || ltoMode.isBlank()) return "-flto=thin";
         if ("none".equalsIgnoreCase(ltoMode)) return "-fno-lto";
@@ -1535,12 +1555,13 @@ public class Compiler implements CompilerPort {
 
         // The small code model and crtbegin.o use signed 32-bit addresses for
         // globals. Keep the payload out of .rodata so its size doesn't push
-        // .data and .bss out of range. Only the image base needs to be near.
+        // .data and .bss out of range. Only the bases need to be near,
+        // so the bitcode, which is the largest, comes last.
         Path script = tempDir.resolve("jnative_runtime_image.ld");
         Files.writeString(script, """
                 SECTIONS {
-                    .jnative_bitcode : { *(.rodata.jnative_bitcode) }
                     .jnative_image : { *(.rodata.jnative_runtime) }
+                    .jnative_bitcode : { *(.rodata.jnative_bitcode) }
                 }
                 INSERT AFTER .bss;
                 /* LLVM's static constructors run only when the JIT starts. */
@@ -1726,7 +1747,8 @@ public class Compiler implements CompilerPort {
         command.add("-O" + optimizationLevel);
         command.add(unitLtoFlag(ltoFlag, task.src.getFileName().toString(), task.kind == SourceKind.SYMBOL_TABLE));
         if (task.kind == SourceKind.C || (task.kind == SourceKind.IR
-            && !task.src.getFileName().toString().endsWith(LlvmUtil.DATA_IR_SUFFIX))) {
+            && !task.src.getFileName().toString().endsWith(LlvmUtil.DATA_IR_SUFFIX)
+            && !task.src.endsWith(ReceiverProfile.UNIT))) {
             Path generate = profilePath("jnative.pgoGenerate");
             Path use = profilePath("jnative.pgoUse");
             if (generate != null) command.add("-fprofile-generate=" + generate);

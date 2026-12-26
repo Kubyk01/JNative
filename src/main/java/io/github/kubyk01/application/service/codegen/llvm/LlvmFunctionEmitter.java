@@ -261,6 +261,8 @@ public class LlvmFunctionEmitter {
             sb.append("  %jn_holds = call i8** @__jnative_rc_frame_enter(i32 1)\n");
         } else if (polls) {
             sb.append("  call void @__jnative_rc_poll()\n");
+        } else if (func.isPollingRecorded()) {
+            sb.append("  call void @").append(ReceiverProfile.NO_POLL).append("()\n");
         }
         for (String alloc : pendingFrameAllocations) {
             sb.append(alloc);
@@ -742,7 +744,7 @@ public class LlvmFunctionEmitter {
                 && (inst.getOpcode() == Opcode.NEW || inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray());
     }
 
-    private void emitTypeCheck(StringBuilder sb, String result, String obj, String typeName, String typeInfo) {
+    private void emitTypeCheck(StringBuilder sb, Instruction inst, String result, String obj, String typeName, String typeInfo) {
         LlvmGlobalEmitter.TypeTest test = globalEmitter.getTypeTest(typeName);
         if (test == null) {
             sb.append("  ").append(result).append(" = call i1 @__jnative_instanceof(i8* ").append(obj)
@@ -752,7 +754,6 @@ public class LlvmFunctionEmitter {
         String start = newLabel("iof_start"), check = newLabel("iof_check"), done = newLabel("iof_done");
         String isNull = newAux("iof_null"), slot = newAux("iof_slot"), raw = newAux("iof_raw");
         String wide = newAux("iof_wide"), addr = newAux("iof_addr"), vtable = newAux("iof_vt");
-        String field = newAux("iof_field"), id = newAux("iof_id");
         sb.append("  br label %").append(start).append("\n").append(start).append(":\n")
                 .append("  ").append(isNull).append(" = icmp eq i8* ").append(obj).append(", null\n")
                 .append("  br i1 ").append(isNull).append(", label %").append(done).append(", label %").append(check).append("\n")
@@ -770,42 +771,18 @@ public class LlvmFunctionEmitter {
                     .append(same).append(", %").append(check).append(" ]\n");
             return;
         }
-        sb.append("  ").append(vtable).append(" = inttoptr i64 ").append(addr).append(" to %JNativeVTable*\n")
-                .append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ").append(vtable)
-                .append(", i32 0, i32 4\n")
-                .append("  ").append(id).append(" = load i64, i64* ").append(field).append("\n");
-        String match = null, offset = null;
-        for (int i = 0; i < test.ranges().length; i += 2) {
-            int low = test.ranges()[i], high = test.ranges()[i + 1];
-            offset = newAux("iof_off");
-            String same = newAux("iof_in");
-            sb.append("  ").append(offset).append(" = add i64 ").append(id).append(", ").append(high).append("\n")
-                    .append("  ").append(same).append(" = icmp ule i64 ").append(offset).append(", ").append(high - low).append("\n");
-            if (match != null) {
-                String either = newAux("iof_either");
-                sb.append("  ").append(either).append(" = or i1 ").append(match).append(", ").append(same).append("\n");
-                same = either;
+        sb.append("  ").append(vtable).append(" = inttoptr i64 ").append(addr).append(" to %JNativeVTable*\n");
+        String match = newAux("iof_match"), last = check, outside = "";
+        if (!globalEmitter.receivers().check(sb, inst, typeName, test, vtable, match)) {
+            String[] inRanges = test.inRanges(sb, this::newAux, vtable);
+            match = inRanges[0];
+            if (test.bits() != null) {
+                last = newLabel("iof_bitmap");
+                outside = ", [ false, %" + check + " ]";
+                sb.append("  br i1 ").append(match).append(", label %").append(last).append(", label %").append(done).append("\n")
+                        .append(last).append(":\n");
+                match = test.inBits(sb, this::newAux, inRanges[1]);
             }
-            match = same;
-        }
-        String last = check, outside = "";
-        if (test.bits() != null) {
-            String type = "[" + ((test.ranges()[1] - test.ranges()[0]) / 8 + 1) + " x i8]";
-            String index = newAux("iof_idx"), cell = newAux("iof_cell"), bits = newAux("iof_bits");
-            String narrow = newAux("iof_narrow"), shift = newAux("iof_shift"), moved = newAux("iof_moved"), bit = newAux("iof_bit");
-            last = newLabel("iof_bitmap");
-            outside = ", [ false, %" + check + " ]";
-            sb.append("  br i1 ").append(match).append(", label %").append(last).append(", label %").append(done).append("\n")
-                    .append(last).append(":\n")
-                    .append("  ").append(index).append(" = lshr i64 ").append(offset).append(", 3\n")
-                    .append("  ").append(cell).append(" = getelementptr ").append(type).append(", ").append(type).append("* ")
-                    .append(test.bits()).append(", i64 0, i64 ").append(index).append("\n")
-                    .append("  ").append(bits).append(" = load i8, i8* ").append(cell).append("\n")
-                    .append("  ").append(narrow).append(" = trunc i64 ").append(offset).append(" to i8\n")
-                    .append("  ").append(shift).append(" = and i8 ").append(narrow).append(", 7\n")
-                    .append("  ").append(moved).append(" = lshr i8 ").append(bits).append(", ").append(shift).append("\n")
-                    .append("  ").append(bit).append(" = trunc i8 ").append(moved).append(" to i1\n");
-            match = bit;
         }
         sb.append("  br label %").append(done).append("\n").append(done).append(":\n")
                 .append("  ").append(result).append(" = phi i1 [ false, %").append(start).append(" ]").append(outside)
@@ -1438,7 +1415,6 @@ public class LlvmFunctionEmitter {
                     } else {
                         emitCountedRefStore(sb, gep, rhsConverted, baseI8);
                     }
-                    break;
                 } else if ("i8*".equals(fieldLlvm)) {
                     emitHeapRefStore(sb, gep, rhsConverted, volatileField);
                 } else {
@@ -1533,6 +1509,7 @@ public class LlvmFunctionEmitter {
                         if (globalEmitter.isFinalStaticField(owner, bareField)) {
                             sb.append("  call void @__jnative_rc_pin(i8* ").append(rhsConverted).append(")\n");
                         }
+                        if (volatileField) sb.append("  fence seq_cst\n");
                         break;
                     }
                     sb.append(volatileField ? "  store volatile " : "  store ").append(llvmType).append(" ").append(rhsConverted)
@@ -1975,60 +1952,13 @@ public class LlvmFunctionEmitter {
                 }
 
                 StringBuilder lookup = new StringBuilder();
-                String funcPtr;
-                if (isInterfaceCall) {
-                    String itablePtr = newAux("itable_ptr");
-                    int column = globalEmitter.getInterfaceColumn(owner);
-                    if (column >= 0) {
-                        String field = newAux("itables_field"), row = newAux("itables"), cell = newAux("itable_cell");
-                        lookup.append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
-                                .append(vtableStruct).append(", i32 0, i32 5\n  ")
-                                .append(row).append(" = load i8***, i8**** ").append(field).append("\n  ")
-                                .append(cell).append(" = getelementptr i8**, i8*** ").append(row)
-                                .append(", i32 ").append(column).append("\n  ")
-                                .append(itablePtr).append(" = load i8**, i8*** ").append(cell).append("\n");
-                    } else {
-                        String ifacemapFieldPtr = newAux("ifacemap_field_ptr");
-                        lookup.append("  ").append(ifacemapFieldPtr)
-                                .append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
-                                .append(vtableStruct).append(", i32 0, i32 1\n");
-
-                        String ifacemapPtr = newAux("ifacemap_ptr");
-                        lookup.append("  ").append(ifacemapPtr)
-                                .append(" = load %JNativeIfaceMap*, %JNativeIfaceMap** ")
-                                .append(ifacemapFieldPtr).append("\n");
-
-                        lookup.append("  ").append(itablePtr)
-                                .append(" = call i8** @__jnative_lookup_itable(%JNativeIfaceMap* ")
-                                .append(ifacemapPtr).append(", i32 ").append(interfaceId).append(")\n");
-                    }
-
-                    String funcPtrGep = newAux("funcptr_gep");
-                    lookup.append("  ").append(funcPtrGep)
-                            .append(" = getelementptr i8*, i8** ").append(itablePtr)
-                            .append(", i32 ").append(dispatchSlot).append("\n");
-
-                    funcPtr = newAux("funcptr");
-                    lookup.append("  ").append(funcPtr)
-                            .append(" = load i8*, i8** ").append(funcPtrGep).append("\n");
-                } else {
-                    String methodsFieldPtr = newAux("methods_field_ptr");
-                    lookup.append("  ").append(methodsFieldPtr)
-                            .append(" = getelementptr %JNativeVTable, %JNativeVTable* ")
-                            .append(vtableStruct).append(", i32 0, i32 0\n");
-
-                    String methodsArr = newAux("methods_arr");
-                    lookup.append("  ").append(methodsArr)
-                            .append(" = load i8**, i8*** ").append(methodsFieldPtr).append("\n");
-
-                    String funcPtrGep = newAux("funcptr_gep");
-                    lookup.append("  ").append(funcPtrGep)
-                            .append(" = getelementptr i8*, i8** ").append(methodsArr)
-                            .append(", i32 ").append(dispatchSlot).append("\n");
-
-                    funcPtr = newAux("funcptr");
-                    lookup.append("  ").append(funcPtr)
-                            .append(" = load i8*, i8** ").append(funcPtrGep).append("\n");
+                ReceiverProfile receivers = globalEmitter.receivers();
+                ReceiverProfile.MethodSlot slot = new ReceiverProfile.MethodSlot(isInterfaceCall,
+                        isInterfaceCall ? globalEmitter.getInterfaceColumn(owner) : -1, interfaceId, dispatchSlot);
+                String funcPtr = newAux("funcptr");
+                if (!receivers.append(lookup, inst, isInterfaceCall ? owner : null, slot, vtableStruct, funcPtr)) {
+                    funcPtr = slot.append(lookup, this::newAux, vtableStruct);
+                    lookup.append(receivers.seen(inst, vtableStruct));
                 }
 
                 String funcType = LlvmRuntime.getFunctionType(owner, sig);
@@ -2040,9 +1970,11 @@ public class LlvmFunctionEmitter {
                 final Type receiverTypeFinal = receiverType;
                 final List<Type> paramTypesFinal = paramTypes;
                 final String funcPtrCastFinal = funcPtrCast;
-                final String predicted = inst.getExactCallee() == null ? globalEmitter.guardedTarget(inst, funcType) : null;
+                // A recording knows better than the declared types which classes come here.
+                final boolean guess = inst.getExactCallee() == null && !receivers.active();
+                final String predicted = guess ? globalEmitter.guardedTarget(inst, funcType) : null;
                 final String expected = predicted == null ? null : globalEmitter.getVtableName(inst.getReceiverHint());
-                final var polymorphic = inst.getExactCallee() == null && predicted == null
+                final var polymorphic = guess && predicted == null
                         ? globalEmitter.polymorphicTargets(inst, funcType) : List.<LlvmGlobalEmitter.LambdaTarget>of();
                 emitCall(sb, retType, inst.getResult(), resultName, ranges, (callSb, resultReg) -> {
                     StringBuilder argList = new StringBuilder();
@@ -2906,7 +2838,7 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(resultName).append(" = call i1 @__jnative_instanceof(i8* ")
                             .append(objRef).append(", i8** null)\n");
                 } else {
-                    emitTypeCheck(sb, resultName, objRef, typeName, typeInfoName);
+                    emitTypeCheck(sb, inst, resultName, objRef, typeName, typeInfoName);
                 }
                 break;
             }
@@ -2939,7 +2871,7 @@ public class LlvmFunctionEmitter {
                 String okLbl   = newLabel("check_ok");
 
                 sb.append("  ").append(isNull).append(" = icmp eq i8* ").append(objRef).append(", null\n");
-                emitTypeCheck(sb, isInst, objRef, typeName, typeInfoName);
+                emitTypeCheck(sb, inst, isInst, objRef, typeName, typeInfoName);
                 sb.append("  ").append(okComb).append(" = or i1 ").append(isNull)
                         .append(", ").append(isInst).append("\n");
                 sb.append("  br i1 ").append(okComb)
@@ -4035,7 +3967,7 @@ public class LlvmFunctionEmitter {
                               List<LlvmGlobalEmitter.LambdaTarget> polymorphic, StringBuilder args) {
         String call = "call " + type + " ";
         String suffix = "(" + args + ")\n";
-        if (site.getOpcode() == Opcode.INTERFACE_CALL && "i8*".equals(type)) {
+        if (site.getOpcode() == Opcode.INTERFACE_CALL && "i8*".equals(type) && !globalEmitter.receivers().active()) {
             var targets = globalEmitter.biFunctions(site);
             if (!targets.isEmpty()) {
                 emitGuardChain(out, result, type, vtable, targets, lookup, indirect, suffix);

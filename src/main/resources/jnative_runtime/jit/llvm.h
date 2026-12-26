@@ -21,6 +21,9 @@ extern "C" {
 #define JN_FINAL_FIELD     "jn-final"
 #define JN_CLASS_READY     "___clinit_done"
 
+/* What a recorded run decided: lookups and type checks that try its classes first, and places without a poll. */
+#define JN_RECORDED        "__jnative_recorded_"
+
 /* One indirect call site in the counters: the hottest targets and a total. */
 #define JN_SITE_TARGETS 4
 #define JN_SITE_WORDS   (2 * JN_SITE_TARGETS + 1)

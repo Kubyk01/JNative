@@ -14,6 +14,7 @@ import io.github.kubyk01.application.service.codegen.NativeOverrideScanner;
 import io.github.kubyk01.application.service.codegen.ResourceEmbedder;
 import io.github.kubyk01.application.service.codegen.llvm.LlvmGenerator;
 import io.github.kubyk01.application.service.codegen.llvm.LlvmGlobalEmitter;
+import io.github.kubyk01.application.service.codegen.llvm.ReceiverProfile;
 import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.cglib.CglibPregenerator;
 import io.github.kubyk01.application.service.compiler.Compiler;
 import io.github.kubyk01.application.service.compiler.RuntimeClasspath;
@@ -174,6 +175,16 @@ public class Orchestrator implements OrchestratorPort {
                              Snapshot running,
                              Set<String> newMethods,
                              Path reloadDir) {
+
+        ReceiverProfile receivers;
+        try {
+            receivers = noCompile ? ReceiverProfile.none() : compiler.receivers(targetPlatform, ltoMode);
+        } catch (IOException | InterruptedException e) {
+            log.error("Failed to read the recorded profile", e);
+            System.err.println("Build failed: " + e.getMessage());
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return null;
+        }
 
         // --- 1. Dependency resolution -------------------------------------
         DependencyResolver resolver = new DependencyResolver();
@@ -457,6 +468,7 @@ public class Orchestrator implements OrchestratorPort {
         llvmGen.setEmbeddedResources(embedded);
         llvmGen.setTargetPlatform(targetPlatform);
         llvmGen.setLoopEntries(makeSnapshot || running != null);
+        llvmGen.setReceivers(receivers);
         if (running != null) {
             llvmGen.setKnownIds(running.ids(), running.get("generated"));
             llvmGen.setNewMethods(newMethods);

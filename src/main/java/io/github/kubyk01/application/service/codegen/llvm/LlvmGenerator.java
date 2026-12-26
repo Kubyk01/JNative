@@ -124,6 +124,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private boolean loopEntries;
 
     @Override
+    public void setReceivers(ReceiverProfile receivers) {
+        globalEmitter.setReceivers(receivers);
+    }
+
+    @Override
     public void setLoopEntries(boolean loopEntries) {
         this.loopEntries = loopEntries && HotCode.supports(targetPlatform);
     }
@@ -215,7 +220,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         ensureExternalDeclarations();
         generateLambdaAdaptors();
         initializedFirst = InitializedClasses.apply(module, resolver, scheduler, patch);
-        SafepointPolls.plan(module, resolver, scheduler, patch);
+        SafepointPolls.plan(module, resolver, scheduler, globalEmitter.receivers(), patch);
         globalEmitter.prepareLayouts();
 
         Path spoolDir = outputDir.resolve(".jnative-spool");
@@ -223,10 +228,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Files.createDirectories(spoolDir);
         Path moduleSpool = spoolDir.resolve(".module.body");
         Map<String, Path> classSpools = new LinkedHashMap<>();
+        Map<String, Long> classBytes = new HashMap<>();
         globalEmitter.setPatchable(HotCode.supports(targetPlatform));
+        globalEmitter.receivers().setClassSymbols(!targetPlatform.isWindows() && !targetPlatform.isDarwin());
         globalEmitter.setAdaptorSink((className, text) -> {
             try (java.io.Writer w = openSpool(classSpools.computeIfAbsent(className, k -> spoolPath(spoolDir, k)))) {
                 w.write(text);
+                classBytes.merge(className, (long) text.length(), Long::sum);
             } catch (IOException e) {
                 throw new java.io.UncheckedIOException(e);
             }
@@ -290,6 +298,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             Path spool = key.isEmpty()
                 ? moduleSpool
                 : classSpools.computeIfAbsent(key, k -> spoolPath(spoolDir, k));
+            for (int i = groupStart; i < groupEnd; i++) classBytes.merge(key, estimatedBytes(toEmit.get(i)), Long::sum);
             ownerGroups.add(new OwnerGroup(groupStart, groupEnd, spool));
             groupStart = groupEnd;
         }
@@ -428,6 +437,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
 
         List<AssemblyUnit> assemblies = new ArrayList<>();
         assemblies.add(new AssemblyUnit("_module.ll", moduleTail, null));
+        String lookups = globalEmitter.receivers().unit(), classRefs = globalEmitter.receivers().linkerScript();
+        if (lookups != null) assemblies.add(new AssemblyUnit(ReceiverProfile.UNIT, lookups, null));
+        if (classRefs != null) Files.writeString(outputDir.resolve(ReceiverProfile.LINKER_SCRIPT), classRefs);
         assemblies.addAll(globalUnits);
         moduleTail = null;
 
@@ -465,7 +477,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             globalEmitter.writeEmbeddedResources(w);
         }
 
-        List<ClassUnit> classUnits = partitionClassBodies(classSpools, maxUnitBytes, knownUnits, unitOfClass);
+        List<ClassUnit> classUnits = partitionClassBodies(classSpools, classBytes, maxUnitBytes, knownUnits, unitOfClass);
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());
@@ -608,9 +620,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return null;
     }
 
-    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools, long maxUnitBytes,
-                                                       Map<String, String> known,
-                                                       Map<String, String> unitOfClass) throws IOException {
+    /**
+     * About how long the text of a function is. The real length would not do: a build that records a profile writes a
+     * bit more than the one that uses it. If they put other classes together, small functions would be inlined at other
+     * places before Clang looks for the counters, and those functions would lose their profile.
+     */
+    private static long estimatedBytes(Function func) {
+        long instructions = 0;
+        for (var block : func.getBlocks()) instructions += block.getInstructions().size();
+        return 200 + 220 * instructions;
+    }
+
+    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools, Map<String, Long> classBytes,
+                                                       long maxUnitBytes, Map<String, String> known,
+                                                       Map<String, String> unitOfClass) {
         List<ClassUnit> units = new ArrayList<>();
         if (!known.isEmpty()) {
             // A class that grew must not push others into another unit; new classes get a unit of their own.
@@ -629,7 +652,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         String firstClass = null;
         {
             for (int jnIdx6 = 0; jnIdx6 < classes.size(); jnIdx6++) { Map.Entry<String, Path> entry = ((List<? extends Map.Entry<String, Path>>) classes).get(jnIdx6);
-            long size = Files.size(entry.getValue());
+            long size = classBytes.getOrDefault(entry.getKey(), 0L);
             if (!bodies.isEmpty() && (maxUnitBytes == 0 || size > maxUnitBytes - bytes)) {
                 units.add(new ClassUnit(firstClass, List.copyOf(bodies)));
                 bodies.clear();
@@ -1097,10 +1120,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
             Function func = module.getFunction(name);
             if (func != null) {
-                String stub = func.getEntryBlock() == null && name.startsWith("__jnative_fn_")
-                    ? weakNativeStub(name, bodyContent, adapters)
-                    : null;
-                sb.append(stub != null ? stub : emitDeclaration(func));
+                // _module.ll has the default of a native method. The linker imports nothing for a name that is defined here.
+                sb.append(emitDeclaration(func));
+                continue;
+            }
+            if (name.startsWith(ReceiverProfile.LOOKUP)) {
+                sb.append("declare i8* @").append(name).append("(%JNativeVTable*)\n");
+                continue;
+            }
+            if (name.startsWith(ReceiverProfile.CHECK)) {
+                sb.append("declare i1 @").append(name).append("(%JNativeVTable*, i64)\n");
+                continue;
+            }
+            if (name.equals(ReceiverProfile.NO_POLL)) {
+                sb.append("declare void @").append(name).append("() \"call-inline-cost\"=\"0\"\n");
                 continue;
             }
             if (name.startsWith("refclass_")) {
