@@ -304,7 +304,8 @@ static size_t jn_cc_claim(JnCcGraph* g, uint32_t* weak) {
 
 static void jn_cc_settle(JnCcNode* n, int full) {
     const uint32_t flags = JN_RC_INCD | JN_RC_TOUCHED | JN_RC_SEEN;
-    if (n->root && full && n->mark == JN_CC_LIVE && !(n->seen & JN_RC_TOUCHED)) {
+    // Without a count it has to keep JN_RC_ZCT: references to an object that has neither are not counted.
+    if (n->root && full && n->mark == JN_CC_LIVE && (n->seen & JN_RC_COUNT) && !(n->seen & JN_RC_TOUCHED)) {
         uint32_t w = n->seen;
         if (__atomic_compare_exchange_n(n->word, &w, (w | JN_RC_OLD) & ~(flags | JN_RC_ZCT), 0,
                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;

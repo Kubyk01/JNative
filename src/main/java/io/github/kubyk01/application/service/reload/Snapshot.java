@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.reload;
 
 import io.github.kubyk01.application.service.codegen.llvm.LlvmGlobalEmitter.Ids;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmGlobalEmitter.Plan;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.domain.ir.Module;
 
@@ -148,6 +149,9 @@ public final class Snapshot {
         new TreeMap<>(ids.interfaces()).forEach((name, id) -> lines.add("interface\t" + id + "\t" + name));
         new TreeMap<>(ids.columns()).forEach((name, id) -> lines.add("column\t" + id + "\t" + name));
         new TreeMap<>(ids.units()).forEach((name, unit) -> lines.add("unit\t" + unit + "\t" + name));
+        ids.plan().initializedFirst().forEach(name -> lines.add("first\t\t" + name));
+        new TreeSet<>(ids.plan().polling()).forEach(name -> lines.add("poll\t\t" + name));
+        new TreeSet<>(ids.plan().pollingRecorded()).forEach(name -> lines.add("recorded\t\t" + name));
         Files.write(dir.resolve("ids.txt"), lines);
         Files.write(dir.resolve("facts.txt"), facts);
         Files.write(dir.resolve("classes.txt"), classes);
@@ -189,12 +193,20 @@ public final class Snapshot {
         }
         Map<String, Integer> types = new HashMap<>(), interfaces = new HashMap<>(), columns = new HashMap<>();
         Map<String, String> unitOfClass = new HashMap<>();
+        Plan plan = new Plan(new ArrayList<>(), new HashSet<>(), new HashSet<>());
         for (String line : Files.readAllLines(dir.resolve("ids.txt"))) {
             String[] f = line.split("\t", 3);
-            if (f[0].equals("unit")) unitOfClass.put(f[2], f[1]);
-            else (f[0].equals("type") ? types : f[0].equals("interface") ? interfaces : columns).put(f[2], Integer.valueOf(f[1]));
+            switch (f[0]) {
+                case "type" -> types.put(f[2], Integer.valueOf(f[1]));
+                case "interface" -> interfaces.put(f[2], Integer.valueOf(f[1]));
+                case "column" -> columns.put(f[2], Integer.valueOf(f[1]));
+                case "unit" -> unitOfClass.put(f[2], f[1]);
+                case "first" -> plan.initializedFirst().add(f[2]);
+                case "poll" -> plan.polling().add(f[2]);
+                default -> plan.pollingRecorded().add(f[2]);
+            }
         }
-        s.ids = new Ids(types, interfaces, columns, Integer.parseInt(s.get("columns")), unitOfClass);
+        s.ids = new Ids(types, interfaces, columns, Integer.parseInt(s.get("columns")), unitOfClass, plan);
         s.facts = new HashSet<>(Files.readAllLines(dir.resolve("facts.txt")));
         s.classes = new HashSet<>(Files.readAllLines(dir.resolve("classes.txt")));
         s.eager = new HashSet<>(Files.readAllLines(dir.resolve("eager.txt")));

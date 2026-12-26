@@ -68,12 +68,26 @@ final class SafepointPolls {
         this.profile = profile;
     }
 
-    /** With {@code patch}, only some of the methods replace those of a running program, whose polls are elsewhere. */
-    static void plan(Module module, DependencyResolver resolver, Scheduler scheduler, ReceiverProfile profile, boolean patch) {
-        new SafepointPolls(module, resolver, scheduler, profile).run(patch);
+    /**
+     * With {@code running}, the methods replace those of a program that runs already. Its polls stay where they are;
+     * more are added only to the cycles that the changed methods close.
+     */
+    static void plan(Module module, DependencyResolver resolver, Scheduler scheduler, ReceiverProfile profile,
+                     LlvmGlobalEmitter.Plan running) {
+        new SafepointPolls(module, resolver, scheduler, profile).run(running);
     }
 
-    private void run(boolean patch) {
+    static LlvmGlobalEmitter.Plan planOf(Module module, List<String> initializedFirst) {
+        Set<String> polling = new HashSet<>(), recorded = new HashSet<>();
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() == null) continue;
+            if (f.isPolling()) polling.add(f.getName());
+            if (f.isPollingRecorded()) recorded.add(f.getName());
+        }
+        return new LlvmGlobalEmitter.Plan(initializedFirst, polling, recorded);
+    }
+
+    private void run(LlvmGlobalEmitter.Plan running) {
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() == null) continue;
             index.put(f.getName(), functions.size());
@@ -84,8 +98,12 @@ final class SafepointPolls {
         boolean[] brief = briefMethods(facts);
         int n = functions.size();
         boolean[] polls = new boolean[n];
-        for (int i = 0; i < n; i++) polls[i] = !facts.get(i).framed() && (facts.get(i).opaque() || patch && !brief[i]);
-        if (!patch) breakCycles(facts, polls);
+        for (int i = 0; i < n; i++) {
+            String name = functions.get(i).getName();
+            polls[i] = !facts.get(i).framed() && (facts.get(i).opaque() || running != null && running.polling().contains(name));
+            if (running != null) functions.get(i).setPollingRecorded(running.pollingRecorded().contains(name));
+        }
+        breakCycles(facts, polls, running != null);
         int atEntry = 0;
         for (int i = 0; i < n; i++) {
             functions.get(i).setPolling(polls[i]);
@@ -241,7 +259,7 @@ final class SafepointPolls {
 
     // ------------------------------------------------------------------ recursion
 
-    private void breakCycles(List<Facts> facts, boolean[] polls) {
+    private void breakCycles(List<Facts> facts, boolean[] polls, boolean reload) {
         int n = facts.size();
         // One node per dispatched method keeps the graph small: thousands of places share its targets.
         List<String> keys = new ArrayList<>(dispatchIds.keySet());
@@ -261,7 +279,7 @@ final class SafepointPolls {
         boolean[] done = new boolean[edges.length];
         for (int i = 0; i < n; i++) done[i] = polls[i] || facts.get(i).framed();
         long[] runs = functions.stream().mapToLong(f -> profile.runs(f.getName())).toArray();
-        for (boolean all = profile.active(); ; all = false) {
+        for (boolean all = profile.active() && !reload; ; all = false) {
             List<int[]> cycles = cycles(edges, done);
             for (int[] cycle : all ? cycles : List.<int[]>of()) {
                 for (int i : cycle) {
@@ -270,7 +288,7 @@ final class SafepointPolls {
                     polls[i] = profile.isRecording();
                 }
             }
-            if (cycles.isEmpty() || profile.isRecording()) return;
+            if (cycles.isEmpty() || all && profile.isRecording()) return;
             boolean[] left = new boolean[edges.length];
             boolean[] on = new boolean[edges.length];
             for (int[] cycle : cycles) {

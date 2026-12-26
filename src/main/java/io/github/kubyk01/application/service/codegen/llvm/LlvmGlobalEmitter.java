@@ -279,12 +279,17 @@ public class LlvmGlobalEmitter {
     private final Map<String, Integer> interfaceColumns = new HashMap<>();
 
     /**
-     * Numbers that generated code and data contain, and the unit of each class. A reload has to keep those of the
-     * running program.
+     * Numbers that generated code and data contain, the unit of each class, and what was decided by looking at the
+     * whole program. A reload has to keep those of the running program, or it would replace nearly every method.
      */
     public record Ids(Map<String, Integer> types, Map<String, Integer> interfaces, Map<String, Integer> columns,
-                      int columnCount, Map<String, String> units) {
-        public static final Ids NONE = new Ids(Map.of(), Map.of(), Map.of(), 0, Map.of());
+                      int columnCount, Map<String, String> units, Plan plan) {
+        public static final Ids NONE = new Ids(Map.of(), Map.of(), Map.of(), 0, Map.of(), Plan.NONE);
+    }
+
+    /** The initializers that run before all others, in this order, and the methods that {@link SafepointPolls} chose. */
+    public record Plan(List<String> initializedFirst, Set<String> polling, Set<String> pollingRecorded) {
+        public static final Plan NONE = new Plan(List.of(), Set.of(), Set.of());
     }
 
     private Ids known = Ids.NONE;
@@ -312,8 +317,8 @@ public class LlvmGlobalEmitter {
         known = ids;
     }
 
-    Ids ids(Map<String, String> units) {
-        return new Ids(typeIds(), interfaceIds, interfaceColumns, interfaceColumnCount, units);
+    Ids ids(Map<String, String> units, Plan plan) {
+        return new Ids(typeIds(), interfaceIds, interfaceColumns, interfaceColumnCount, units, plan);
     }
     private int interfaceColumnCount;
     private volatile boolean layoutsBuilt = false;

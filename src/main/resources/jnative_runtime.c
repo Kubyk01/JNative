@@ -2926,9 +2926,10 @@ static void jn_counted_note(void* v) {
     if (!(__atomic_load_n(word, __ATOMIC_SEQ_CST) & jn_cell_bit(a))) __atomic_fetch_or(word, jn_cell_bit(a), __ATOMIC_SEQ_CST);
 }
 
-// Follows every new count; w is the header before it.
+/* Follows every new count; w is the header before it. Not only the first count notes the object: whoever took
+ * that one may still be on the way to the note while a round already looks for it. */
 static inline __attribute__((always_inline)) void jn_counted(void* v, uint32_t w) {
-    if ((w & (JN_RC_YOUNG | JN_RC_LISTED | JN_RC_COUNT)) == JN_RC_YOUNG) jn_counted_note(v);
+    if ((w & (JN_RC_YOUNG | JN_RC_LISTED)) == JN_RC_YOUNG) jn_counted_note(v);
 }
 
 JN_SLOW JN_REF_SLOW void jn_edge_inc(void* v);

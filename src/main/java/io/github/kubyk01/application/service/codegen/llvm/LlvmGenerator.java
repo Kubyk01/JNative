@@ -119,7 +119,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     private final Map<String, String> unitOfClass = new HashMap<>();
     private Map<String, String> knownUnits = Map.of();
     private String sourceDir;
-    private boolean patch;
+    /** Of the running program when this is a reload, otherwise null. */
+    private LlvmGlobalEmitter.Plan runningPlan;
+    private LlvmGlobalEmitter.Plan plan = LlvmGlobalEmitter.Plan.NONE;
     private List<String> initializedFirst = List.of();
     private boolean loopEntries;
 
@@ -141,12 +143,12 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         globalEmitter.setKnownIds(ids);
         knownUnits = ids.units();
         this.sourceDir = sourceDir;
-        patch = true;
+        runningPlan = ids.plan();
     }
 
     @Override
     public LlvmGlobalEmitter.Ids ids() {
-        return globalEmitter.ids(unitOfClass);
+        return globalEmitter.ids(unitOfClass, plan);
     }
 
     @Override
@@ -219,8 +221,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 && !Boolean.getBoolean("jnative.absoluteFixups") ? rvas : null);
         ensureExternalDeclarations();
         generateLambdaAdaptors();
-        initializedFirst = InitializedClasses.apply(module, resolver, scheduler, patch);
-        SafepointPolls.plan(module, resolver, scheduler, globalEmitter.receivers(), patch);
+        initializedFirst = InitializedClasses.apply(module, resolver, scheduler, runningPlan);
+        SafepointPolls.plan(module, resolver, scheduler, globalEmitter.receivers(), runningPlan);
+        if (loopEntries) plan = SafepointPolls.planOf(module, initializedFirst);
         globalEmitter.prepareLayouts();
 
         Path spoolDir = outputDir.resolve(".jnative-spool");

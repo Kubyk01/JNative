@@ -44,7 +44,7 @@ class SpeculativeOptimizationTest {
     void comparesEveryArgumentByBitsAndPreservesBaseline() {
         addWork();
         String ir = SpeculativeOptimization.emit(method, SIGNATURE, BODY);
-        assertTrue(ir.contains("private thread_local global i8 0"));
+        assertTrue(ir.contains("internal thread_local global i8 0"));
         assertTrue(ir.contains("icmp eq i32 %param_0, %old0"));
         assertTrue(ir.contains("bitcast double %param_1 to i64"));
         assertTrue(ir.contains("%same1 = and i1 %same0, %eq1"));

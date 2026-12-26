@@ -74,12 +74,13 @@ final class InitializedClasses {
     }
 
     /**
-     * Returns the initializers to run before any other code, in this order. There are none with {@code patch}:
-     * the methods are for a program that runs already and did not initialize these classes first.
+     * Returns the initializers to run before any other code, in this order. With {@code running} the methods are for
+     * a program that runs already: only the classes it initialized first need no check.
      */
-    static List<String> apply(Module module, DependencyResolver resolver, Scheduler scheduler, boolean patch) {
+    static List<String> apply(Module module, DependencyResolver resolver, Scheduler scheduler, LlvmGlobalEmitter.Plan running) {
         InitializedClasses pass = new InitializedClasses(module, resolver);
-        List<String> first = patch ? List.of() : pass.initializedFirst(scheduler);
+        List<String> first = running == null ? pass.initializedFirst(scheduler)
+                : running.initializedFirst().stream().filter(pass.classOf::containsKey).toList();
         Set<String> certain = new HashSet<>(first);
         List<Function> functions = new ArrayList<>();
         for (Function f : module.getFunctions()) if (f.getEntryBlock() != null && !pass.classOf.containsKey(f.getName())) functions.add(f);
