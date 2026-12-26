@@ -160,7 +160,7 @@ JN_SLOW __attribute__((noinline)) int jn_block_open(unsigned c, JnHoldThread* t)
         n += (size_t)__builtin_popcountll(got);
     }
     jn_mutex_unlock(&l->lock);
-    if (__atomic_add_fetch(&jn_young_fresh, n * jn_obj_class_size(c), __ATOMIC_RELAXED) >= jn_round_bytes)
+    if (__atomic_add_fetch(&jn_young_fresh, n * jn_obj_class_size(c), __ATOMIC_RELAXED) >= __atomic_load_n(&jn_round_bytes, __ATOMIC_RELAXED))
         __atomic_store_n(&jn_quiet, 0, __ATOMIC_RELAXED);
     return jn_cursor_next(k, 0);
 }

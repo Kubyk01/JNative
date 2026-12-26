@@ -621,6 +621,9 @@ static JnObjBlock* jn_obj_blocks;
 #ifndef JN_ROUND_KB
 #define JN_ROUND_KB      2048
 #endif
+#ifndef JN_ROUND_KB_MAX
+#define JN_ROUND_KB_MAX  32768
+#endif
 
 typedef struct {
     uint64_t free[JN_WORDS];                /* nobody uses these cells */
@@ -671,6 +674,8 @@ static uintptr_t    jn_plain_end;
 JN_LINE(size_t, jn_young_fresh, 0);
 #define jn_young_fresh (jn_young_fresh_line.v)
 static size_t       jn_round_bytes = (size_t)JN_ROUND_KB << 10;
+static size_t       jn_round_opened;    /* bytes the threads had opened when the current round began */
+static int          jn_round_fixed;     /* the size was set from outside */
 
 static inline unsigned jn_cell_word(uintptr_t a) { return (unsigned)(a >> 10) & (JN_WORDS - 1); }
 static inline uint64_t jn_cell_bit(uintptr_t a) { return (uint64_t)1 << ((a >> 4) & 63); }
@@ -728,7 +733,10 @@ static int jn_blocks_start(size_t size) {
         for (uintptr_t a = 0; a + cell <= JN_OBJ_BLOCK; a += cell) jn_cell_masks[c][jn_cell_word(a)] |= jn_cell_bit(a);
     }
     const char* kb = getenv("JN_ROUND_KB");
-    if (kb != NULL && atoi(kb) > 0) jn_round_bytes = (size_t)atoi(kb) << 10;
+    if (kb != NULL && atoi(kb) > 0) {
+        jn_round_bytes = (size_t)atoi(kb) << 10;
+        jn_round_fixed = 1;
+    }
     return 1;
 }
 static __thread JnObjFree* jn_obj_local[JN_OBJ_CLASSES];
@@ -4420,6 +4428,34 @@ static void jn_reaper_start_helpers(int want) {
     }
 }
 
+#ifdef _WIN32
+static void jn_round_tune(void) {}
+#else
+static uint64_t jn_cpu_ns(clockid_t clock) {
+    struct timespec t;
+    return clock_gettime(clock, &t) == 0 ? (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec : 0;
+}
+
+/* Sizes the rounds by what they cost. A round costs about the same whether much or little has been opened since
+ * the last one, so larger ones cost less per object, but let more dead objects pile up in between. */
+static void jn_round_tune(void) {
+    static uint64_t mine, all;
+    if (jn_round_fixed) return;
+    uint64_t mine_now = jn_cpu_ns(CLOCK_THREAD_CPUTIME_ID), all_now = jn_cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
+    size_t size = jn_round_bytes;
+    // Rounds of an idle program say nothing about the size.
+    int counts = all != 0 && jn_round_opened >= size / 2;
+    uint64_t cost = mine_now - mine, total = all_now - all;
+    if (counts && total < 20000000) return;
+    mine = mine_now;
+    all = all_now;
+    if (!counts) return;
+    if (cost * 50 > total && size < (size_t)JN_ROUND_KB_MAX << 10) size *= 2;
+    else if (cost * 200 < total && size > (size_t)JN_ROUND_KB << 10) size /= 2;
+    __atomic_store_n(&jn_round_bytes, size, __ATOMIC_RELAXED);
+}
+#endif
+
 static void* jn_reaper_main(void* unused) {
     (void)unused;
     jn_obj_collector = 1;
@@ -4447,6 +4483,7 @@ static void* jn_reaper_main(void* unused) {
             }
             while (jn_recon_open()) kept += jn_recon_drain(1);
             if (JN_LAZY_CYCLES) jn_cc_round();
+            jn_round_tune();
         }
         if (__atomic_load_n(&jn_defer_count, __ATOMIC_ACQUIRE)) jn_defer_drain();
         // A sleeping worker cannot rely on a future Java call to flush TLS.
@@ -4523,7 +4560,7 @@ static int jn_reaper_submit_locked(void) { return 0; }
 
 static inline int jn_round_due(void) {
     return jn_zct_n + __atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= jn_zct_start()
-        || __atomic_load_n(&jn_young_fresh, __ATOMIC_RELAXED) >= jn_round_bytes;
+        || __atomic_load_n(&jn_young_fresh, __ATOMIC_RELAXED) >= __atomic_load_n(&jn_round_bytes, __ATOMIC_RELAXED);
 }
 
 // The caller holds the lock of the thread list.
@@ -4590,7 +4627,7 @@ static int jn_recon_try(JnHoldThread* self) {
             return 0;
         }
         if (objects == 0) jn_cc_full = 2;
-        __atomic_store_n(&jn_young_fresh, 0, __ATOMIC_RELAXED);
+        jn_round_opened = __atomic_exchange_n(&jn_young_fresh, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&jn_log_any, 0, __ATOMIC_RELAXED);
         jn_shade_taken = 0;
         __atomic_store_n(&jn_shade_n, 0, __ATOMIC_SEQ_CST);
@@ -4878,7 +4915,7 @@ int epoll_wait(int ep, struct epoll_event* events, int n, int ms) {
 
     int r = epoll_pwait(ep, events, n, 0, NULL);
     if (r == 0 && (__atomic_load_n(&jn_orphans_n, __ATOMIC_RELAXED) >= jn_zct_start() * 7 / 8
-                   || __atomic_load_n(&jn_young_fresh, __ATOMIC_RELAXED) >= jn_round_bytes * 3 / 4)
+                   || __atomic_load_n(&jn_young_fresh, __ATOMIC_RELAXED) >= __atomic_load_n(&jn_round_bytes, __ATOMIC_RELAXED) * 3 / 4)
         && !__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)
         && !__atomic_load_n(&jn_recon_target, __ATOMIC_ACQUIRE)) jn_recon_step(NULL);
     if (r == 0 && short_wait && jn_epoll_spare_cpu(0)) {
@@ -10164,8 +10201,8 @@ static void* jn_stats_thread(void* arg) {
                 JN_READ_STAT(jn_stat_log_notes), JN_READ_STAT(jn_stat_log_helped), JN_READ_STAT(jn_stat_marking_ns[0]) / 1000,
                 JN_READ_STAT(jn_stat_marking_ns[1]) / 1000, JN_READ_STAT(jn_stat_marking_ns[2]) / 1000,
                 JN_READ_STAT(jn_young_pending));
-        fprintf(stderr, "RCSTATS young_fresh=%llu young_limit=%u blocks=%llu blocks_unused=%llu\n",
-                JN_READ_STAT(jn_young_fresh), jn_young_limit, JN_READ_STAT(jn_block_total), JN_READ_STAT(jn_block_pool_n));
+        fprintf(stderr, "RCSTATS young_fresh=%llu round_kb=%zu young_limit=%u blocks=%llu blocks_unused=%llu\n",
+                JN_READ_STAT(jn_young_fresh), jn_round_bytes >> 10, jn_young_limit, JN_READ_STAT(jn_block_total), JN_READ_STAT(jn_block_pool_n));
         fprintf(stderr, "RCSTATS layout_queries=%llu layout_misses=%llu trylocks=%llu failed=%llu reattach_retries=%llu"
                 " components=%llu component_nodes=%llu source_targets=%llu\n",
                 JN_READ_STAT(jn_stat_layout_queries), JN_READ_STAT(jn_stat_layout_misses),
