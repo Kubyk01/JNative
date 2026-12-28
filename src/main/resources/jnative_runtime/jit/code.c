@@ -107,6 +107,11 @@ static void jn_sym_insert(uint32_t symbol, uint64_t hash, uint32_t* tags) {
     tags[slot] = tag;
 }
 
+static int jn_compare_addresses(const void* a, const void* b) {
+    uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    return x < y ? -1 : x > y;
+}
+
 static int jn_symbols_load(void) {
     if (!jn_symbols_map()) return 0;
     uint32_t functions = 0, files = 0, classes = 0, cap = 1024;
@@ -146,6 +151,7 @@ static int jn_symbols_load(void) {
         jn_sym_insert(i, jn_name_hash(name, jn_name_length(name)), tags);
     }
     free(tags);
+    qsort(jn_sym_classes, jn_sym_class_count, sizeof(uint32_t), jn_compare_addresses);
     qsort(jn_sym_functions, jn_sym_function_count, sizeof(uint32_t), jn_compare_functions);
     uint32_t n = 0;
     for (uint32_t i = 0; i < jn_sym_function_count; i++) {
@@ -273,7 +279,8 @@ static size_t          jn_code_data;
 static pthread_mutex_t jn_code_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             jn_code_barrier;
 
-/* What a range of the arena stands for: "origin" is the function of the image it replaces, or 0. */
+/* What a range of the arena stands for: "origin" is the function of the image it replaces, or 0. The rarely
+ * run blocks of a function lie apart from it, in a range named "<function>.cold". */
 typedef struct {
     uint32_t    start;
     uint32_t    end;
@@ -294,6 +301,11 @@ typedef struct {
 #define JN_CODE_FAULTMAPS 4096
 static JnFaultMap jn_code_faultmaps[JN_CODE_FAULTMAPS];
 static uint32_t   jn_code_faultmap_count;
+
+static int jn_range_is_rest(const char* name) {
+    size_t n = strlen(name);
+    return n > 5 && memcmp(name + n - 5, ".cold", 5) == 0;
+}
 
 static int jn_in_arena(uintptr_t pc) {
     return pc - (uintptr_t)jn_code_arena < JN_CODE_ARENA_SIZE;
@@ -415,8 +427,21 @@ static int jn_code_replaceable(uint64_t entry) {
 
 /* ---------------------------------------------------------------- loader */
 
+/* A call in new code that may go straight to the new code of the called function. */
+typedef struct {
+    uint64_t at;
+    int64_t  addend;
+    int32_t  callee;      /* position in jn_sym_functions */
+} JnCall;
+
+typedef struct {
+    JnCall* list;
+    size_t  count, cap;
+} JnCalls;
+
 typedef struct {
     int         patch;
+    JnCalls*    calls;        /* collects the calls of a region, whose memory is writable; or NULL */
     int         reload;       /* an object of hot reload */
     uint32_t*   origins;      /* hot reload: function of the image that each symbol replaces, or 0 */
     uint64_t*   own;          /* hot reload: address of each symbol inside this object */
@@ -542,6 +567,19 @@ static uint64_t jn_object_stub(JnObject* o, uint64_t target) {
     return 0;
 }
 
+static void jn_calls_note(JnCalls* calls, uint64_t at, int64_t addend, uint64_t entry) {
+    int32_t callee = jn_sym_at(entry);
+    if (callee < 0 || jn_sym_address(callee) != entry) return;
+    if (calls->count == calls->cap) {
+        size_t cap = calls->cap ? calls->cap * 2 : 4096;
+        JnCall* grown = realloc(calls->list, cap * sizeof(*grown));
+        if (grown == NULL) return;    /* the call goes through the entry in the program */
+        calls->list = grown;
+        calls->cap = cap;
+    }
+    calls->list[calls->count++] = (JnCall){at, addend, callee};
+}
+
 static int jn_object_relocate(JnObject* o, const Elf64_Shdr* rel, JnLoad* load) {
     uint32_t section = rel->sh_info;
     if (o->address[section] == 0) return 1;
@@ -569,6 +607,8 @@ static int jn_object_relocate(JnObject* o, const Elf64_Shdr* rel, JnLoad* load) 
                 memcpy(where, &v, 8);
                 continue;
             case R_X86_64_PLT32:
+                if (load->calls != NULL && !far) jn_calls_note(load->calls, at, r->r_addend, value);
+                /* fall through */
             case R_X86_64_PC32:
                 if (far && ELF64_ST_TYPE(s->st_info) != STT_OBJECT) v = (int64_t)jn_object_stub(o, value) + r->r_addend;
                 v -= (int64_t)at;
@@ -611,7 +651,11 @@ static int jn_object_ranges(JnObject* o, size_t symbols, JnLoad* load) {
     uint32_t n = jn_code_range_count, first = n;
     for (size_t i = 1; i < symbols; i++) {
         const Elf64_Sym* s = &o->symbols[i];
-        if (ELF64_ST_TYPE(s->st_info) != STT_FUNC || s->st_shndx == SHN_UNDEF || s->st_shndx >= SHN_LORESERVE) continue;
+        if (s->st_shndx == SHN_UNDEF || s->st_shndx >= SHN_LORESERVE) continue;
+        const char* symbol = o->names + s->st_name;
+        int rest = ELF64_ST_TYPE(s->st_info) == STT_NOTYPE && (o->sections[s->st_shndx].sh_flags & SHF_EXECINSTR) != 0
+            && jn_range_is_rest(symbol);
+        if (ELF64_ST_TYPE(s->st_info) != STT_FUNC && !rest) continue;
         if (n == JN_CODE_RANGES) {
             snprintf(load->error, sizeof(load->error), "too many functions in the arena");
             return 0;
@@ -620,19 +664,30 @@ static int jn_object_ranges(JnObject* o, size_t symbols, JnLoad* load) {
         if (load->reload) {
             int32_t at = load->origins[i] ? jn_sym_at(load->origins[i]) : -1;
             known = at < 0 ? 0 : jn_sym_functions[at];
+        } else if (rest) {
+            char* whole = strdup(symbol);
+            if (whole != NULL) whole[strlen(whole) - 5] = '\0';
+            known = whole != NULL ? jn_sym_find(whole, NULL, STT_FUNC) : 0;
+            free(whole);
         } else {
-            known = jn_sym_find(o->names + s->st_name, NULL, STT_FUNC);
+            known = jn_sym_find(symbol, NULL, STT_FUNC);
         }
         JnCodeRange* r = &jn_code_ranges[n++];
         r->start = (uint32_t)(o->address[s->st_shndx] + s->st_value);
         r->end = r->start + (uint32_t)(s->st_size ? s->st_size : 1);
         r->origin = known ? (uint32_t)jn_syms[known].st_value : 0;
         r->patch = load->patch;
-        r->name = known ? jn_sym_name(known) : strdup(o->names + s->st_name);
+        r->name = known && !rest ? jn_sym_name(known) : strdup(symbol);
     }
     qsort(&jn_code_ranges[first], n - first, sizeof(JnCodeRange), jn_compare_ranges);
     __atomic_store_n(&jn_code_range_count, n, __ATOMIC_RELEASE);
     return 1;
+}
+
+/* 0 = hot code, 1 = other code, 2 = code that hardly ever runs */
+static int jn_section_heat(const char* name) {
+    if (strncmp(name, ".text.hot", 9) == 0) return 0;
+    return strncmp(name, ".text.split.", 12) == 0 || strncmp(name, ".text.unlikely.", 15) == 0 ? 2 : 1;
 }
 
 /* Places an object file into the arena. The caller holds jn_code_lock. */
@@ -670,11 +725,23 @@ static int jn_code_load(const char* object, size_t size, JnLoad* load) {
         if (strcmp(name, ".eh_frame") == 0) eh_frame = i;
         if (strcmp(name, ".llvm_faultmaps") == 0) faultmap = i;
         size_t a = sh->sh_addralign ? sh->sh_addralign : 1;
-        size_t* total = (sh->sh_flags & SHF_EXECINSTR) ? &text : &data;
         if (a > align) align = a;
-        *total = (*total + a - 1) / a * a;
-        o.address[i] = *total + 1;  /* offset + 1 until the arena space is known */
-        *total += sh->sh_size + (i == eh_frame ? 4 : 0);
+        if (sh->sh_flags & SHF_EXECINSTR) continue;
+        data = (data + a - 1) / a * a;
+        o.address[i] = data + 1;  /* offset + 1 until the arena space is known */
+        data += sh->sh_size + (i == eh_frame ? 4 : 0);
+    }
+    /* The compiler puts what a function rarely runs right behind it. Packed together, the rest needs less cache. */
+    for (int heat = 0; heat < 3; heat++) {
+        for (int i = 1; i < eh->e_shnum; i++) {
+            const Elf64_Shdr* sh = &o.sections[i];
+            if (!(sh->sh_flags & SHF_ALLOC) || !(sh->sh_flags & SHF_EXECINSTR)) continue;
+            if (jn_section_heat(section_names + sh->sh_name) != heat) continue;
+            size_t a = sh->sh_addralign ? sh->sh_addralign : 1;
+            text = (text + a - 1) / a * a;
+            o.address[i] = text + 1;
+            text += sh->sh_size;
+        }
     }
     if (align > 64 || o.symbols == NULL) {
         snprintf(load->error, sizeof(load->error), "unexpected object layout");
@@ -710,12 +777,12 @@ static int jn_code_load(const char* object, size_t size, JnLoad* load) {
     }
     size_t used = text + o.stub_count * 16;
     jn_code_text = (size_t)(text_at - jn_code_arena) + used;
-    if (!jn_code_protect(text_at, used, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+    if (load->calls == NULL && !jn_code_protect(text_at, used, PROT_READ | PROT_WRITE | PROT_EXEC)) {
         snprintf(load->error, sizeof(load->error), "cannot write code: %s", strerror(errno));
         goto done;
     }
     memcpy(text_at, o.text, used);
-    jn_code_protect(text_at, used, PROT_READ | PROT_EXEC);
+    if (load->calls == NULL) jn_code_protect(text_at, used, PROT_READ | PROT_EXEC);
     if (!jn_object_ranges(&o, symbols, load)) goto done;
     if (eh_frame != 0) __register_frame((void*)(uintptr_t)o.address[eh_frame]);
     if (faultmap != 0) {

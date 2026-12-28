@@ -1021,8 +1021,11 @@ static void jn_huge_copy(uintptr_t lo, uintptr_t hi, int prot) {
 
 #define JN_HOT_CODE ((uintptr_t)16 << 20)
 
-// The linker places hot functions first. The first huge page usually also
-// holds the end of the read-only data, which then becomes executable too.
+JN_SLOW JN_REF_SLOW void jn_store_shared(void* slot, void* value, void* self);
+
+// With a function order the linker places hot functions first. Without one the compiler of the JIT comes
+// first, and this file and the Java code follow. The first huge page usually also holds the end of the
+// read-only data, which then becomes executable too.
 static int jn_huge_code(struct dl_phdr_info* info, size_t size, void* data) {
     (void)size;
     (void)data;
@@ -1040,7 +1043,8 @@ static int jn_huge_code(struct dl_phdr_info* info, size_t size, void* data) {
         }
         uintptr_t from = lo & ~(JN_HUGE_PAGE - 1);
         if (from < lo && (before_hi != lo || before_lo > from)) from += JN_HUGE_PAGE;
-        uintptr_t to = hi & ~(JN_HUGE_PAGE - 1);
+        uintptr_t to = hi & ~(JN_HUGE_PAGE - 1), runtime = (uintptr_t)&jn_store_shared & ~(JN_HUGE_PAGE - 1);
+        if (runtime >= from + JN_HOT_CODE && runtime < to) from = runtime;
         if (to > from + JN_HOT_CODE) to = from + JN_HOT_CODE;
         if (to > from) jn_huge_copy(from, to, PROT_READ | PROT_EXEC);
         return 1;
@@ -4829,10 +4833,11 @@ void __jnative_block_end(void* token) {
 
 #if defined(__linux__)
 static int jn_epoll_pollers;
+static int jn_jit_compiling;   /* threads that build code now: they need a CPU as well */
 
 // Threads that use a CPU now, counted up to the limit.
 static int jn_busy_threads(int limit) {
-    int busy = __atomic_load_n(&jn_epoll_pollers, __ATOMIC_RELAXED);
+    int busy = __atomic_load_n(&jn_epoll_pollers, __ATOMIC_RELAXED) + __atomic_load_n(&jn_jit_compiling, __ATOMIC_RELAXED);
     if (__atomic_load_n(&jn_recon_sweeping, __ATOMIC_ACQUIRE)) busy++;
     for (JnHoldThread* t = __atomic_load_n(&jn_hold_threads, __ATOMIC_ACQUIRE); t && busy < limit; t = t->next)
         busy += __atomic_load_n(&t->live, __ATOMIC_RELAXED) && __atomic_load_n(&t->state, __ATOMIC_RELAXED) == JN_TS_RUNNING;

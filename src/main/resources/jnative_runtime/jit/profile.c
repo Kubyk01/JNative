@@ -105,6 +105,20 @@ static void jn_prof_signal(int sig, siginfo_t* info, void* context) {
     errno = saved;
 }
 
+/* Threads of the JIT itself: their work is not that of the program. */
+static pid_t    jn_prof_own[80];
+static uint32_t jn_prof_own_count;
+
+static void jn_prof_skip_me(void) {
+    uint32_t i = __atomic_fetch_add(&jn_prof_own_count, 1, __ATOMIC_ACQ_REL);
+    if (i < sizeof(jn_prof_own) / sizeof(jn_prof_own[0])) __atomic_store_n(&jn_prof_own[i], (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+}
+
+static int jn_prof_skipped(pid_t tid) {
+    for (uint32_t i = 0; i < sizeof(jn_prof_own) / sizeof(jn_prof_own[0]); i++) if (__atomic_load_n(&jn_prof_own[i], __ATOMIC_ACQUIRE) == tid) return 1;
+    return 0;
+}
+
 static int jn_prof_start(uint64_t interval_ns) {
     jn_prof_interval = interval_ns < 100000 ? 100000 : interval_ns;
     if (!jn_get_text_range(&jn_prof_text_low, &jn_prof_text_high)) return 0;
@@ -189,7 +203,7 @@ static void jn_prof_threads(int lbr) {
     struct dirent* e;
     while ((e = readdir(dir)) != NULL) {
         pid_t tid = (pid_t)atoi(e->d_name);
-        if (tid <= 0 || tid == self) continue;
+        if (tid <= 0 || tid == self || jn_prof_skipped(tid)) continue;
         JnRing* ring = jn_rings;
         while (ring != NULL && ring->tid != tid) ring = ring->next;
         if (ring != NULL && ring->fd < 0) {

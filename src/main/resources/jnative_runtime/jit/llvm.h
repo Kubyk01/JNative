@@ -21,12 +21,17 @@ extern "C" {
 #define JN_FINAL_FIELD     "jn-final"
 #define JN_CLASS_READY     "___clinit_done"
 
+/* Finds the table of an interface in a class that has no fixed place for it. */
+#define JN_ITABLE_SEARCH   "__jnative_lookup_itable"
+
 /* What a recorded run decided: lookups and type checks that try its classes first, and places without a poll. */
 #define JN_RECORDED        "__jnative_recorded_"
 
-/* One indirect call site in the counters: the hottest targets and a total. */
-#define JN_SITE_TARGETS 4
-#define JN_SITE_WORDS   (2 * JN_SITE_TARGETS + 1)
+/* One indirect call site in the counters: {class or function, function, calls} for the first classes of the
+ * receiver, then for the functions that further classes led to, and the number of all other calls. */
+#define JN_SITE_CLASSES 5
+#define JN_SITE_TARGETS (JN_SITE_CLASSES + 4)
+#define JN_SITE_WORDS   (3 * JN_SITE_TARGETS + 1)
 
 typedef struct {
     const char* caller;
@@ -43,6 +48,8 @@ typedef struct {
     int (*data_address)(const char* name, const char* file, uint64_t* address);
     int (*tls_offset)(const char* name, const char* file, int64_t* offset);
     int (*has_function)(const char* name);
+    /* A static (file != NULL) or hidden function that kept the calling convention of the source. */
+    int (*internal_function)(const char* name, const char* file, uint64_t* address);
     /* Does a virtual call that follows these offsets from a class reach the function? */
     int (*dispatches_to)(const char* name, const int64_t* offsets, int count);
     const char* (*function_name)(uint64_t address);
@@ -51,7 +58,10 @@ typedef struct {
 } JnLlvmHost;
 
 typedef struct {
-    const char*     root;
+    const char*        root;
+    const char* const* roots;       /* a region: all these functions in one module, in this order */
+    size_t             root_count;
+    const void*        profile;     /* what the counting versions of the region collected */
     const JnEdge*   edges;
     size_t          edge_count;
     uint32_t        hot_weight;   /* an edge at least this heavy is worth inlining */
@@ -73,6 +83,11 @@ typedef struct {
     uint32_t instructions;
     uint32_t guards;
     size_t   count_words;  /* counters the counting version needs */
+    char*    layout;       /* a counting region: which counters belong to which function */
+    size_t   layout_size;
+    char*    bitcode;      /* a counting region: its functions as they were read, for the final code */
+    size_t   bitcode_size;
+    uint32_t ms[3];        /* reading, optimizing, writing */
     char     error[240];
 } JnCompiled;
 
@@ -82,6 +97,14 @@ void jn_llvm_list_functions(uint32_t unit, void (*found)(const char* name, uint3
 /* 1, or 0 with result->error; -1 when LLVM failed and will not work any more. */
 int  jn_llvm_compile(const JnCompile* request, JnCompiled* result);
 void jn_llvm_free(JnCompiled* result);
+
+void*    jn_llvm_profile_new(void);
+/* Takes the bitcode over. */
+void     jn_llvm_profile_add(void* profile, const char* layout, size_t size, const uint64_t* counts, char* bitcode, size_t bitcode_size);
+void     jn_llvm_profile_finish(void* profile);
+uint64_t jn_llvm_profile_calls(const void* profile, const char* name);
+void     jn_llvm_profile_edges(const void* profile, void (*found)(void* to, const char* caller, const char* callee, uint64_t calls), void* to);
+void     jn_llvm_profile_free(void* profile);
 
 #ifdef __cplusplus
 }
