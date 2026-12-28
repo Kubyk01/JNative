@@ -181,7 +181,7 @@ public class CLI implements Runnable {
 
         @CommandLine.Option(names = "--snapshot",
             description = "Keep what \"reload\" needs in the directory <output>.jnsnap "
-                + "(x86_64-pc-linux-gnu with -flto=thin; about the size of the executable)")
+                + "(x86-64 glibc Linux or Windows MSVC with -flto=thin)")
         boolean snapshot) {
 
         if (entryClass == null && file.isFile()
@@ -275,8 +275,8 @@ public class CLI implements Runnable {
     }
 
     private static final String SOCKET = "JN_RELOAD_SOCKET of the program: unix:/path or file:/path. "
-        + "Default: the only /tmp/jnative-<pid>.sock";
-    private static final String VERIFY = "Compare the patch with a full build of the changed program";
+        + "Defaults to the snapshot's local named pipe on Windows or the only /tmp/jnative-<pid>.sock on Linux";
+    private static final String VERIFY = "Compare the patch with a full build of the changed program (Linux)";
 
     private interface Reload {
         void run() throws IOException, InterruptedException;

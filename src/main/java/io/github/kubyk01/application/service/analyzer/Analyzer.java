@@ -81,6 +81,9 @@ public class Analyzer {
     @Setter
     private Set<String> lazyOnlyClasses = Set.of();
 
+    @Setter
+    private Set<String> reloadableClasses = Set.of();
+
     public AnalyzerResult analyze(Module module,
                                   DependencyResolver resolver,
                                   String entryClass,
@@ -2371,12 +2374,12 @@ public class Analyzer {
     }
 
     // Give each caller its own allocation and field sites before points-to and escape analysis.
-    private static void inlineAllocationFactories(Module module, DependencyResolver resolver) {
+    private void inlineAllocationFactories(Module module, DependencyResolver resolver) {
         Map<String, Function> factories = new HashMap<>();
         Set<String> signatures = new HashSet<>();
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() == null || f.getBlocks().size() != 1 || f.isJniNative()
-                    || f.getOwnerClass() == null
+                    || f.getOwnerClass() == null || reloadableClasses.contains(f.getOwnerClass())
                     || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
                     || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)) continue;
             List<Instruction> body = f.getEntryBlock().getInstructions();

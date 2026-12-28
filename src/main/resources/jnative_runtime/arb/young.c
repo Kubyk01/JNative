@@ -50,15 +50,17 @@ static inline void* jn_block_cell(size_t b, unsigned i, uint64_t* cells) {
 
 static void jn_young_mark(void* ctx, void* v) {
     (void)ctx;
-    // Marked ones need no look at the object.
-    if (!jn_obj_in_heap(v) || jn_marked(v)) return;
+    if (!jn_obj_in_heap(v)) return;
+    // Windows commits bitmap pages only for blocks. Listed objects carry their mark in the header.
+    int block = jn_in_block(v);
+    if (block && jn_marked(v)) return;
     uint32_t w = __atomic_load_n(jn_obj_rc_word(v), __ATOMIC_ACQUIRE);
     if (jn_is_young(w)) {
         if (!jn_young_claim(v, w)) return;
         __builtin_prefetch((char*)v + 64);
         jn_cc_list_push(&jn_young_work, v);
     } else if (!(w & (JN_RC_PRIVATE | JN_RC_IMMORTAL))) {
-        if (jn_in_block(v)) jn_mark(v);
+        if (block) jn_mark(v);
         jn_cc_list_push(&jn_young_held, v);
     }
 }

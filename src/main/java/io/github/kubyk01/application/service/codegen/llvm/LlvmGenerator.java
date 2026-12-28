@@ -117,6 +117,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     }
 
     private final Map<String, String> unitOfClass = new HashMap<>();
+    private Set<String> windowsClasses = Set.of();
+
+    public void setWindowsClasses(Set<String> classes) {
+        windowsClasses = classes;
+    }
     private Map<String, String> knownUnits = Map.of();
     private String sourceDir;
     /** Of the running program when this is a reload, otherwise null. */
@@ -232,7 +237,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Path moduleSpool = spoolDir.resolve(".module.body");
         Map<String, Path> classSpools = new LinkedHashMap<>();
         Map<String, Long> classBytes = new HashMap<>();
-        globalEmitter.setPatchable(HotCode.supports(targetPlatform));
+        globalEmitter.setPatchable(HotCode.linux(targetPlatform));
         globalEmitter.receivers().setClassSymbols(!targetPlatform.isWindows() && !targetPlatform.isDarwin());
         globalEmitter.setAdaptorSink((className, text) -> {
             try (java.io.Writer w = openSpool(classSpools.computeIfAbsent(className, k -> spoolPath(spoolDir, k)))) {
@@ -313,8 +318,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
                         emitter.setUnwinding(!targetPlatform.isWindows());
-                        emitter.setPatchable(HotCode.supports(targetPlatform));
-                        emitter.setLoopEntries(loopEntries);
+                        emitter.setPatchable(HotCode.linux(targetPlatform));
+                        emitter.setLoopEntries(loopEntries && !targetPlatform.isWindows());
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -480,7 +485,17 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             globalEmitter.writeEmbeddedResources(w);
         }
 
+        // Keep the application together so the Windows worker can optimize it without loading the JDK.
+        List<Path> application = new ArrayList<>();
+        for (String name : windowsClasses) {
+            Path spool = classSpools.remove(name);
+            if (spool != null) {
+                application.add(spool);
+                unitOfClass.put(name, "_windows_app");
+            }
+        }
         List<ClassUnit> classUnits = partitionClassBodies(classSpools, classBytes, maxUnitBytes, knownUnits, unitOfClass);
+        if (!application.isEmpty()) classUnits.add(new ClassUnit("_windows_app", application));
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());

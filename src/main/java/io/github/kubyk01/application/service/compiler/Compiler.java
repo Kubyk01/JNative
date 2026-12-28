@@ -135,7 +135,7 @@ public class Compiler implements CompilerPort {
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
         if (snapshot != null && (!thinLtoEnabled || !HotCode.supports(target))) {
-            throw new IllegalArgumentException("--snapshot needs -flto=thin and the target x86_64-pc-linux-gnu");
+            throw new IllegalArgumentException("--snapshot needs ThinLTO and hot code enabled on x86-64 glibc Linux or Windows MSVC");
         }
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
@@ -209,6 +209,11 @@ public class Compiler implements CompilerPort {
             }
 
             if (target.isWindows()) {
+                if (thinLtoEnabled && HotCode.windows(target)) {
+                    llPaths = new ArrayList<>(llPaths);
+                    Path worker = WindowsHotCode.prepare(llPaths, tempDir, snapshot);
+                    if (worker != null) tasks.add(new CompileTask(worker, cDir.resolve("windows_hot.o"), SourceKind.C));
+                }
                 Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target, effectiveCores);
                 tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.SYMBOL_TABLE));
             }
@@ -372,7 +377,7 @@ public class Compiler implements CompilerPort {
 
             linkCmd.addAll(jitArguments);
             if (jit != null) linkCmd.add("-Wl,--wrap=__cxa_atexit");
-            if (jit != null || snapshot != null) linkCmd.add("-Wl,--build-id=sha1");
+            if (jit != null || (snapshot != null && !target.isWindows())) linkCmd.add("-Wl,--build-id=sha1");
             appendLinkerLibraries(linkCmd, target);
             appendElfVisibility(linkCmd, target, tempDir);
 
@@ -407,9 +412,9 @@ public class Compiler implements CompilerPort {
             if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
             if (snapshot != null) {
                 snapshot.set("compiler", compilerCacheIdentity(compiler));
-                snapshot.set("jit", String.valueOf(jit != null));
+                snapshot.set("jit", String.valueOf(jit != null || HotCode.windows(target)));
                 snapshot.set("libraries", libraryNames(nativeLibs));
-                recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
+                if (!target.isWindows()) recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
             }
         }
     }
@@ -1495,7 +1500,7 @@ public class Compiler implements CompilerPort {
 
     /** The JIT is optional: without the static LLVM the program is built as before. */
     private static LlvmSdk prepareJit(String compiler, TargetPlatform target) throws InterruptedException {
-        if (!HotCode.supports(target)) return null;
+        if (!HotCode.linux(target)) return null;
         try {
             return LlvmSdk.ensure(compiler);
         } catch (IOException e) {
@@ -1758,7 +1763,7 @@ public class Compiler implements CompilerPort {
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
         if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
-        if (task.kind == SourceKind.C && HotCode.supports(target)) {
+        if (task.kind == SourceKind.C && HotCode.linux(target)) {
             command.add("-DJN_HOTCODE");
         }
         if (task.kind == SourceKind.C && jit) command.add("-DJN_JIT");

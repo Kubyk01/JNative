@@ -47,7 +47,8 @@ import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.port.primary.OrchestratorPort;
 import io.github.kubyk01.port.secondary.CompilerPort;
-import io.github.kubyk01.port.secondary.LlvmGeneratorPort;
+import io.github.kubyk01.application.service.codegen.llvm.HotCode;
+import io.github.kubyk01.application.service.compiler.WindowsHotCode;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Flux;
@@ -177,7 +178,11 @@ public class Orchestrator implements OrchestratorPort {
                              Path reloadDir) {
 
         ReceiverProfile receivers;
+        Set<String> windowsClasses;
         try {
+            windowsClasses = HotCode.windows(targetPlatform) && !noCompile
+                && (ltoMode == null || ltoMode.isBlank() || ltoMode.endsWith("thin"))
+                ? WindowsHotCode.classes(path) : Set.of();
             receivers = noCompile ? ReceiverProfile.none() : compiler.receivers(targetPlatform, ltoMode);
         } catch (IOException | InterruptedException e) {
             log.error("Failed to read the recorded profile", e);
@@ -206,6 +211,10 @@ public class Orchestrator implements OrchestratorPort {
             reachabilityObj = reachability;
             reachability.setScheduler(scheduler);
             reachability.analyzeFromEntry(entryClass, entryMethod, entryDescriptor);
+            // WindowsNativeDispatcher.c constructs this exception directly, outside Java's call graph.
+            if (targetPlatform.isWindows()) {
+                reachability.addExtraReachableMethod(new MethodReference("sun/nio/fs/WindowsException", "<init>", "(I)V"));
+            }
             reachability.applyMetadata(resolver.getReachabilityMetadata());
             reachability.expandClassMapToDescriptorClosure();
             reachability.ensureSuperclassClinitsReachable();
@@ -374,6 +383,7 @@ public class Orchestrator implements OrchestratorPort {
         analyzer.setTranslator(translator);
         analyzer.setReflectInfo(analysis.getReflectInfo());
         analyzer.setLazyOnlyClasses(lazyOnlyClasses);
+        analyzer.setReloadableClasses(windowsClasses);
         AnalyzerResult analysisResult = analyzer.analyze(
                 module, resolver,
                 entryClass, entryMethod, entryDescriptor,
@@ -459,7 +469,7 @@ public class Orchestrator implements OrchestratorPort {
         System.out.println("Embedding " + embedded.size()
             + " built-in resource(s) from java.base and JDK runtime data.");
 
-        LlvmGeneratorPort llvmGen = new LlvmGenerator(module, resolver, pointsToStaticFields,
+        LlvmGenerator llvmGen = new LlvmGenerator(module, resolver, pointsToStaticFields,
                 entryClass, entryMethod, entryDescriptor, analysis.getReflectInfo(),
                 polymorphicResolver);
         llvmGen.setScheduler(scheduler);
@@ -467,6 +477,7 @@ public class Orchestrator implements OrchestratorPort {
         llvmGen.setClinitWrappers(clinitWrappers);
         llvmGen.setEmbeddedResources(embedded);
         llvmGen.setTargetPlatform(targetPlatform);
+        llvmGen.setWindowsClasses(windowsClasses);
         llvmGen.setLoopEntries(makeSnapshot || running != null);
         llvmGen.setReceivers(receivers);
         if (running != null) {

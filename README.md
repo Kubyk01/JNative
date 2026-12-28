@@ -40,7 +40,7 @@ JNative operates on JVM bytecode and can target code produced by:
 - **JDK 21+** to run the JNative CLI.
 - **Clang** (primary) or **GCC** (fallback) to compile the C runtime and LLVM IR.
 
-## Supported Target Platforms
+## Target platforms
 
 The target is selected with `--target` and/or `--data-layout`, or auto-detected from `os.name` and `os.arch`.
 
@@ -54,7 +54,9 @@ The target is selected with `--target` and/or `--data-layout`, or auto-detected 
 | s390x | `s390x-ibm-linux-gnu` |
 | ARMv7 | `armv7-unknown-linux-gnueabihf` |
 
-The target triple determines the default data layout. `--data-layout` overrides it independently for custom ABIs, such as a non-default code model, soft-float, or unusual pointer width.
+These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout. JIT and hot reload currently target x86-64 glibc Linux and `x86_64-pc-windows-msvc` only.
+
+The current runtime requires 64-bit pointers. The 32-bit i686 and ARMv7 targets fail the `ReflectionClass` layout check because the type occupies 160 bytes and generated code expects 192.
 
 ## Usage
 
@@ -179,6 +181,35 @@ Generated IR goes in `target/generated-jnative`, relative to the current working
 JNative uses the target JDK's existing runtime image by default. Use `-flto=thin` (default), `-flto=full` or `-flto=none` to select the LTO mode independently of the embedded image.
 
 On Windows x64, keep `_ref_fixups.s` alongside the LLVM units when linking manually. It encodes pairs of 32-bit image-relative offsets. Use `-Djnative.absoluteFixups=true` to generate the portable pointer table instead.
+
+### Runtime optimization and hot reload
+
+On x86-64 Linux with glibc, builds that include the LLVM JIT optimize frequently used methods in the background by default. No recorded profile is required. Allow time under load for compilation before comparing steady-state performance. Use `JN_JIT_LOG=1` to see when optimized code is installed, `JN_JIT=off` to disable runtime compilation, or `JN_JIT=cache-only` to load only previously compiled code from `JN_JIT_CACHE`.
+
+Hot reload stays opt-in. Build with ThinLTO and `--snapshot`, then start the executable with `JN_RELOAD=on`. The JIT can stay enabled during reload.
+
+#### Windows x64 (MSVC)
+
+Use the native Windows LLVM installation with Clang, LLD and `%ProgramFiles%\LLVM\bin\LLVM-C.dll` (tested with LLVM 23). ThinLTO builds embed the application's LLVM IR. Once an application method reaches 10,000 calls, a background worker optimizes the application unit at O3. The executable keeps using its ahead-of-time code if the DLL is unavailable. Set `JN_JIT=off` to disable automatic compilation or pass `-Djnative.jit=off` before `-jar` at build time to omit both features.
+
+In PowerShell, build and run the original application.
+
+```powershell
+java -jar jnative.jar analyze app.jar --target x86_64-pc-windows-msvc -flto=thin --snapshot --output app.exe
+$env:JN_RELOAD = "on"
+$env:JN_JIT_LOG = "1"
+.\app.exe
+```
+
+In another terminal under the same Windows account, send a recompiled class using the same JNative JAR.
+
+```powershell
+java -jar jnative.jar reload --snapshot app.exe --class .\classes\example\Service.class
+```
+
+The CLI checks the executable against its snapshot and sends the update over a local, owner-only named pipe. Run one reload-enabled instance per snapshot. Only enable reload for trusted development builds. A successful update switches future calls through the application's entry points. Active calls can finish in their previous version.
+
+Windows reload supports method-body edits in the application. Changes to the compiled method set, object layouts or required runtime symbols can require a rebuild. The worker keeps old code alive for active calls and permits 32 installations per process, including the automatic JIT. Restart the executable at that limit. The Linux JIT cache and `reload --verify` are unavailable on Windows.
 
 ### Profile-guided optimization
 

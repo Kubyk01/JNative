@@ -3,6 +3,7 @@ package io.github.kubyk01.application.service.reload;
 import io.github.kubyk01.port.primary.OrchestratorPort;
 import io.github.kubyk01.port.primary.OrchestratorPort.ReloadBuild;
 import io.github.kubyk01.port.primary.ReloadPort;
+import io.github.kubyk01.application.service.compiler.WindowsHotCode;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
@@ -41,9 +42,10 @@ public final class Reloader implements ReloadPort {
     @Override
     public void reload(Request request) throws IOException, InterruptedException {
         long started = System.nanoTime();
-        Destination destination = request.output() != null ? null : Destination.of(request.socket());
         Path dir = Files.isDirectory(request.snapshot()) ? request.snapshot().toAbsolutePath() : Snapshot.directoryOf(request.snapshot());
         Snapshot snapshot = Snapshot.open(dir);
+        boolean pipe = snapshot.windows() && request.output() == null && request.socket() == null;
+        Destination destination = request.output() != null || pipe ? null : Destination.of(request.socket());
         try (FileChannel channel = FileChannel.open(dir.resolve("lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              FileLock lock = channel.tryLock()) {
             if (lock == null) throw new ReloadRefusedException("another reload works with " + dir);
@@ -54,7 +56,9 @@ public final class Reloader implements ReloadPort {
                 Path next = request.jar() != null ? request.jar() : ClassChanges.substitute(snapshot.current(), request.classes(),
                     work.resolve("input").resolve(snapshot.get("input")));
                 byte[] patch = build(snapshot, next, work, request);
-                if (destination != null) {
+                if (pipe) {
+                    System.out.println(WindowsHotCode.send(snapshot, patch));
+                } else if (destination != null) {
                     System.out.println(destination.send(patch));
                 } else {
                     Files.write(request.output(), patch);
@@ -70,12 +74,21 @@ public final class Reloader implements ReloadPort {
     }
 
     private byte[] build(Snapshot snapshot, Path next, Path work, Request request) throws IOException, InterruptedException {
-        ElfFile exe = ElfFile.open(Path.of(snapshot.get("exe")));
-        if (!exe.buildId().equals(snapshot.get("build-id"))) {
+        Path executable = Path.of(snapshot.get("exe"));
+        ElfFile exe = snapshot.windows() ? null : ElfFile.open(executable);
+        if (!(exe == null ? Snapshot.hash(executable) : exe.buildId()).equals(snapshot.get("build-id"))) {
             throw new ReloadRefusedException(snapshot.get("exe") + " was rebuilt without \"--snapshot\"");
         }
         ClassChanges.Found found = ClassChanges.check(snapshot.input(), next);
         List<String> changed = found.classes();
+        if (exe == null) {
+            if (request.verify()) throw new ReloadRefusedException("--verify requires the Linux object linker");
+            if (changed.isEmpty()) return snapshot.get("windows-id").getBytes(StandardCharsets.US_ASCII);
+            snapshot.restoreProperties();
+            Path generated = work.resolve("generated");
+            orchestrator.rebuild(snapshot, next, found.newMethods(), generated, request.cores());
+            return WindowsHotCode.patch(snapshot, generated);
+        }
         System.out.println(changed.size() + " class(es) differ from the built program" + (changed.isEmpty() ? "" : ": "
             + String.join(", ", changed.subList(0, Math.min(8, changed.size()))) + (changed.size() > 8 ? ", ..." : "")));
         ProgramObjects base = new ProgramObjects(List.of(), null), now = base;

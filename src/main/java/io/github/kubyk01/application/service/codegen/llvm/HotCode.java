@@ -12,7 +12,16 @@ public final class HotCode {
 
     private HotCode() {}
 
+    public static boolean windows(TargetPlatform target) {
+        return "x86_64-pc-windows-msvc".equalsIgnoreCase(target.triple())
+            && !"off".equalsIgnoreCase(System.getProperty("jnative.jit"));
+    }
+
     public static boolean supports(TargetPlatform target) {
+        return windows(target) || linux(target);
+    }
+
+    public static boolean linux(TargetPlatform target) {
         if ("off".equalsIgnoreCase(System.getProperty("jnative.jit"))) return false;
         String triple = target.triple().toLowerCase(Locale.ROOT);
         return (triple.startsWith("x86_64-") || triple.startsWith("amd64-"))

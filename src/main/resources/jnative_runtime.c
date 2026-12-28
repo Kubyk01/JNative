@@ -1477,7 +1477,7 @@ static JnObjFree* jn_obj_take_blocks(JnObjClass* k, size_t sz, size_t want, size
 #if defined(__x86_64__)
 #define JN_PREFETCHW(p) __asm__ volatile("prefetchw %0" :: "m"(*(const char*)(p)))
 #else
-#define JN_PREFETCHW(p) __builtin_prefetch((p), 1)
+#define JN_PREFETCHW(p) __builtin_prefetch((const void*)(p), 1)
 #endif
 
 static inline void jn_mag_prefetch(JnObjFree* f, size_t sz) {
@@ -7606,28 +7606,27 @@ static void __jnative_unwind_from_context(void* context) {
     CONTEXT* ctx = (CONTEXT*)context;
     uint64_t rip = 0, rsp = 0, rbp = 0;
     jn_get_context_regs(context, &rip, &rsp, &rbp);
-    (void)rsp; (void)rbp;
-
     __jnative_print_frame_win(rip, 0);
 
     CONTEXT local = *ctx;
     for (int depth = 1; depth < 128; depth++) {
         if (jnative_dbghelp.SymGetModuleBase64 == NULL) break;
         DWORD64 image_base =
-            jnative_dbghelp.SymGetModuleBase64(GetCurrentProcess(), local.Rip);
+            jnative_dbghelp.SymGetModuleBase64(GetCurrentProcess(), rip);
         if (image_base == 0) break;
 
-        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(local.Rip,
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(rip,
                                                       &image_base, NULL);
         if (rf == NULL) break;
 
         PVOID handler_data = NULL;
         ULONG64 establisher_frame = 0;
         RtlVirtualUnwind(UNW_FLAG_NHANDLER,
-                         image_base, local.Rip, rf,
+                         image_base, rip, rf,
                          &local, &handler_data, &establisher_frame, NULL);
-        __jnative_print_frame_win(local.Rip, depth);
-        if (local.Rip == 0) break;
+        jn_get_context_regs(&local, &rip, &rsp, &rbp);
+        if (rip == 0) break;
+        __jnative_print_frame_win(rip, depth);
     }
 }
 
@@ -7676,11 +7675,11 @@ static LONG CALLBACK __jnative_vectored_handler(EXCEPTION_POINTERS* ep) {
         sig_desc, (unsigned long)code, (void*)fault);
     if (n > 0) (void)!write(2, line, (size_t)n);
     if (ep->ContextRecord != NULL) {
+        uint64_t pc, sp, fp;
+        jn_get_context_regs(ep->ContextRecord, &pc, &sp, &fp);
         n = snprintf(line, sizeof(line),
-            "RIP : 0x%016llx\nRSP : 0x%016llx\nRBP : 0x%016llx\n",
-            (unsigned long long)ep->ContextRecord->Rip,
-            (unsigned long long)ep->ContextRecord->Rsp,
-            (unsigned long long)ep->ContextRecord->Rbp);
+            "PC : 0x%016llx\nSP : 0x%016llx\nFP : 0x%016llx\n",
+            (unsigned long long)pc, (unsigned long long)sp, (unsigned long long)fp);
         if (n > 0) (void)!write(2, line, (size_t)n);
         n = snprintf(line, sizeof(line),
                      "\nCall tree (from crash point, innermost first):\n");

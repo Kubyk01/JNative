@@ -138,7 +138,7 @@ public final class Snapshot {
         copyTree(input, copy);
         set("input", copy.getFileName().toString());
         set("exe", exe.toAbsolutePath().toString());
-        set("build-id", ElfFile.open(exe).buildId());
+        set("build-id", windows() ? hash(exe) : ElfFile.open(exe).buildId());
         set("jnative", jnativeHash());
         set("columns", String.valueOf(ids.columnCount()));
         List<String> lines = new ArrayList<>();
@@ -393,6 +393,10 @@ public final class Snapshot {
     }
 
     // ------------------------------------------------------------------ files
+
+    boolean windows() {
+        return get("target").equalsIgnoreCase("x86_64-pc-windows-msvc");
+    }
 
     public static String hash(Path file) throws IOException {
         MessageDigest digest = ProgramObjects.sha256();

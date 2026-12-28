@@ -11,7 +11,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 
-enum { JN_JIT_OFF, JN_JIT_ON, JN_JIT_CACHE_ONLY };
+enum { JN_JIT_ON, JN_JIT_OFF, JN_JIT_CACHE_ONLY };
 enum { JN_V_QUEUED, JN_V_COUNTING, JN_V_ACTIVE, JN_V_DROPPED, JN_V_BUILT };
 
 typedef struct {
@@ -767,6 +767,8 @@ static void jn_region_built(JnVersion* v, JnCompiled* result, int ok, int compil
     } else {
         ok = 0;
     }
+    /* Reload must see the result before it can invalidate compiled regions. */
+    __atomic_store_n(&v->state, ok ? JN_V_BUILT : JN_V_DROPPED, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&jn_code_lock);
     if (ok) {
         jn_jit_log(1, "%s  %u roots  (%u functions, %u instructions, %u guards, %zu KB, %.0f ms: %u read, %u optimize, %u write)",
@@ -778,7 +780,6 @@ static void jn_region_built(JnVersion* v, JnCompiled* result, int ok, int compil
         }
         jn_jit_log(1, "no code    for a region of %u functions: %s", v->root_count, result->error[0] ? result->error : "the program was reloaded meanwhile");
     }
-    __atomic_store_n(&v->state, ok ? JN_V_BUILT : JN_V_DROPPED, __ATOMIC_RELEASE);
 }
 
 static void jn_jit_compile(int32_t index) {
@@ -798,7 +799,8 @@ static void jn_jit_compile(int32_t index) {
     };
     JnCompiled result;
     uint64_t started = jn_jit_now();
-    jn_compile_generation = jn_entries[v->root].generation;
+    /* Region roots were selected from the original image, even if a reload overtook the queue. */
+    jn_compile_generation = v->roots ? 0 : jn_entries[v->root].generation;
     int compiled = jn_llvm_compile(&request, &result), ok = compiled > 0;
     jn_compile_generation = UINT32_MAX;
     double ms = (double)(jn_jit_now() - started) / 1e6;
@@ -1702,7 +1704,7 @@ static void* jn_jit_main(void* unused) {
 }
 
 static void jn_jit_configure(void) {
-    static const char* const modes[] = {"off", "on", "cache-only", NULL};
+    static const char* const modes[] = {"on", "off", "cache-only", NULL};
     static const char* const profiles[] = {"sample", "off", "lbr", "counters", NULL};
     static const char* const levels[] = {"O3", "O2", "3", "2", NULL};
     jn_jit_config.mode = jn_env_choice("JN_JIT", modes);
