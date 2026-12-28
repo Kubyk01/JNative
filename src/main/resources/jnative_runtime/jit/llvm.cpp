@@ -229,6 +229,12 @@ private:
         std::vector<Target> Targets;
         uint64_t Total;
     };
+    struct Check {
+        LoadInst *Number;
+        std::vector<std::pair<uint64_t, uint64_t>> Classes;
+        uint64_t Total;
+    };
+    std::vector<Check> Checks;     // type checks that mostly meet the same classes
     struct Wanted {
         std::string Name;
         uint64_t Count;
@@ -277,12 +283,13 @@ private:
     void markHotCalls();
     Constant *constantOf(Instruction &I);
     void settle();
+    void settleMakers();
     bool worthwhile();
     bool check();
     void optimize();
     bool emit();
     void names();
-    void measure(Function &F, std::vector<BasicBlock *> &Blocks, std::vector<CallBase *> &Virtual);
+    void measure(Function &F, std::vector<BasicBlock *> &Blocks, std::vector<Instruction *> &Virtual);
     void weigh(Function &F, const std::vector<BasicBlock *> &Blocks, function_ref<uint64_t(size_t)> Count);
     void countRegion();
     bool shapeRegion();
@@ -721,11 +728,46 @@ void eachTarget(const uint64_t *Seen, function_ref<void(const char *, uint64_t)>
     for (const Target &T : Targets) Found(T.Name.c_str(), T.Count);
 }
 
-void noteSite(CallBase &CB, FunctionCallee Note, Value *Slot) {
-    IRBuilder<> B(&CB);
-    Value *Class = classOf(CB);
-    if (!Class) Class = ConstantPointerNull::get(B.getPtrTy());
-    B.CreateCall(Note, {Slot, CB.getCalledOperand(), Class})->setCallingConv(CallingConv::PreserveMost);
+/** The class whose number a type check loads, or null. A long field of an object looks the same, but no object is a class. */
+Instruction *checkedClass(const Instruction &I) {
+    auto *L = dyn_cast<LoadInst>(&I);
+    if (!L || !L->isSimple() || !L->getType()->isIntegerTy(64)) return nullptr;
+    const DataLayout &DL = L->getDataLayout();
+    APInt Offset(DL.getIndexTypeSizeInBits(L->getPointerOperandType()), 0);
+    const Value *V = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true);
+    return Offset == JN_CLASS_NUMBER ? const_cast<Instruction *>(dyn_cast<Instruction>(V)) : nullptr;
+}
+
+void noteSite(Instruction &I, FunctionCallee Note, Value *Slot) {
+    IRBuilder<> B(&I);
+    auto *CB = dyn_cast<CallBase>(&I);
+    Value *None = ConstantPointerNull::get(B.getPtrTy()), *Class = CB ? classOf(*CB) : checkedClass(I);
+    B.CreateCall(Note, {Slot, CB ? CB->getCalledOperand() : None, Class ? Class : None})->setCallingConv(CallingConv::PreserveMost);
+}
+
+/** Compares with the usual classes first: their numbers are known, and what follows from them. */
+void guessNumber(LoadInst &Number, ArrayRef<std::pair<uint64_t, uint64_t>> Classes, uint64_t Total) {
+    Instruction *Class = checkedClass(Number);
+    LLVMContext &Ctx = Number.getContext();
+    Type *I64 = Type::getInt64Ty(Ctx);
+    uint64_t Scale = Total / UINT32_MAX + 1;
+    for (auto &[Address, Count] : Classes) {
+        uint64_t Rest = Total > Count ? Total - Count : 0;
+        IRBuilder<> B(&Number);
+        Value *Same = B.CreateICmpEQ(Class, ConstantExpr::getIntToPtr(ConstantInt::get(I64, Address), Class->getType()));
+        Instruction *Then, *Else;
+        SplitBlockAndInsertIfThenElse(Same, Number.getIterator(), &Then, &Else, MDBuilder(Ctx).createBranchWeights(
+            static_cast<uint32_t>(Count / Scale), static_cast<uint32_t>(Rest / Scale) + 1));
+        B.SetInsertPoint(&Number);
+        PHINode *Either = B.CreatePHI(I64, 2);
+        Number.replaceAllUsesWith(Either);
+        Number.moveBefore(Else->getIterator());
+        uint64_t Known;
+        memcpy(&Known, reinterpret_cast<const char *>(Address) + JN_CLASS_NUMBER, sizeof(Known));
+        Either->addIncoming(ConstantInt::get(I64, Known), Then->getParent());
+        Either->addIncoming(&Number, Else->getParent());
+        Total = Rest;
+    }
 }
 
 /** Which: 0 = the guess was right, 1 = no guess matched. */
@@ -933,13 +975,13 @@ bool Builder::applyCounts() {
 // ---------------------------------------------------------------- regions: all hot functions of a program at once
 
 /** The same function always gives the same numbering, in every module. */
-void Builder::measure(Function &F, std::vector<BasicBlock *> &Blocks, std::vector<CallBase *> &Virtual) {
+void Builder::measure(Function &F, std::vector<BasicBlock *> &Blocks, std::vector<Instruction *> &Virtual) {
     CriticalEdgeSplittingOptions Options;
     SplitAllCriticalEdges(F, Options.setMergeIdenticalEdges());
     for (BasicBlock &B : F) Blocks.push_back(&B);
     for (Instruction &I : instructions(F)) {
         auto *CB = dyn_cast<CallBase>(&I);
-        if (CB && CB->isIndirectCall() && !CB->isMustTailCall()) Virtual.push_back(CB);
+        if (CB ? CB->isIndirectCall() && !CB->isMustTailCall() : checkedClass(I) != nullptr) Virtual.push_back(&I);
     }
 }
 
@@ -983,7 +1025,7 @@ void Builder::countRegion() {
     for (Function &F : *Out) {
         if (F.isDeclaration() || keyOf(F).empty()) continue;
         std::vector<BasicBlock *> Blocks;
-        std::vector<CallBase *> Virtual;
+        std::vector<Instruction *> Virtual;
         measure(F, Blocks, Virtual);
         uint32_t Sizes[2] = {static_cast<uint32_t>(Blocks.size()), static_cast<uint32_t>(Virtual.size())};
         Layout.append(reinterpret_cast<const char *>(Sizes), sizeof(Sizes));
@@ -1012,8 +1054,8 @@ void Builder::countRegion() {
             IRBuilder<> B(Block, At);
             B.CreateStore(B.CreateAdd(B.CreateLoad(I64, Mine), B.getInt64(1)), Mine);
         }
-        for (CallBase *CB : Virtual) {
-            noteSite(*CB, Note, Slot(Next));
+        for (Instruction *I : Virtual) {
+            noteSite(*I, Note, Slot(Next));
             Next += JN_SITE_WORDS;
         }
     }
@@ -1026,7 +1068,7 @@ void Builder::countRegion() {
 // Gives a function its counts and notes which of its calls are worth a body.
 void Builder::wantCalls(Function &F, const Profile &P, uint64_t Hot, uint64_t Cold) {
     std::vector<BasicBlock *> Blocks;
-    std::vector<CallBase *> Virtual;
+    std::vector<Instruction *> Virtual;
     measure(F, Blocks, Virtual);
     auto Known = P.Functions.find(keyOf(F));
     if (Known == P.Functions.end()) return;
@@ -1048,7 +1090,21 @@ void Builder::wantCalls(Function &F, const Profile &P, uint64_t Hot, uint64_t Co
         }
     }
     for (size_t I = 0; I < Virtual.size(); I++) {
-        Site S{Virtual[I], {}, 0};
+        if (auto *Number = dyn_cast<LoadInst>(Virtual[I])) {
+            const uint64_t *Seen = C.Words.data() + Blocks.size() + I * JN_SITE_WORDS;
+            Check K{Number, {}, Seen[3 * JN_SITE_TARGETS]};
+            for (int T = 0; T < JN_SITE_CLASSES; T++) {
+                K.Total += Seen[3 * T + 2];
+                if (Seen[3 * T]) K.Classes.push_back({Seen[3 * T], Seen[3 * T + 2]});
+            }
+            llvm::stable_sort(K.Classes, [](const auto &A, const auto &B) { return A.second > B.second; });
+            if (K.Classes.size() > 2) K.Classes.resize(2);
+            uint64_t Known = 0;
+            for (auto &Class : K.Classes) Known += Class.second;
+            if (K.Total > Cold && Known * 10 >= K.Total * 8) Checks.push_back(std::move(K));
+            continue;
+        }
+        Site S{cast<CallBase>(Virtual[I]), {}, 0};
         readSite(C.Words.data() + Blocks.size() + I * JN_SITE_WORDS, S.Targets, S.Total);
         if (S.Total <= Cold) continue;
         // A guess has to pay for the comparison in front of all calls that come after it.
@@ -1087,6 +1143,7 @@ bool Builder::shapeRegion() {
         if (!importQueue()) return false;
     }
     for (Site &S : Sites) promote(*S.CB, S.Targets, S.Total);
+    for (Check &K : Checks) guessNumber(*K.Number, K.Classes, K.Total);
     return true;
 }
 
@@ -1183,6 +1240,34 @@ Constant *Builder::constantOf(Instruction &I) {
     return Host->object_word(Object, Address - Object, Size, &Word) ? constantWord(L->getType(), Word) : nullptr;
 }
 
+uint64_t addressOf(const Value *V) {
+    auto *G = dyn_cast<GlobalValue>(V->stripPointerCasts());
+    StringRef Name = G ? G->getName() : "";
+    uint64_t Address;
+    return Name.consume_front(JN_SYMBOL_ADDRESS) && !Name.getAsInteger(16, Address) ? Address : 0;
+}
+
+void Builder::settleMakers() {
+    if (!Host->make_for_class) return;
+    for (Function &F : make_early_inc_range(*Out)) {
+        if (!F.isDeclaration() || F.arg_size() != 1 || !addressOf(&F)) continue;
+        for (User *U : make_early_inc_range(F.users())) {
+            auto *CB = dyn_cast<CallBase>(U);
+            uint64_t Class = CB && CB->getCalledFunction() == &F ? addressOf(CB->getArgOperand(0)) : 0;
+            uint64_t Maker = Class ? Host->make_for_class(addressOf(&F), Class) : 0;
+            if (!Maker) continue;
+            std::string Name = JN_SYMBOL_ADDRESS + utohexstr(Maker);
+            Function *New = Out->getFunction(Name);
+            if (!New) {
+                New = Function::Create(F.getFunctionType(), F.getLinkage(), F.getAddressSpace(), Name, Out.get());
+                New->copyAttributesFrom(&F);
+                New->setDSOLocal(F.isDSOLocal());
+            }
+            CB->setCalledFunction(New);
+        }
+    }
+}
+
 // Checks of initialized classes disappear, and so does all that final static fields decide.
 void Builder::settle() {
     std::vector<Instruction *> Work;
@@ -1259,6 +1344,7 @@ void Builder::optimize() {
     OptimizationLevel Level = R.root_count && R.instrument ? OptimizationLevel::O1
         : R.opt_level >= 3 ? OptimizationLevel::O3 : OptimizationLevel::O2;
     PB.buildThinLTODefaultPipeline(Level, nullptr).run(*Out, MAM);
+    if (R.settled) settleMakers();
 }
 
 // Blocks that run less than once in this many calls lie apart from their function.

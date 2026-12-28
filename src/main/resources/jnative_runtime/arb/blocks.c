@@ -116,6 +116,15 @@ static inline void jn_cursor_note(JnCursor* k) {
     k->given = k->word;
 }
 
+/* The lines of the free cells that come after those now at hand: what was freed a round ago has left the nearer caches,
+ * and the first write to a cell would wait for it. */
+static inline void jn_cells_fetch(uintptr_t base, uint64_t cells) {
+    cells |= cells >> 1;
+    cells |= cells >> 2;
+    for (cells &= 0x1111111111111111u; cells != 0; cells &= cells - 1)
+        JN_PREFETCHW(base + ((uintptr_t)__builtin_ctzll(cells) << 4));
+}
+
 static int jn_cursor_next(JnCursor* k, uint32_t from) {
     jn_cursor_note(k);
     const uint64_t* taken = jn_blocks[k->block - 1].taken;
@@ -125,6 +134,8 @@ static int jn_cursor_next(JnCursor* k, uint32_t from) {
         k->base = jn_obj_lo + ((uintptr_t)(k->block - 1) << JN_OBJ_BLOCK_SHIFT) + (uintptr_t)i * 1024;
         *jn_cursor_word(k) = taken[i];
         k->given = k->word;
+        if (from == 0) jn_cells_fetch(k->base, taken[i]);
+        if (i + 1 < JN_WORDS) jn_cells_fetch(k->base + 1024, taken[i + 1]);
         return 1;
     }
     k->at = JN_WORDS;

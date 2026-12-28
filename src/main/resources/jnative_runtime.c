@@ -622,7 +622,7 @@ static JnObjBlock* jn_obj_blocks;
 #define JN_ROUND_KB      2048
 #endif
 #ifndef JN_ROUND_KB_MAX
-#define JN_ROUND_KB_MAX  32768
+#define JN_ROUND_KB_MAX  65536
 #endif
 
 typedef struct {
@@ -3523,7 +3523,14 @@ static int jn_rc_mark_seen(void* p) {
     }
 }
 
+static inline void* jn_weak_load_quiet(void* slot);
+
 void* __jnative_weak_load_ref(void* slot, void** hold) {
+    void* quiet = jn_weak_load_quiet(slot);
+    if (__builtin_expect(quiet != NULL, 1)) {
+        if (hold != NULL) jn_hold_assign(hold, quiet);
+        return quiet;
+    }
     jn_mutex_t* a;
     jn_mutex_t* b;
     void* value = jn_weak_lock_slot((jn_ref_t*)slot, NULL, &a, &b);
@@ -3982,6 +3989,21 @@ static JnHoldThread* jn_recon_waiting_for;
 JN_LINE(jn_mutex_t, jn_hold_list_lock, JN_MUTEX_INITIALIZER);
 #define jn_hold_list_lock (jn_hold_list_lock_line.v)
 static __thread JnHoldThread*  jn_hold_self;
+
+/* Weak references are cleared, and what they led to is freed, only in a round, and a round gets there only after each
+ * running thread has passed a safepoint. So while none is under way, a thread needs no lock to read one: what it finds
+ * stays at least until its next safepoint. The order of the two questions matters: the marking ends inside the sweep.
+ * NULL if the long way has to decide. */
+static inline __attribute__((always_inline)) void* jn_weak_load_quiet(void* slot) {
+    JnHoldThread* t = jn_hold_self;
+    if (__builtin_expect(t == NULL || __atomic_load_n(&t->state, __ATOMIC_RELAXED) != JN_TS_RUNNING
+            || __atomic_load_n(&jn_young_marking, __ATOMIC_SEQ_CST)
+            || __atomic_load_n(&jn_recon_sweeping, __ATOMIC_SEQ_CST), 0)) return NULL;
+    void* value = jn_ref_get_acq(slot);
+    if (value == NULL || !jn_obj_in_heap(value)) return NULL;
+    uint32_t w = __atomic_load_n(jn_obj_rc_word(value), __ATOMIC_ACQUIRE);
+    return !(w & (JN_RC_RETIRED | JN_RC_PRIVATE)) && (w & (JN_RC_YOUNG | JN_RC_SEEN | JN_RC_IMMORTAL)) ? value : NULL;
+}
 static __thread JnHoldChunk*   jn_hold_cur;
 static __thread void**         jn_hold_top;
 static __thread void**         jn_hold_end;
@@ -4931,8 +4953,9 @@ int epoll_wait(int ep, struct epoll_event* events, int n, int ms) {
             if (r != 0 || ((i & 15) == 0 && !jn_epoll_spare_cpu(1))) break;
             // Whoever has something to do here goes first.
             if ((i & 3) == 0) sched_yield();
-            // Mostly pauses: the other hardware thread of the core has it nearly for itself.
-            for (int k = 0; k < 32; k++) jn_spin_pause(0);
+            // Mostly pauses: the other hardware thread of the core has it nearly for itself, and each look at the
+            // sockets takes locks that the threads at work need as well.
+            for (int k = 0; k < 900; k++) jn_spin_pause(0);
         }
         __atomic_sub_fetch(&jn_epoll_pollers, 1, __ATOMIC_RELAXED);
     }
@@ -5404,10 +5427,14 @@ JN_SHORT void* jn_make_any(void* vtable, size_t size, uint32_t header) {
 _Static_assert(OBJECT_CLASS_OFFSET == 0 && OBJECT_RC_OFFSET == 4, "jn_make_* write the header");
 #define JN_MAKE(name, size, header, zero)                                      \
 JN_SLOW JN_REF_SLOW __attribute__((used)) static void* jn_make_slow_##name(void* vtable) { return jn_make_slow(vtable, size, header); } \
-JN_HAND void* jn_make_##name(void* vtable) {                                   \
-    __asm__ volatile("movq %c[info](%%rdi), %%r11\n\ttestq %%r11, %%r11\n\tje 1f\n\t"      \
-            "testl %[light], %c[flags](%%r11)\n\tje 1f\n\t"                     \
-            "movq %%fs:jn_cursor@tpoff+%c[word], %%rax\n\ttestq %%rax, %%rax\n\tje 1f\n\t" \
+JN_MAKE_BY(jn_make_##name, JN_LOOK_AT_CLASS, name, size, header, zero)         \
+JN_MAKE_BY(jn_make_light_##name, "", name, size, header, zero)
+#define JN_LOOK_AT_CLASS                                                       \
+            "movq %c[info](%%rdi), %%r11\n\ttestq %%r11, %%r11\n\tje 1f\n\t"      \
+            "testl %[light], %c[flags](%%r11)\n\tje 1f\n\t"
+#define JN_MAKE_BY(function, look, name, size, header, zero)                   \
+JN_HAND void* function(void* vtable) {                                         \
+    __asm__ volatile(look "movq %%fs:jn_cursor@tpoff+%c[word], %%rax\n\ttestq %%rax, %%rax\n\tje 1f\n\t" \
             "leaq -1(%%rax), %%r11\n\tandq %%rax, %%r11\n\t"                    \
             "movq %%r11, %%fs:jn_cursor@tpoff+%c[word]\n\t"                       \
             "rep bsfq %%rax, %%rax\n\tshlq $4, %%rax\n\t"                       \
@@ -5435,6 +5462,21 @@ JN_HAND void* jn_make_##name(void* vtable) {                                   \
 #define JN_MAKES(size, zero) JN_MAKE(size, size, JN_BORN(0), zero) JN_MAKE(cyclic_##size, size, JN_BORN(1), zero)
 JN_MAKES(16, "") JN_MAKES(32, JN_ZERO_32) JN_MAKES(48, JN_ZERO_48) JN_MAKES(64, JN_ZERO_64)
 JN_MAKES(80, JN_ZERO_80) JN_MAKES(96, JN_ZERO_96) JN_MAKES(112, JN_ZERO_112) JN_MAKES(128, JN_ZERO_128)
+
+#if JN_BY_HAND && defined(JN_JIT)
+/* Looking at the class of each new object mostly means waiting for memory. New code is built when its classes are known,
+ * and what is looked at never changes: so it does without. 0 if the class needs the long way or is not known yet. */
+static uint64_t jn_make_for_class(uint64_t function, uint64_t vtable) {
+#define JN_PAIR(size) { (void*)jn_make_##size, (void*)jn_make_light_##size }, { (void*)jn_make_cyclic_##size, (void*)jn_make_light_cyclic_##size }
+    static void* const makers[][2] = { JN_PAIR(16), JN_PAIR(32), JN_PAIR(48), JN_PAIR(64), JN_PAIR(80), JN_PAIR(96), JN_PAIR(112), JN_PAIR(128) };
+#undef JN_PAIR
+    for (size_t i = 0; i < sizeof(makers) / sizeof(makers[0]); i++) {
+        if ((uint64_t)(uintptr_t)makers[i][0] == function)
+            return jn_light(0, (JNativeVTable*)(uintptr_t)vtable) ? (uint64_t)(uintptr_t)makers[i][1] : 0;
+    }
+    return 0;
+}
+#endif
 
 // A zeroed object with its class and header, noted for the rounds.
 void* __jnative_new(size_t size, void* vtable, int32_t cyclic) {
@@ -5991,14 +6033,29 @@ JN_SLOW JN_REF_SLOW void jn_store_fresh_shared(void* slot, void* value, void* se
     jn_ref_put_rel(slot, value);
 }
 
+/* Whether the compiler sees that the object belongs to the frame of the function itself. Each round lets stores into it
+ * pass and no other thread reads it, so a plain store does. An ordered one would keep the object out of registers. */
+static inline __attribute__((always_inline)) int jn_in_own_frame(void* self) {
+    uint32_t w = *jn_obj_rc_word(self) & JN_RC_PRIVATE;
+    return __builtin_constant_p(w) && w != 0;
+}
+
 // In the code itself: so many places store that the processor would not know where their calls go.
 void __jnative_rc_store_ref(void* slot, void* value, void* self) {
+    if (self != NULL && jn_in_own_frame(self)) {
+        *(jn_ref_t*)slot = jn_encode(value);
+        return;
+    }
     if (__builtin_expect(self != NULL && jn_stores_plain(__atomic_load_n(jn_obj_rc_word(self), __ATOMIC_RELAXED)), 1))
         jn_ref_put_rel(slot, value);
     else jn_store_shared(slot, value, self);
 }
 
 void __jnative_rc_store_fresh(void* slot, void* value, void* self) {
+    if (self != NULL && jn_in_own_frame(self)) {
+        *(jn_ref_t*)slot = jn_encode(value);
+        return;
+    }
     if (__builtin_expect(self != NULL && jn_stores_plain(__atomic_load_n(jn_obj_rc_word(self), __ATOMIC_RELAXED)), 1))
         jn_ref_put_rel(slot, value);
     else if (value != NULL) jn_store_fresh_shared(slot, value, self);

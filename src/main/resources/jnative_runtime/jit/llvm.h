@@ -21,6 +21,9 @@ extern "C" {
 #define JN_FINAL_FIELD     "jn-final"
 #define JN_CLASS_READY     "___clinit_done"
 
+/* Where a class keeps the number that type checks compare. */
+#define JN_CLASS_NUMBER    32
+
 /* Finds the table of an interface in a class that has no fixed place for it. */
 #define JN_ITABLE_SEARCH   "__jnative_lookup_itable"
 
@@ -28,7 +31,8 @@ extern "C" {
 #define JN_RECORDED        "__jnative_recorded_"
 
 /* One indirect call site in the counters: {class or function, function, calls} for the first classes of the
- * receiver, then for the functions that further classes led to, and the number of all other calls. */
+ * receiver, then for the functions that further classes led to, and the number of all other calls. A type check
+ * is a site without functions. */
 #define JN_SITE_CLASSES 5
 #define JN_SITE_TARGETS (JN_SITE_CLASSES + 4)
 #define JN_SITE_WORDS   (3 * JN_SITE_TARGETS + 1)
@@ -55,6 +59,8 @@ typedef struct {
     const char* (*function_name)(uint64_t address);
     /* What size bytes at this offset of an object hold if that never changes. */
     int (*object_word)(uint64_t object, uint64_t offset, uint64_t size, uint64_t* value);
+    /* The version of a function that makes objects which does not look at this class any more, or 0. */
+    uint64_t (*make_for_class)(uint64_t function, uint64_t vtable);
 } JnLlvmHost;
 
 typedef struct {

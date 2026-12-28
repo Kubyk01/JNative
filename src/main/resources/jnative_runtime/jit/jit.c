@@ -304,9 +304,18 @@ static int jn_host_object_word(uint64_t object, uint64_t offset, uint64_t size, 
     return 1;
 }
 
+static uint64_t jn_host_make_for_class(uint64_t function, uint64_t vtable) {
+#if JN_BY_HAND
+    return jn_make_for_class(function, vtable);
+#else
+    return 0;
+#endif
+}
+
 static const JnLlvmHost jn_llvm_host = {
     jn_host_find_function, jn_host_unit, jn_host_data_address, jn_host_tls_offset,
     jn_host_has_function, jn_host_internal_function, jn_host_dispatches_to, jn_host_function_name, jn_host_object_word,
+    jn_host_make_for_class,
 };
 
 static void jn_c_function_found(const char* name, uint32_t unit) {
@@ -366,7 +375,9 @@ static int jn_site_count(uint64_t* slot, uint64_t key, uint64_t function) {
     return 1;
 }
 
-/* Called by counting versions before each virtual call. "class" is where the lookup of the function began, or
+_Static_assert(offsetof(JNativeVTable, type_id) == JN_CLASS_NUMBER, "type checks of the JIT");
+
+/* Called by counting versions before each virtual call and type check. "class" is where the lookup of the function began, or
  * NULL; classes that the program made while it ran do not count as one, their memory may get another meaning. */
 __attribute__((used, visibility("default"), preserve_most, noinline))
 void jn_jit_count_target(uint64_t* site, void* function, void* class) {
@@ -378,7 +389,7 @@ void jn_jit_count_target(uint64_t* site, void* function, void* class) {
             if (jn_site_count(&site[3 * i], from, target)) return;
         }
     }
-    for (int i = JN_SITE_CLASSES; i < JN_SITE_TARGETS; i++) if (jn_site_count(&site[3 * i], target, target)) return;
+    for (int i = JN_SITE_CLASSES; target != 0 && i < JN_SITE_TARGETS; i++) if (jn_site_count(&site[3 * i], target, target)) return;
     site[3 * JN_SITE_TARGETS]++;
 }
 
@@ -1556,9 +1567,10 @@ static void jn_region_step(void) {
             jn_jit_log(1, "the final code replaces the old one");
             jn_llvm_profile_free(jn_region.profile);
             jn_region.profile = NULL;
-            malloc_trim(0);
             jn_symbols_drop();
             jn_bitcode_drop();
+            // Learning read far more of the program than its new code needs.
+            __jnative_release_startup_memory();
             jn_region.rounds++;
             jn_region_reset(10);
             break;

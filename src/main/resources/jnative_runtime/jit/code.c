@@ -584,6 +584,8 @@ static int jn_object_relocate(JnObject* o, const Elf64_Shdr* rel, JnLoad* load) 
     uint32_t section = rel->sh_info;
     if (o->address[section] == 0) return 1;
     int in_text = (o->sections[section].sh_flags & SHF_EXECINSTR) != 0;
+    int faultmap = strcmp(o->base + o->sections[((const Elf64_Ehdr*)o->base)->e_shstrndx].sh_offset
+                          + o->sections[section].sh_name, ".llvm_faultmaps") == 0;
     const Elf64_Rela* r = (const Elf64_Rela*)(o->base + rel->sh_offset);
     for (size_t n = rel->sh_size / sizeof(*r); n > 0; n--, r++) {
         const Elf64_Sym* s = &o->symbols[ELF64_R_SYM(r->r_info)];
@@ -591,6 +593,9 @@ static int jn_object_relocate(JnObject* o, const Elf64_Shdr* rel, JnLoad* load) 
         char* where = in_text ? o->text + (at - o->text_at) : (char*)(uintptr_t)at;
         int far;
         if (!jn_object_symbol(o, s, load, &value, &far)) return 0;
+        /* A function's name means its entry in the program, but the null checks are those of this very copy. */
+        if (faultmap && s->st_shndx != SHN_UNDEF && s->st_shndx < SHN_LORESERVE)
+            value = o->address[s->st_shndx] + s->st_value;
         int64_t v = (int64_t)value + r->r_addend;
         int32_t narrow;
         switch (ELF64_R_TYPE(r->r_info)) {

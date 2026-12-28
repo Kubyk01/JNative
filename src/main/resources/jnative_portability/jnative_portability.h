@@ -281,7 +281,17 @@ typedef jn_mutex_t jn_recmutex_t;
    }
 #endif
 
+#if defined(__linux__) && defined(__x86_64__)
+   /* Monitors ask for it all the time, and here it is the thread pointer itself. */
+   static inline pthread_t jn_thread_pointer(void) {
+       pthread_t self;
+       __asm__("movq %%fs:0, %0" : "=r"(self));
+       return self;
+   }
+#  define jn_thread_self()      jn_thread_pointer()
+#else
 #  define jn_thread_self()      pthread_self()
+#endif
 #  define jn_thread_equal(a, b) pthread_equal((a), (b))
 
 /* The platform header already defines these macros on Windows. The
