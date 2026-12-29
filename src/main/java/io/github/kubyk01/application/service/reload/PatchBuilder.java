@@ -44,6 +44,10 @@ final class PatchBuilder {
         + "|jnative_caller_sensitive_symbols(_size)?|jnative_package_locations(_size)?|jnative_package_manifest_\\d+"
         + "|jnative_bitcode.*|jnative_runtime_.*|jnative_embedded_.*");
 
+    static boolean descriptive(String name) {
+        return DESCRIPTIVE.matcher(name).matches();
+    }
+
     private static final class Out {
         final int index;
         final Piece piece;

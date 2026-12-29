@@ -138,7 +138,7 @@ public final class Snapshot {
         copyTree(input, copy);
         set("input", copy.getFileName().toString());
         set("exe", exe.toAbsolutePath().toString());
-        set("build-id", windows() ? hash(exe) : ElfFile.open(exe).buildId());
+        set("build-id", application() ? hash(exe) : ElfFile.open(exe).buildId());
         set("jnative", jnativeHash());
         set("columns", String.valueOf(ids.columnCount()));
         List<String> lines = new ArrayList<>();
@@ -395,7 +395,12 @@ public final class Snapshot {
     // ------------------------------------------------------------------ files
 
     boolean windows() {
-        return get("target").equalsIgnoreCase("x86_64-pc-windows-msvc");
+        return get("target").toLowerCase(java.util.Locale.ROOT).contains("windows");
+    }
+
+    /** The patches are IR for the whole application instead of linked functions. */
+    boolean application() {
+        return settings.containsKey("application-id");
     }
 
     public static String hash(Path file) throws IOException {

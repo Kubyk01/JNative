@@ -12,17 +12,21 @@ public final class HotCode {
 
     private HotCode() {}
 
-    public static boolean windows(TargetPlatform target) {
-        return "x86_64-pc-windows-msvc".equalsIgnoreCase(target.triple())
-            && !"off".equalsIgnoreCase(System.getProperty("jnative.jit"));
+    /** The other targets: the LLVM library of the machine builds the methods of the application again. */
+    public static boolean application(TargetPlatform target) {
+        String triple = target.triple().toLowerCase(Locale.ROOT);
+        return !"off".equalsIgnoreCase(System.getProperty("jnative.jit")) && !linux(target)
+            && (triple.contains("-windows-msvc") || triple.contains("-darwin")
+                || (triple.contains("-linux") && !triple.contains("musl") && !triple.contains("android")));
     }
 
     public static boolean supports(TargetPlatform target) {
-        return windows(target) || linux(target);
+        return application(target) || linux(target);
     }
 
     public static boolean linux(TargetPlatform target) {
-        if ("off".equalsIgnoreCase(System.getProperty("jnative.jit"))) return false;
+        String jit = System.getProperty("jnative.jit");
+        if ("off".equalsIgnoreCase(jit) || "application".equalsIgnoreCase(jit)) return false;
         String triple = target.triple().toLowerCase(Locale.ROOT);
         return (triple.startsWith("x86_64-") || triple.startsWith("amd64-"))
             && triple.contains("-linux") && !triple.contains("musl") && !triple.contains("android");

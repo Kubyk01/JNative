@@ -335,7 +335,7 @@ typedef struct {
 static JNativeFreedSet jnative_freed_set  = { NULL, 0, 0 };
 static jn_mutex_t jnative_freed_lock = JN_MUTEX_INITIALIZER;
 
-static inline __attribute__((always_inline)) uintptr_t jnative_mix(uintptr_t p) {
+static inline __attribute__((always_inline)) uint64_t jnative_mix(uint64_t p) {
     p ^= p >> 33;
     p *= 0xff51afd7ed558ccdULL;
     p ^= p >> 33;
@@ -500,8 +500,12 @@ static void jn_rc_static_drop(void* p);
 #define JN_UNPOISON(p, n) ((void)0)
 #endif
 
+#if UINTPTR_MAX > 0xffffffff
 #define JN_HEAP_LIMIT       ((uintptr_t)JN_HEAP_LIMIT_GB << 30)
 #define JN_HEAP_START       ((uintptr_t)JN_HEAP_START_GB << 30)
+#else
+#define JN_HEAP_LIMIT       ((uintptr_t)3 << 30)
+#endif
 #define JN_HEAP_CHUNK       ((uintptr_t)1 << 20)
 #ifdef _WIN32
 #define JN_HEAP_COMMIT      ((uintptr_t)4 << 20)
@@ -880,13 +884,17 @@ static uint32_t jn_site_intern(const uintptr_t* pc) {
 
 __attribute__((noinline)) static void jn_site_note(void* p) {
     uintptr_t pc[JN_SITE_DEPTH] = {0};
+#ifdef JN_FRAME_PC
     uintptr_t* fp = (uintptr_t*)__builtin_frame_address(0);
     for (int i = 0; i < JN_SITE_DEPTH; i++) {
-        pc[i] = fp[1];
-        uintptr_t* next = (uintptr_t*)fp[0];
-        if (next <= fp || (uintptr_t)next - (uintptr_t)fp > ((uintptr_t)1 << 20) || ((uintptr_t)next & 7)) break;
+        pc[i] = fp[JN_FRAME_PC];
+        uintptr_t* next = (uintptr_t*)fp[JN_FRAME_UP];
+        if (next <= fp || (uintptr_t)next - (uintptr_t)fp > ((uintptr_t)1 << 20) || (uintptr_t)next % sizeof(void*)) break;
         fp = next;
     }
+#else
+    pc[0] = (uintptr_t)__builtin_return_address(0);
+#endif
     size_t cell = ((uintptr_t)p - jn_obj_lo) >> 4;
     uint32_t site = jn_site_intern(pc);
     __atomic_store_n(&jn_site_of[cell], site, __ATOMIC_RELEASE);
@@ -920,6 +928,34 @@ static inline int jn_obj_ready(void) {
     return st == 0 ? jn_obj_ready_slow() : 0;
 }
 
+/* Reserves the address range of the Java heap; returns its size, 0 on failure. */
+static size_t jn_heap_reserve(uintptr_t* at) {
+    uintptr_t image = (uintptr_t)&jn_obj_init_lock;
+#if UINTPTR_MAX > 0xffffffff
+    uintptr_t start = JN_HEAP_START;
+    if (image < JN_HEAP_LIMIT && image + ((uintptr_t)1 << 30) > start) {
+        start = (image + ((uintptr_t)2 << 30)) & ~(((uintptr_t)1 << 30) - 1);
+    }
+    for (; start + ((uintptr_t)8 << 30) <= JN_HEAP_LIMIT; start += (uintptr_t)1 << 30) {
+        if (jn_vm_reserve_at((void*)start, (size_t)(JN_HEAP_LIMIT - start)) == NULL) continue;
+        *at = start;
+        return (size_t)(JN_HEAP_LIMIT - start);
+    }
+#else
+    /* The largest free range, with room for the program and for malloc below it. */
+    const uintptr_t step = (uintptr_t)128 << 20;
+    uintptr_t first = (image + 2 * step) & ~(step - 1);
+    for (size_t size = (size_t)12 * step; size >= step; size -= step) {
+        for (uintptr_t start = first; start + size <= JN_HEAP_LIMIT; start += step) {
+            if (jn_vm_reserve_at((void*)start, size) == NULL) continue;
+            *at = start;
+            return size;
+        }
+    }
+#endif
+    return 0;
+}
+
 JN_SLOW __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
     int st = __atomic_load_n(&jn_obj_state, __ATOMIC_ACQUIRE);
     if (st != 0) return st == 1;
@@ -927,14 +963,9 @@ JN_SLOW __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
     st = jn_obj_state;
     if (st == 0) {
         st = 2;
-        uintptr_t image = (uintptr_t)&jn_obj_init_lock;
-        uintptr_t start = JN_HEAP_START;
-        if (image < JN_HEAP_LIMIT && image + ((uintptr_t)1 << 30) > start) {
-            start = (image + ((uintptr_t)2 << 30)) & ~(((uintptr_t)1 << 30) - 1);
-        }
-        for (; start + ((uintptr_t)8 << 30) <= JN_HEAP_LIMIT; start += (uintptr_t)1 << 30) {
-            size_t size = (size_t)(JN_HEAP_LIMIT - start);
-            if (jn_vm_reserve_at((void*)start, size) == NULL) continue;
+        uintptr_t start = 0;
+        size_t size = jn_heap_reserve(&start);
+        while (size != 0) {
             size_t chunks = size / JN_HEAP_CHUNK;
             jn_chunk_cls = (uint8_t*)calloc(chunks, 1);
             if (jn_chunk_cls == NULL) break;
@@ -969,7 +1000,8 @@ JN_SLOW __attribute__((noinline, cold)) int jn_obj_ready_slow(void) {
             jn_pages_start();
             break;
         }
-        if (st != 1) fprintf(stderr, "jnative: could not reserve the Java heap below %d GB; objects fall back to malloc\n", JN_HEAP_LIMIT_GB);
+        if (st != 1) fprintf(stderr, "jnative: could not reserve the Java heap below %d GB; objects fall back to malloc\n",
+                             (int)(JN_HEAP_LIMIT >> 30));
         if (st == 1 && jn_birth_pages == NULL) jn_count_lo = jn_obj_lo;
         if (st == 1) jn_large_moved(jn_large_lo);
         __atomic_store_n(&jn_obj_state, st, __ATOMIC_RELEASE);
@@ -1879,7 +1911,13 @@ JN_SHORT void* jn_new_any(size_t size) {
     return jn_new_slow(size);
 }
 
-void* __jnative_obj_alloc(size_t size) {
+#if UINTPTR_MAX <= 0xffffffff
+void* __jnative_calloc(uint64_t n, uint64_t size) {
+    return calloc((size_t)n, (size_t)size);
+}
+#endif
+
+void* __jnative_obj_alloc(uint64_t size) {
     return jn_new_any(size);
 }
 
@@ -2366,7 +2404,7 @@ static JnArena* jn_arena_chunk(void) {
 
 static void jn_frame_arena_mark(void);
 
-void* __jnative_stack_alloc(size_t size) {
+void* __jnative_stack_alloc(uint64_t size) {
     size = (size + 15) & ~(size_t)15;
     if (size == 0) size = 16;
     if (size > JN_HEAP_CHUNK) {
@@ -3001,8 +3039,14 @@ static inline void jn_spin_pause(unsigned attempt) {
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
         return;
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm__)
         __asm__ volatile("yield");
+        return;
+#elif defined(__riscv)
+        __asm__ volatile(".insn i 0x0F, 0, x0, x0, 0x010");
+        return;
+#elif defined(__powerpc64__)
+        __asm__ volatile("or 1, 1, 1\n\tor 2, 2, 2");
         return;
 #endif
     }
@@ -3858,6 +3902,7 @@ typedef struct {
 } JnHoldFrame;
 
 #define JN_SAVED_REGS  64
+#define JN_CALLEE_REGS 18  /* the most that a processor has: jn_save_regs */
 #define JN_TS_RUNNING  0
 #define JN_TS_NATIVE   1
 #define JN_TS_SCANNING 2
@@ -4064,9 +4109,13 @@ static inline void jn_scan_word(JnHoldThread* t, uintptr_t word) {
     }
     uintptr_t cell = jn_cell_of(word);
     if (cell) jn_snap_push(t, (void*)cell);
+#if UINTPTR_MAX <= 0xffffffff
+    if (word < (uintptr_t)1 << (32 - JN_REF_SHIFT) && (cell = jn_cell_of(word << JN_REF_SHIFT))) jn_snap_push(t, (void*)cell);
+#else
     // Two spilled 32-bit values can look like one pointer, so the halves always count too.
     if ((cell = jn_cell_of((word & 0xffffffffu) << JN_REF_SHIFT))) jn_snap_push(t, (void*)cell);
     if ((cell = jn_cell_of((word >> 32) << JN_REF_SHIFT))) jn_snap_push(t, (void*)cell);
+#endif
 }
 
 #if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
@@ -4121,6 +4170,23 @@ static inline __attribute__((always_inline)) void jn_save_regs(uintptr_t* r) {
 #elif defined(__aarch64__)
     __asm__ volatile("stp x19, x20, [%0]\n\tstp x21, x22, [%0, #16]\n\tstp x23, x24, [%0, #32]\n\t"
                      "stp x25, x26, [%0, #48]\n\tstp x27, x28, [%0, #64]" : : "r"(r) : "memory");
+#elif defined(__riscv) && __riscv_xlen == 64
+    __asm__ volatile("sd s0, 0(%0)\n\tsd s1, 8(%0)\n\tsd s2, 16(%0)\n\tsd s3, 24(%0)\n\t"
+                     "sd s4, 32(%0)\n\tsd s5, 40(%0)\n\tsd s6, 48(%0)\n\tsd s7, 56(%0)\n\t"
+                     "sd s8, 64(%0)\n\tsd s9, 72(%0)\n\tsd s10, 80(%0)\n\tsd s11, 88(%0)" : : "r"(r) : "memory");
+#elif defined(__powerpc64__)
+    __asm__ volatile("std 14, 0(%0)\n\tstd 15, 8(%0)\n\tstd 16, 16(%0)\n\tstd 17, 24(%0)\n\t"
+                     "std 18, 32(%0)\n\tstd 19, 40(%0)\n\tstd 20, 48(%0)\n\tstd 21, 56(%0)\n\t"
+                     "std 22, 64(%0)\n\tstd 23, 72(%0)\n\tstd 24, 80(%0)\n\tstd 25, 88(%0)\n\t"
+                     "std 26, 96(%0)\n\tstd 27, 104(%0)\n\tstd 28, 112(%0)\n\tstd 29, 120(%0)\n\t"
+                     "std 30, 128(%0)\n\tstd 31, 136(%0)" : : "b"(r) : "memory");
+#elif defined(__s390x__)
+    __asm__ volatile("stmg %%r6, %%r15, 0(%0)" : : "a"(r) : "memory");
+#elif defined(__i386__)
+    __asm__ volatile("movl %%ebx, 0(%0)\n\tmovl %%esi, 4(%0)\n\tmovl %%edi, 8(%0)\n\tmovl %%ebp, 12(%0)"
+                     : : "r"(r) : "memory");
+#elif defined(__arm__)
+    __asm__ volatile("stm %0, {r4-r11}" : : "r"(r) : "memory");
 #else
 #error "register roots are not implemented for this architecture"
 #endif
@@ -4130,6 +4196,14 @@ static inline __attribute__((always_inline)) uintptr_t jn_stack_pointer(void) {
     uintptr_t sp;
 #if defined(__x86_64__)
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+#elif defined(__i386__)
+    __asm__ volatile("movl %%esp, %0" : "=r"(sp));
+#elif defined(__riscv)
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
+#elif defined(__powerpc64__)
+    __asm__ volatile("mr %0, 1" : "=r"(sp));
+#elif defined(__s390x__)
+    __asm__ volatile("lgr %0, %%r15" : "=r"(sp));
 #else
     __asm__ volatile("mov %0, sp" : "=r"(sp));
 #endif
@@ -4841,9 +4915,14 @@ __attribute__((noinline)) void* __jnative_block_begin(void) {
     jn_save_regs(t->regs);
     uintptr_t from = jn_stack_pointer();
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+#if defined(__x86_64__) || defined(__i386__)
     size_t words = (frame - from) / sizeof(uintptr_t);
-    if (words > JN_SAVED_REGS - 10) abort();
-    for (size_t i = 0; i < words; i++) t->regs[10 + i] = ((volatile uintptr_t*)from)[i];
+    if (words > JN_SAVED_REGS - JN_CALLEE_REGS) abort();
+#else
+    // The registers of the callers are saved above the frame address, up to the start of this frame.
+    size_t words = JN_SAVED_REGS - JN_CALLEE_REGS;
+#endif
+    for (size_t i = 0; i < words; i++) t->regs[JN_CALLEE_REGS + i] = ((volatile uintptr_t*)from)[i];
     t->stack_from = frame;
     jn_enter_native(t);
     return t;
@@ -5479,7 +5558,7 @@ static uint64_t jn_make_for_class(uint64_t function, uint64_t vtable) {
 #endif
 
 // A zeroed object with its class and header, noted for the rounds.
-void* __jnative_new(size_t size, void* vtable, int32_t cyclic) {
+void* __jnative_new(uint64_t size, void* vtable, int32_t cyclic) {
     if (__builtin_constant_p(size) && __builtin_constant_p(cyclic)) {
         switch ((size + 15) >> 4) {
 #define JN_CASE(n, size) case n: return cyclic ? jn_make_cyclic_##size(vtable) : jn_make_##size(vtable);
@@ -6161,7 +6240,7 @@ void __jnative_rc_cyclic(void* p) {
     if (word != NULL) __atomic_or_fetch(word, JN_RC_CYCLIC, __ATOMIC_SEQ_CST);
 }
 
-void* __jnative_stateless_lambda(void* vt, size_t size) {
+void* __jnative_stateless_lambda(void* vt, uint64_t size) {
     JnRcInfo* info = jn_rc_info(vt);
     // Only a class-specific record can own a singleton.
     void* cached = info->offset < 0 ? NULL : __atomic_load_n(&info->stateless_lambda, __ATOMIC_ACQUIRE);
@@ -6738,12 +6817,48 @@ static void jn_catch_restore(void** top, int depth) {
     __atomic_store_n(&jn_quiet, 0, __ATOMIC_RELAXED);
 }
 
+#ifdef JN_OWN_SETJMP
+#if defined(__aarch64__)
+__attribute__((naked)) int __jnative_setjmp(void* buf) {
+    __asm__("stp x19, x20, [x0]\n\tstp x21, x22, [x0, #16]\n\tstp x23, x24, [x0, #32]\n\t"
+            "stp x25, x26, [x0, #48]\n\tstp x27, x28, [x0, #64]\n\tstp x29, x30, [x0, #80]\n\t"
+            "stp d8, d9, [x0, #96]\n\tstp d10, d11, [x0, #112]\n\tstp d12, d13, [x0, #128]\n\t"
+            "stp d14, d15, [x0, #144]\n\tmov x1, sp\n\tstr x1, [x0, #160]\n\tmov w0, #0\n\tret");
+}
+__attribute__((naked)) void __jnative_longjmp(void* buf, int value) {
+    __asm__("ldp x19, x20, [x0]\n\tldp x21, x22, [x0, #16]\n\tldp x23, x24, [x0, #32]\n\t"
+            "ldp x25, x26, [x0, #48]\n\tldp x27, x28, [x0, #64]\n\tldp x29, x30, [x0, #80]\n\t"
+            "ldp d8, d9, [x0, #96]\n\tldp d10, d11, [x0, #112]\n\tldp d12, d13, [x0, #128]\n\t"
+            "ldp d14, d15, [x0, #144]\n\tldr x2, [x0, #160]\n\tmov sp, x2\n\tmov w0, w1\n\tret");
+}
+#elif defined(__i386__)
+__attribute__((naked)) int __jnative_setjmp(void* buf) {
+    __asm__("movl 4(%esp), %eax\n\tmovl %ebx, (%eax)\n\tmovl %esi, 4(%eax)\n\tmovl %edi, 8(%eax)\n\t"
+            "movl %ebp, 12(%eax)\n\tleal 4(%esp), %ecx\n\tmovl %ecx, 16(%eax)\n\tmovl (%esp), %ecx\n\t"
+            "movl %ecx, 20(%eax)\n\txorl %eax, %eax\n\tretl");
+}
+__attribute__((naked)) void __jnative_longjmp(void* buf, int value) {
+    __asm__("movl 4(%esp), %edx\n\tmovl 8(%esp), %eax\n\tmovl (%edx), %ebx\n\tmovl 4(%edx), %esi\n\t"
+            "movl 8(%edx), %edi\n\tmovl 12(%edx), %ebp\n\tmovl 16(%edx), %esp\n\tjmpl *20(%edx)");
+}
+#else
+__attribute__((naked)) int __jnative_setjmp(void* buf) {
+    __asm__("stmia r0!, {r4-r11}\n\tmov r1, sp\n\tstmia r0!, {r1, lr}\n\tvstmia r0, {d8-d15}\n\t"
+            "mov r0, #0\n\tbx lr");
+}
+__attribute__((naked)) void __jnative_longjmp(void* buf, int value) {
+    __asm__("mov r2, r0\n\tmov r0, r1\n\tldmia r2!, {r4-r11}\n\tldmia r2!, {r1, lr}\n\t"
+            "vldmia r2, {d8-d15}\n\tmov sp, r1\n\tbx lr");
+}
+#endif
+#endif
+
 static JN_NORETURN void jn_catch_longjmp(void* buf) {
     CatchContext* ctx = current_catch_ctx();
     mark_abandoned_clinits(ctx->clinit);
     jn_husks_cut(buf);
     jn_catch_restore(ctx->rc_top, ctx->rc_depth);
-#ifdef _WIN64
+#if defined(_WIN64) && !defined(JN_OWN_SETJMP)
     ((_JUMP_BUFFER*)buf)->Frame = 0;
 #endif
     longjmp(*(jmp_buf*)buf, 1);
@@ -6787,7 +6902,7 @@ void* __jnative_try_landed(JnTryMark* m) {
     return current_exception;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__arm__)
 static void jn_raise(void) {
     CatchContext* ctx = current_catch_ctx();
     if (ctx) jn_catch_longjmp(ctx->jmp_buf_ptr);
@@ -7024,7 +7139,7 @@ typedef struct {
 static PageIndexEntry* page_index      = NULL;
 static size_t          page_index_size = 0;
 
-static uintptr_t hash_page_number(uintptr_t p) {
+static uint64_t hash_page_number(uint64_t p) {
     return (p * 0x9E3779B97F4A7C15ULL);
 }
 
@@ -7069,6 +7184,12 @@ static void build_function_index(void) {
     if ((uintptr_t)&jnative_function_index_size == 0) return;
     if ((uintptr_t)&jnative_function_index      == 0) return;
     int64_t n = jnative_function_index_size;
+#if defined(__powerpc64__) && _CALL_ELF != 2
+    /* This ABI points to a descriptor of each function; its first word is the code. */
+    for (int64_t i = 0; i < n; i++) {
+        if (jnative_function_index[i].address != NULL) jnative_function_index[i].address = *(void**)jnative_function_index[i].address;
+    }
+#endif
     if (n <= 0 || n > UINT32_MAX || (uint64_t)n > SIZE_MAX / sizeof(FunctionIndexSortedEntry)) return;
     FunctionIndexSortedEntry* arr = malloc((size_t)n * sizeof(*arr));
     if (arr == NULL) return;
@@ -7134,7 +7255,10 @@ static const FunctionIndexSortedEntry* function_index_lookup(uintptr_t pc) {
 #endif
 
 static uintptr_t function_start(uintptr_t pc) {
-#if defined(_WIN32)
+#if defined(_M_IX86)
+    (void)pc; /* no function tables there */
+    return 0;
+#elif defined(_WIN32)
     DWORD64 base = 0;
     PRUNTIME_FUNCTION f = RtlLookupFunctionEntry((DWORD64)pc - 1, &base, NULL);
     return f ? (uintptr_t)(base + f->BeginAddress) : 0;
@@ -7222,10 +7346,27 @@ uint64_t __jnative_image_offset(uintptr_t p) {
         ? p - jnative_static_low + 1 : 0;
 }
 
+/* Set by jit/application.c: the start of the method in the image whose newer code contains pc,
+ * 1 for a helper in that code, 0 for any other address. */
+uintptr_t (*__jnative_moved_code)(uintptr_t pc);
+
+static uintptr_t jn_moved_code(uintptr_t pc) {
+    uintptr_t (*moved)(uintptr_t) = __atomic_load_n(&__jnative_moved_code, __ATOMIC_ACQUIRE);
+    return moved != NULL ? moved(pc) : 0;
+}
+
+/* The code of the program: it keeps frame pointers. */
+int __jnative_is_generated(uintptr_t pc) {
+    return __jnative_image_offset(pc) != 0 || jn_moved_code(pc) != 0;
+}
+
 int64_t __jnative_function_row(uintptr_t pc) {
     static uint64_t cache[4096];
     if (jnative_static_low == 0) return function_row_lookup(pc);
-    if (pc < jnative_static_low || pc >= jnative_static_high) return -1;
+    if (pc < jnative_static_low || pc >= jnative_static_high) {
+        pc = jn_moved_code(pc);
+        if (pc <= 1) return -1;
+    }
     uint64_t offset = pc - jnative_static_low;
     if (offset >> 32) return function_row_lookup(pc);
     uint64_t* slot = &cache[(offset * 0x9E3779B97F4A7C15ull) >> 52];
@@ -7608,6 +7749,16 @@ static void __jnative_unwind_from_context(void* context) {
     jn_get_context_regs(context, &rip, &rsp, &rbp);
     __jnative_print_frame_win(rip, 0);
 
+#ifdef _M_IX86
+    /* Frame pointers instead of function tables. */
+    NT_TIB* stack = (NT_TIB*)NtCurrentTeb();
+    uintptr_t* frame = (uintptr_t*)(uintptr_t)rbp;
+    for (int depth = 1; depth < 128 && (void*)frame >= stack->StackLimit && (void*)(frame + 1) < stack->StackBase; depth++) {
+        __jnative_print_frame_win(frame[1], depth);
+        if (frame[0] <= (uintptr_t)frame) break;
+        frame = (uintptr_t*)frame[0];
+    }
+#else
     CONTEXT local = *ctx;
     for (int depth = 1; depth < 128; depth++) {
         if (jnative_dbghelp.SymGetModuleBase64 == NULL) break;
@@ -7628,6 +7779,7 @@ static void __jnative_unwind_from_context(void* context) {
         if (rip == 0) break;
         __jnative_print_frame_win(rip, depth);
     }
+#endif
 }
 
 #endif /* _WIN32 */
@@ -7868,9 +8020,9 @@ static void __jnative_fatal_signal_handler(int sig, siginfo_t* info, void* ucont
         const char* msg = "\n[jnative] fatal: crashed while reporting a crash\n";
         (void)!write(2, msg, strlen(msg));
         jn_fatal_hex("nested address: ", info ? (uintptr_t)info->si_addr : 0);
-#if defined(__x86_64__) && defined(__linux__)
-        if (ucontext) jn_fatal_hex("nested RIP    : ", (uintptr_t)((ucontext_t*)ucontext)->uc_mcontext.gregs[REG_RIP]);
-#endif
+        uint64_t pc = 0, sp = 0, fp = 0;
+        jn_get_context_regs(ucontext, &pc, &sp, &fp);
+        if (pc) jn_fatal_hex("nested PC     : ", (uintptr_t)pc);
         _exit(128 + sig);
     }
     jn_fatal_self = 1;
@@ -7899,17 +8051,13 @@ static void __jnative_fatal_signal_handler(int sig, siginfo_t* info, void* ucont
         "\n=== JNative fatal error ===\nSignal  : %s (SIG%d)\nAddress : %p   (%s)\n",
         sig_desc, sig, info ? info->si_addr : NULL, fault_kind);
     if (n > 0) (void)!write(2, line, (size_t)n);
-#if defined(__x86_64__)
-    if (ucontext) {
-        ucontext_t* uc = (ucontext_t*)ucontext;
-        n = snprintf(line, sizeof(line),
-            "RIP     : 0x%016lx\nRSP     : 0x%016lx\nRBP     : 0x%016lx\n",
-            (unsigned long)uc->uc_mcontext.gregs[REG_RIP],
-            (unsigned long)uc->uc_mcontext.gregs[REG_RSP],
-            (unsigned long)uc->uc_mcontext.gregs[REG_RBP]);
+    uint64_t pc = 0, sp = 0, fp = 0;
+    jn_get_context_regs(ucontext, &pc, &sp, &fp);
+    if (pc) {
+        n = snprintf(line, sizeof(line), "PC      : 0x%016llx\nSP      : 0x%016llx\nFP      : 0x%016llx\n",
+            (unsigned long long)pc, (unsigned long long)sp, (unsigned long long)fp);
         if (n > 0) (void)!write(2, line, (size_t)n);
     }
-#endif
     if (current_exception) {
         n = snprintf(line, sizeof(line),
             "Thrown  : exception %p was being propagated\n", current_exception);
@@ -7968,9 +8116,11 @@ static void jnative_tune_malloc(void) {
 #include "jnative_runtime/jit/reload.c"
 #endif
 #if !defined(JN_JIT) && defined(__linux__)
+/* The JIT of the other targets, if the program has it. */
+extern void** jn_app_targets __attribute__((weak));
 static void jn_jit_start(void) {
     const char* mode = getenv("JN_JIT");
-    if (mode != NULL && mode[0] != '\0' && strcasecmp(mode, "off") != 0)
+    if (mode != NULL && mode[0] != '\0' && strcasecmp(mode, "off") != 0 && &jn_app_targets == NULL)
         fprintf(stderr, "[jnative] JN_JIT has no effect: this program was built without the JIT\n");
 }
 #endif
@@ -8462,7 +8612,7 @@ static JNativeMirrorSetEntry* jnative_mirror_set[JNATIVE_MIRROR_SET_BUCKETS];
 static jn_once_t         jnative_mirror_set_once = JN_ONCE_INIT;
 
 static uintptr_t jnative_hash_pointer(const void* p) {
-    uintptr_t h = (uintptr_t)p;
+    uint64_t h = (uintptr_t)p;
     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
     h ^= h >> 33;
@@ -8883,10 +9033,7 @@ static void* jn_make_string(const char* bytes, int32_t len, uint16_t* units, int
     } else if (coder == 0) {
         for (int32_t j = 0; j < nunits; j++) payload[j] = (uint8_t)units[j];
     } else {
-        for (int32_t j = 0; j < nunits; j++) {
-            payload[j * 2]     = (uint8_t)(units[j] & 0xFF);
-            payload[j * 2 + 1] = (uint8_t)(units[j] >> 8);
-        }
+        memcpy(payload, units, (size_t)nunits * 2);
     }
     free(units);
     payload[blen] = 0;
@@ -9185,8 +9332,8 @@ static int jn_literal_compare(void* a, void* b) {
     const uint8_t* ap = av ? (const uint8_t*)av + JAVA_ARR_HDR : NULL;
     const uint8_t* bp = bv ? (const uint8_t*)bv + JAVA_ARR_HDR : NULL;
     for (int32_t i = 0; i < an && i < bn; i++) {
-        int x = ac ? ap[2*i] | (ap[2*i+1] << 8) : ap[i];
-        int y = bc ? bp[2*i] | (bp[2*i+1] << 8) : bp[i];
+        int x = ac ? ((const uint16_t*)ap)[i] : ap[i];
+        int y = bc ? ((const uint16_t*)bp)[i] : bp[i];
         if (x != y) return x - y;
     }
     return an - bn;
@@ -9481,7 +9628,7 @@ static JNativeDestructCacheEntry*
 static jn_mutex_t jnative_destruct_lock = JN_MUTEX_INITIALIZER;
 
 static uintptr_t jnative_destruct_hash(const void* p) {
-    uintptr_t h = (uintptr_t)p;
+    uint64_t h = (uintptr_t)p;
     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
     h ^= h >> 33;

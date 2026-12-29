@@ -253,8 +253,38 @@ void jn_dl_info_free(jn_dl_info* info) {
 
 int jn_backtrace(void** buffer, int size) {
     if (size <= 0) return 0;
-    USHORT n = RtlCaptureStackBackTrace(0, (ULONG)size, buffer, NULL);
-    return (int)n;
+#if defined(_M_X64) || defined(_M_ARM64)
+    /* RtlCaptureStackBackTrace stops at code that was added at run time. */
+    CONTEXT context;
+    RtlCaptureContext(&context);
+    int n = 0;
+    while (n < size) {
+#ifdef _M_X64
+        DWORD64 pc = context.Rip;
+#else
+        DWORD64 pc = context.Pc;
+#endif
+        if (pc == 0) break;
+        buffer[n++] = (void*)(uintptr_t)pc;
+        DWORD64 base = 0, frame = 0;
+        void* handler = NULL;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &base, NULL);
+        if (function == NULL) break;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, function, &context, &handler, &frame, NULL);
+    }
+    return n;
+#else
+    /* Everything here keeps frame pointers: the caller's one at 0, the return address at 1. */
+    NT_TIB* stack = (NT_TIB*)NtCurrentTeb();
+    int n = 0;
+    for (void** frame = __builtin_frame_address(0);
+         n < size && (uintptr_t)frame % sizeof(void*) == 0 && (void*)(frame + 1) < stack->StackBase && frame[1] != NULL;) {
+        buffer[n++] = frame[1];
+        if (frame[0] <= (void*)frame) break;
+        frame = frame[0];
+    }
+    return n;
+#endif
 }
 
 /* ==================================================================
@@ -355,6 +385,10 @@ void jn_get_context_regs(void* ucontext, uint64_t* rip, uint64_t* rsp, uint64_t*
     *rip = (uint64_t)ctx->Pc;
     *rsp = (uint64_t)ctx->Sp;
     *rbp = (uint64_t)ctx->Fp;
+#elif defined(_M_IX86)
+    *rip = ctx->Eip;
+    *rsp = ctx->Esp;
+    *rbp = ctx->Ebp;
 #endif
 }
 

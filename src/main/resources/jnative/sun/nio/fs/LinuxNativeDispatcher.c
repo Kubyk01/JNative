@@ -7,7 +7,7 @@
 
 #if defined(_WIN32)
 #  include <windows.h>
-#else
+#elif defined(__linux__)
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <sys/sendfile.h>
@@ -59,7 +59,7 @@ int32_t __jnative_fn_sun_nio_fs_LinuxNativeDispatcher_directCopy0__IIJ_I(
     return (int32_t)total;
 }
 
-#else  /* POSIX */
+#elif defined(__linux__)
 
 int32_t __jnative_fn_sun_nio_fs_LinuxNativeDispatcher_posix_fadvise__IJJI_I(
         int32_t fd, int64_t offset, int64_t len, int32_t advice)

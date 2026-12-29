@@ -12,7 +12,9 @@
 #  include <fcntl.h>
 #  include <sys/types.h>
 #  include <sys/stat.h>
-#  include <sys/sendfile.h>
+#  if defined(__linux__)
+#    include <sys/sendfile.h>
+#  endif
 #  include <sys/uio.h>
 #  include <errno.h>
 #  include <string.h>
@@ -789,12 +791,14 @@ int64_t __jnative_fn_sun_nio_ch_FileDispatcherImpl_transferTo0__Ljava_io_FileDes
         }
     }
 
+#if defined(__linux__)
     off_t off = (off_t)position;
     ssize_t sn = sendfile(dst, src, &off, (size_t)count);
     if (sn >= 0) return (int64_t)sn;
     if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) {
         fdi_throw_io("sendfile failed");
     }
+#endif
 
     char buf[65536];
     int64_t total = 0;

@@ -31,6 +31,22 @@
 #  include <sys/xattr.h>      /* getxattr, setxattr, listxattr, removexattr
                               * and the f* / l* variants */
 #  include <sys/sendfile.h>   /* sendfile */
+#elif defined(__APPLE__)
+/* The same calls, with an offset for resource forks and options. */
+#  include <sys/xattr.h>
+#  define fgetxattr(fd, n, v, l)       fgetxattr(fd, n, v, l, 0, 0)
+#  define lgetxattr(p, n, v, l)        (getxattr)(p, n, v, l, 0, XATTR_NOFOLLOW)
+#  define getxattr(p, n, v, l)         getxattr(p, n, v, l, 0, 0)
+#  define fsetxattr(fd, n, v, l, f)    fsetxattr(fd, n, v, l, 0, f)
+#  define lsetxattr(p, n, v, l, f)     (setxattr)(p, n, v, l, 0, (f) | XATTR_NOFOLLOW)
+#  define setxattr(p, n, v, l, f)      setxattr(p, n, v, l, 0, f)
+#  define fremovexattr(fd, n)          fremovexattr(fd, n, 0)
+#  define lremovexattr(p, n)           (removexattr)(p, n, XATTR_NOFOLLOW)
+#  define removexattr(p, n)            removexattr(p, n, 0)
+#  define flistxattr(fd, v, l)         flistxattr(fd, v, l, 0)
+#  define llistxattr(p, v, l)          (listxattr)(p, v, l, XATTR_NOFOLLOW)
+#  define listxattr(p, v, l)           listxattr(p, v, l, 0)
+#  define fdatasync(fd)                fsync(fd)
 #endif
 
 #include "jnative_runtime.h"
@@ -196,6 +212,10 @@ static void throw_unix_exception(int linux_errno) {
         __jnative_throw_exception_ctx(typed, "UnixNativeDispatcher");
     }
     __jnative_throw_io_ctx(buf, "UnixNativeDispatcher");
+}
+
+void jn_throw_unix_exception(int error) {
+    throw_unix_exception(error);
 }
 
 /* POSIX errno path (also correct on MinGW, where CRT calls populate

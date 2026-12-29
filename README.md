@@ -54,9 +54,22 @@ The target is selected with `--target` and/or `--data-layout`, or auto-detected 
 | s390x | `s390x-ibm-linux-gnu` |
 | ARMv7 | `armv7-unknown-linux-gnueabihf` |
 
-These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout. JIT and hot reload currently target x86-64 glibc Linux and `x86_64-pc-windows-msvc` only.
+These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout.
 
-The current runtime requires 64-bit pointers. The 32-bit i686 and ARMv7 targets fail the `ReflectionClass` layout check because the type occupies 160 bytes and generated code expects 192.
+JIT and hot reload work on every glibc Linux, MSVC Windows and macOS target in the table. x86-64 glibc Linux optimizes groups of methods from the whole program. The other targets optimize the methods of the application with the LLVM library of the machine that runs the program.
+
+| Target | Needs |
+| --- | --- |
+| Linux | LLVM 19 or newer as `libLLVM` at run time, except on x86-64, where the program contains it |
+| Windows x64 and ARM64 | `%ProgramFiles%\LLVM\bin\LLVM-C.dll` at run time |
+| Windows i686 | a 32-bit LLVM library, named by `JN_LLVM_LIBRARY`; the official installation has none |
+| macOS | an SDK in `JNATIVE_SYSROOT` when you build on another system; Homebrew's `llvm` at run time |
+| POWER and s390x | a Clang with these backends, which the official Windows installation lacks |
+| Big-endian POWER | GNU ld for `powerpc64-linux-gnu`; LLD does not support this ABI, so there is no LTO |
+
+A program without a usable LLVM library keeps its ahead-of-time code. Set `JN_LLVM_LIBRARY` to choose another library.
+
+The Java heap is limited to 32 GB, on 32-bit targets to what the address space holds.
 
 ## Usage
 
@@ -184,13 +197,27 @@ On Windows x64, keep `_ref_fixups.s` alongside the LLVM units when linking manua
 
 ### Runtime optimization and hot reload
 
-On x86-64 Linux with glibc, builds that include the LLVM JIT optimize frequently used methods in the background by default. No recorded profile is required. Allow time under load for compilation before comparing steady-state performance. Use `JN_JIT_LOG=1` to see when optimized code is installed, `JN_JIT=off` to disable runtime compilation, or `JN_JIT=cache-only` to load only previously compiled code from `JN_JIT_CACHE`.
+Builds with ThinLTO optimize frequently used methods in the background by default. No recorded profile is required. Allow time under load for compilation before comparing steady-state performance. Use `JN_JIT_LOG=1` to see when optimized code is installed and `JN_JIT=off` to disable runtime compilation. Pass `-Djnative.jit=off` before `-jar` at build time to omit the JIT and hot reload.
 
-Hot reload stays opt-in. Build with ThinLTO and `--snapshot`, then start the executable with `JN_RELOAD=on`. The JIT can stay enabled during reload.
+Hot reload stays opt-in. Build with `--snapshot`, then start the executable with `JN_RELOAD=on`. The JIT can stay enabled during reload.
 
-#### Windows x64 (MSVC)
+```sh
+java -jar jnative.jar analyze app.jar --target aarch64-unknown-linux-gnu -flto=thin --snapshot --output app
+JN_RELOAD=on JN_JIT_LOG=1 ./app
+java -jar jnative.jar reload --snapshot app --class classes/example/Service.class
+```
 
-Use the native Windows LLVM installation with Clang, LLD and `%ProgramFiles%\LLVM\bin\LLVM-C.dll` (tested with LLVM 23). ThinLTO builds embed the application's LLVM IR. Once an application method reaches 10,000 calls, a background worker optimizes the application unit at O3. The executable keeps using its ahead-of-time code if the DLL is unavailable. Set `JN_JIT=off` to disable automatic compilation or pass `-Djnative.jit=off` before `-jar` at build time to omit both features.
+Use the same JNative JAR for both commands. A reload can change method bodies, with new texts and calls to library methods that the program did not use before, and can add private and static methods. It refuses changes to fields, superclasses, annotations, lambdas and static initializers. Active calls finish in their previous version. A program that was restarted takes the newest patch as well.
+
+The CLI checks the executable against its snapshot and sends the update over a local channel that only the same user can open: a named pipe on Windows, otherwise a Unix socket (`JN_RELOAD_SOCKET` sets its path). Run one reload-enabled instance per snapshot. Only enable reload for trusted development builds. To update a program on another machine, write the patch to a file with `--output`.
+
+#### x86-64 Linux
+
+The program contains LLVM and needs no library. `JN_JIT=cache-only` loads only previously compiled code from `JN_JIT_CACHE`. `reload --verify` compares the patched program with a full build. Both exist only here.
+
+#### All other targets
+
+Once an application method reaches 10,000 calls, a background worker optimizes all methods of the application at O3. Library methods keep their ahead-of-time code. With `--reachability-enable`, reflection cannot call a library method that only the changed code uses.
 
 In PowerShell, build and run the original application.
 
@@ -201,15 +228,11 @@ $env:JN_JIT_LOG = "1"
 .\app.exe
 ```
 
-In another terminal under the same Windows account, send a recompiled class using the same JNative JAR.
+In another terminal under the same Windows account, send a recompiled class.
 
 ```powershell
 java -jar jnative.jar reload --snapshot app.exe --class .\classes\example\Service.class
 ```
-
-The CLI checks the executable against its snapshot and sends the update over a local, owner-only named pipe. Run one reload-enabled instance per snapshot. Only enable reload for trusted development builds. A successful update switches future calls through the application's entry points. Active calls can finish in their previous version.
-
-Windows reload supports method-body edits in the application. Changes to the compiled method set, object layouts or required runtime symbols can require a rebuild. The worker keeps old code alive for active calls and permits 32 installations per process, including the automatic JIT. Restart the executable at that limit. The Linux JIT cache and `reload --verify` are unavailable on Windows.
 
 ### Profile-guided optimization
 

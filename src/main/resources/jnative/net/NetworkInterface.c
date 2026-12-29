@@ -37,6 +37,9 @@ static const char* adapter_label(PIP_ADAPTER_ADDRESSES p,
 #  include <sys/socket.h>
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
+#  if defined(__APPLE__)
+#    include <net/if_dl.h>
+#  endif
 #endif
 
 #include "jnative_platform.h"
@@ -522,6 +525,19 @@ void* __jnative_fn_java_net_NetworkInterface_getMacAddr0___BLjava_lang_String_I_
 
     if ((size_t)name_len >= IFNAMSIZ) return NULL;
 
+    unsigned char mac[6] = {0};
+#if defined(__APPLE__)
+    struct ifaddrs* list = NULL;
+    if (getifaddrs(&list) != 0) return NULL;
+    for (struct ifaddrs* a = list; a != NULL; a = a->ifa_next) {
+        const struct sockaddr_dl* link = (const struct sockaddr_dl*)a->ifa_addr;
+        if (link == NULL || link->sdl_family != AF_LINK || link->sdl_alen != sizeof(mac)
+            || strlen(a->ifa_name) != (size_t)name_len || memcmp(a->ifa_name, ifname, (size_t)name_len) != 0) continue;
+        memcpy(mac, LLADDR(link), sizeof(mac));
+        break;
+    }
+    freeifaddrs(list);
+#else
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return NULL;
 
@@ -530,8 +546,8 @@ void* __jnative_fn_java_net_NetworkInterface_getMacAddr0___BLjava_lang_String_I_
     memcpy(ifr.ifr_name, ifname, (size_t)name_len);
     if (ioctl(sock, SIOCGIFHWADDR, &ifr) < 0) { close(sock); return NULL; }
     close(sock);
-
-    const unsigned char* mac = (const unsigned char*)ifr.ifr_hwaddr.sa_data;
+    memcpy(mac, ifr.ifr_hwaddr.sa_data, sizeof(mac));
+#endif
     int all_zero = 1;
     for (int k = 0; k < 6; k++) if (mac[k]) { all_zero = 0; break; }
     if (all_zero) return jnative_byte_array(NULL, 0);

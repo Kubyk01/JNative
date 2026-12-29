@@ -15,6 +15,7 @@ import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.domain.analyzer.reflection.ReflectClassInfo;
 import io.github.kubyk01.domain.analyzer.reflection.ReflectInfo;
+import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.CondBranchTerminator;
 import io.github.kubyk01.domain.ir.Constant;
@@ -1084,8 +1085,11 @@ public class LlvmGlobalEmitter {
             "%ReflectionMethod = type { i8*, i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
             "%ReflectionField = type { i8*, i8*, i32, i32 }\n" +
             "%ReflectionConstructor = type { i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
-            "%ReflectionClass = type { i32, i32, i32, i32, %ReflectionClass*, %ReflectionClass**, "
-            + "%ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, i32, i32, i8*, i8*, i8*, "
+            // Its offsets are the same everywhere, so a 32-bit pointer takes 8 bytes as well.
+            "%ReflectionClass = type { i32, i32, i32, i32, "
+            + "%ReflectionClass*, %ReflectionClass**, %ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, "
+                .replace(",", narrow ? ", i32," : ",")
+            + "i32, i32, " + "i8*, i8*, i8*, ".replace(",", narrow ? ", i32," : ",")
             + "i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, [" + JNativeLayout.JN_CLASS_RESERVED_SLOTS + " x i32] }\n" +
             "%JNativeRefFixup = type { i8*, i8* }\n" +
             "%JNativeSymbolClassEntry = type { i8*, %ReflectionClass* }\n" +
@@ -1144,6 +1148,14 @@ public class LlvmGlobalEmitter {
     private java.nio.file.Path rvaOutput;
 
     void setRvaOutput(java.nio.file.Path output) { rvaOutput = output; }
+
+    private boolean bigEndian;
+    private boolean narrow;     // pointers of 32 bits
+
+    void setTarget(TargetPlatform target) {
+        bigEndian = target.isBigEndian();
+        narrow = target.is32Bit();
+    }
 
     void addRefFixup(String globalName, String globalType, int offset, String targetI8) {
         refFixups.add(new RefFixup(globalName, globalType, offset, targetI8));
@@ -3429,9 +3441,9 @@ public class LlvmGlobalEmitter {
          * same representation java.lang.String uses internally when
          * String.COMPACT_STRINGS is true.
          *
-         * Every other string is encoded as UTF-16LE: two bytes per
-         * character code unit, low byte first, matching
-         * StringUTF16.isBigEndian() on every supported target. This is the same
+         * Every other string is encoded as UTF-16: two bytes per
+         * character code unit in the target's byte order, matching
+         * StringUTF16.isBigEndian(). This is the same
          * representation java.lang.String uses internally when the
          * compact-string optimisation is not in effect.
          */
@@ -3462,8 +3474,8 @@ public class LlvmGlobalEmitter {
             lengthField = charCount;
         } else {
             /*
-             * UTF-16LE form. Two bytes per character code unit, low
-             * byte first. Surrogate pairs are emitted as two
+             * UTF-16 form. Two bytes per character code unit in the
+             * target's byte order. Surrogate pairs are emitted as two
              * consecutive code units, exactly as they appear in the
              * Java String.
              *
@@ -3476,8 +3488,8 @@ public class LlvmGlobalEmitter {
             bytes = new byte[charCount * 2];
             for (int i = 0; i < charCount; i++) {
                 char ch = s.charAt(i);
-                bytes[i * 2]     = (byte) (ch & 0xFF);
-                bytes[i * 2 + 1] = (byte) (ch >>> 8);
+                bytes[i * 2]     = (byte) (bigEndian ? ch >>> 8 : ch);
+                bytes[i * 2 + 1] = (byte) (bigEndian ? ch : ch >>> 8);
             }
             coder = 1;
             lengthField = charCount * 2;
@@ -3995,7 +4007,10 @@ public class LlvmGlobalEmitter {
         int offset = OBJECT_HEADER_SIZE;
         for (Type t : fieldTypes) {
             int align = fieldAlignment(t);
+            int from = offset;
             offset = (offset + align - 1) & -align;
+            // 32-bit x86 aligns these to 4 only.
+            if (align == 8 && offset > from) sb.append(", [").append(offset - from).append(" x i8]");
             offset += fieldSize(t);
             sb.append(", ").append(LlvmTypeMapper.toHeapType(t));
         }
@@ -4814,18 +4829,19 @@ public class LlvmGlobalEmitter {
             // read-only metadata and stays `constant`. @strbytes_* / @jstr_* are
             // also immutable (String contents never change after construction).
             String instanceVtable = vtableNames.get(className);
+            String pad = narrow ? ", i32 0" : "";
             sb.append(classVarName).append(" = global %ReflectionClass { i32 0, i32 0, i32 0, i32 0")
-                .append(", %ReflectionClass* ").append(superClassPtr)
-                .append(", %ReflectionClass** ").append(ifacesArray)
-                .append(", %ReflectionMethod** ").append(methodsArray)
-                .append(", %ReflectionField** ").append(fieldsArray)
-                .append(", %ReflectionConstructor** ").append(ctorsArray)
+                .append(", %ReflectionClass* ").append(superClassPtr).append(pad)
+                .append(", %ReflectionClass** ").append(ifacesArray).append(pad)
+                .append(", %ReflectionMethod** ").append(methodsArray).append(pad)
+                .append(", %ReflectionField** ").append(fieldsArray).append(pad)
+                .append(", %ReflectionConstructor** ").append(ctorsArray).append(pad)
                 .append(", i32 ").append(accessFlags)
                 .append(", i32 ").append(objectSize)
-                .append(", i8* ").append(ensureStringConstantPtr(strConsts, className))
+                .append(", i8* ").append(ensureStringConstantPtr(strConsts, className)).append(pad)
                 .append(instanceVtable != null && !isPrimitive && !isArrayPseudoClass
-                    ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null")
-                .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null")
+                    ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null").append(pad)
+                .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null").append(pad)
                 .append(", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0")
                 .append(", [").append(JNativeLayout.JN_CLASS_RESERVED_SLOTS).append(" x i32] zeroinitializer")
                 .append(" }, align 16\n");

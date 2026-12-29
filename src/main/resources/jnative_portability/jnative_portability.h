@@ -406,6 +406,16 @@ int jn_get_text_range  (uintptr_t* low, uintptr_t* high);
 #  define JN_CALLER_FRAME() ((uintptr_t)__builtin_frame_address(0))
 #endif
 
+/* Where a frame keeps its return address and the frame of its caller, in words from the frame address.
+ * POWER and s390x have no such chain. */
+#if defined(__riscv)
+#  define JN_FRAME_PC (-1)
+#  define JN_FRAME_UP (-2)
+#elif defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__arm__)
+#  define JN_FRAME_PC 1
+#  define JN_FRAME_UP 0
+#endif
+
 /* ==================================================================
  *  7. CONSTRUCTOR
  * ================================================================== */

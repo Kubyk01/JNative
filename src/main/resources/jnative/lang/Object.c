@@ -32,7 +32,7 @@ static PtrToClassMap    vtable_to_class_map;
 static jn_once_t        vtable_map_once = JN_ONCE_INIT;
 
 static inline uintptr_t jnative_hash_pointer(const void* p) {
-    uintptr_t h = (uintptr_t)p;
+    uint64_t h = (uintptr_t)p;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;

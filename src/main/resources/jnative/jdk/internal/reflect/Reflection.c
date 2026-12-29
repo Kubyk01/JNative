@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "jnative_platform.h"
+#include "jnative_portability.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +266,7 @@ typedef struct {
 } JnCallerWalk;
 
 extern uint64_t __jnative_image_offset(uintptr_t p);
+extern int __jnative_is_generated(uintptr_t pc);
 
 static struct ReflectionClass* caller_class_at(uintptr_t pc) {
     static uint64_t cache[1024];
@@ -296,15 +298,17 @@ static _Unwind_Reason_Code jn_caller_frame(struct _Unwind_Context* ctx, void* da
 
 __attribute__((noinline))
 static struct ReflectionClass* find_first_java_caller(void) {
+#ifdef JN_FRAME_PC
     // Generated code and the runtime keep frame pointers. System libraries may not.
     uintptr_t* frame = __builtin_frame_address(0);
-    for (int depth = 0; depth < JNATIVE_MAX_FRAMES && __jnative_image_offset(frame[1]) != 0; depth++) {
-        struct ReflectionClass* cls = caller_class_at(frame[1]);
+    for (int depth = 0; depth < JNATIVE_MAX_FRAMES && __jnative_is_generated(frame[JN_FRAME_PC]); depth++) {
+        struct ReflectionClass* cls = caller_class_at(frame[JN_FRAME_PC]);
         if (cls != NULL) return cls;
-        uintptr_t* next = (uintptr_t*)frame[0];
-        if (next <= frame || ((uintptr_t)next & 7) != 0) break;
+        uintptr_t* next = (uintptr_t*)frame[JN_FRAME_UP];
+        if (next <= frame || (uintptr_t)next % sizeof(void*) != 0) break;
         frame = next;
     }
+#endif
     JnCallerWalk walk = {0};
     _Unwind_Backtrace(jn_caller_frame, &walk);
     return walk.caller;
@@ -315,9 +319,9 @@ static struct ReflectionClass* find_first_java_caller(void) {
 __attribute__((noinline))
 static struct ReflectionClass* find_first_java_caller(void) {
     void* frames[JNATIVE_MAX_FRAMES];
-    USHORT n = CaptureStackBackTrace(0, JNATIVE_MAX_FRAMES, frames, NULL);
+    int n = jn_backtrace(frames, JNATIVE_MAX_FRAMES);
 
-    for (USHORT i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         const char* sym = NULL;
         struct ReflectionClass* entry_cls = NULL;
 

@@ -127,15 +127,16 @@ public class Compiler implements CompilerPort {
 
         final int effectiveCores = (cores <= 0) ? 1 : cores;
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
-        final String ltoFlag = resolveLtoFlag(ltoMode);
         final TargetPlatform target = targetPlatform != null ? targetPlatform : TargetPlatform.detectFromBuildHost();
+        final boolean gnuLinker = needsGnuLinker(target);
+        final String ltoFlag = gnuLinker ? "-fno-lto" : resolveLtoFlag(ltoMode);
         validateProfileOptions(target);
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
         final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
-        if (snapshot != null && (!thinLtoEnabled || !HotCode.supports(target))) {
-            throw new IllegalArgumentException("--snapshot needs ThinLTO and hot code enabled on x86-64 glibc Linux or Windows MSVC");
+        if (snapshot != null && (!(thinLtoEnabled || gnuLinker) || !HotCode.supports(target))) {
+            throw new IllegalArgumentException("--snapshot needs ThinLTO, the JIT not switched off (-Djnative.jit), and glibc Linux, macOS or Windows MSVC");
         }
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
@@ -143,6 +144,7 @@ public class Compiler implements CompilerPort {
                  resolver.getInputPath(), resolver.getScannedJars(), workspace.path())) {
             Path tempDir = workspace.path();
             String compiler = detectCompiler(target);
+            requireBackend(compiler, target);
             Path thinLtoCacheDir = snapshot != null ? snapshot.cache()
                 : thinLtoEnabled ? resolveThinLtoCacheDir(compiler, target) : null;
             String thinLtoCachePolicy = snapshot != null ? KEEP_EVERYTHING
@@ -208,12 +210,12 @@ public class Compiler implements CompilerPort {
                 tasks.add(new CompileTask(src, objWithPath, SourceKind.C));
             }
 
+            if ((thinLtoEnabled || gnuLinker) && HotCode.application(target)) {
+                llPaths = new ArrayList<>(llPaths);
+                Path worker = ApplicationHotCode.prepare(llPaths, tempDir, snapshot);
+                if (worker != null) tasks.add(new CompileTask(worker, cDir.resolve("hot_application.o"), SourceKind.C));
+            }
             if (target.isWindows()) {
-                if (thinLtoEnabled && HotCode.windows(target)) {
-                    llPaths = new ArrayList<>(llPaths);
-                    Path worker = WindowsHotCode.prepare(llPaths, tempDir, snapshot);
-                    if (worker != null) tasks.add(new CompileTask(worker, cDir.resolve("windows_hot.o"), SourceKind.C));
-                }
                 Path symtab = writeWindowsSymbolTable(module, llPaths, tempDir, target, effectiveCores);
                 tasks.add(new CompileTask(symtab, cDir.resolve("jnative_self_symbols.o"), SourceKind.SYMBOL_TABLE));
             }
@@ -302,12 +304,15 @@ public class Compiler implements CompilerPort {
                 // MSVC-mode lld-link reports a symbol made weak in several objects as duplicate
                 // (MinGW mode allows it); the runtime relies on ELF-style weak, so allow it.
                 linkCmd.add("-Wl,-lld-allow-duplicate-weak");
+            } else if (gnuLinker) {
+                linkCmd.add("--ld-path=" + findGnuLinker());
             } else {
                 // Windows doesn't append .exe to a name that already has an extension (".lld").
-                if (!isAvailable(TargetPlatform.detectFromBuildHost().isWindows() ? "ld.lld.exe" : "ld.lld")) {
+                String linker = target.isDarwin() ? "ld64.lld" : "ld.lld";
+                if (!isAvailable(TargetPlatform.detectFromBuildHost().isWindows() ? linker + ".exe" : linker)) {
                     throw new IllegalStateException(
                         "Linking for target '" + target.triple() + "' requires the "
-                            + "LLVM linker 'ld.lld', but it was not found on PATH. "
+                            + "LLVM linker '" + linker + "', but it was not found on PATH. "
                             + "GNU ld does not support ThinLTO options "
                             + "(both '--threads' and '--thinlto-jobs' are rejected). "
                             + "Install the 'lld' package for your distribution "
@@ -344,13 +349,16 @@ public class Compiler implements CompilerPort {
 
             if (target.isWindows()) {
                 appendWindowsSysrootToLinker(linkCmd, sysroot, target);
-            } else if (sysroot != null) {
-                linkCmd.add("--sysroot=" + sysroot);
+            } else {
+                linkCmd.addAll(unixSystem(target, sysroot));
+                if (sysroot != null) linkCmd.addAll(gccInstallation(target, sysroot));
             }
 
             if (msvcLinker) {
-                linkCmd.add("-Wl,/dynamicbase:no");
-                linkCmd.add("-Wl,/highentropyva:no");
+                // Windows on ARM64 loads programs only at an address of its own choice.
+                if (!target.arch().equals("aarch64")) linkCmd.add("-Wl,/dynamicbase:no");
+                if (!target.is32Bit()) linkCmd.add("-Wl,/highentropyva:no");
+                else linkCmd.add("-Wl,/largeaddressaware");
             } else if (target.isWindows()) {
                 linkCmd.add("-Wl,--disable-dynamicbase");
                 linkCmd.add("-Wl,--disable-high-entropy-va");
@@ -377,9 +385,10 @@ public class Compiler implements CompilerPort {
 
             linkCmd.addAll(jitArguments);
             if (jit != null) linkCmd.add("-Wl,--wrap=__cxa_atexit");
-            if (jit != null || (snapshot != null && !target.isWindows())) linkCmd.add("-Wl,--build-id=sha1");
+            if (jit != null || (snapshot != null && HotCode.linux(target))) linkCmd.add("-Wl,--build-id=sha1");
             appendLinkerLibraries(linkCmd, target);
             appendElfVisibility(linkCmd, target, tempDir);
+            if (target.isDarwin()) appendOptionalSymbols(linkCmd, tempDir);
 
             if (thinLtoEnabled) {
                 Files.createDirectories(thinLtoCacheDir);
@@ -387,8 +396,9 @@ public class Compiler implements CompilerPort {
                     thinLtoCacheDir, thinLtoCachePolicy);
             }
             int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
-            linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
+            if (!gnuLinker) linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
                 linkJobs, ltoFlag));
+            if (ltoEnabled) linkCmd.addAll(processorOptions(target, msvcLinker));
             if (implicitNullChecks(target)) linkCmd.add("-Wl,-mllvm,-enable-implicit-null-checks,-mllvm,-disable-basic-aa");
             if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
             Path functionOrder = profilePath("jnative.functionOrder");
@@ -412,9 +422,9 @@ public class Compiler implements CompilerPort {
             if (!target.isWindows() && !target.isDarwin()) ElfRefFixups.prepatch(exePath);
             if (snapshot != null) {
                 snapshot.set("compiler", compilerCacheIdentity(compiler));
-                snapshot.set("jit", String.valueOf(jit != null || HotCode.windows(target)));
+                snapshot.set("jit", String.valueOf(jit != null || HotCode.application(target)));
                 snapshot.set("libraries", libraryNames(nativeLibs));
-                if (!target.isWindows()) recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
+                if (HotCode.linux(target)) recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
             }
         }
     }
@@ -1179,7 +1189,7 @@ public class Compiler implements CompilerPort {
             }
             return env;
         }
-        if (!target.isCrossOs()) return null;
+        if (!target.isCross()) return null;
         if (target.isDarwin()) {
             throw new IllegalStateException("Cross-compiling to '" + target.triple()
                 + "' needs a macOS SDK; set JNATIVE_SYSROOT to its path.");
@@ -1509,6 +1519,27 @@ public class Compiler implements CompilerPort {
         }
     }
 
+    private static final Pattern WEAK_DECLARATION = Pattern.compile(
+        "\\bextern\\b[^;{}=#]*?\\b(\\w+)\\s*(?:\\([^;{}]*\\)|\\[[^]]*])?\\s*"
+            + "(?:__attribute__\\s*\\(\\(\\s*weak\\b[^;]*|JNATIVE_WEAK|JN_WEAK)\\s*;");
+
+    /** Mach-O linkers take a missing weak symbol as null only if it is named on the command line. */
+    static void appendOptionalSymbols(List<String> command, Path tempDir) throws IOException {
+        Set<String> names = new TreeSet<>();
+        List<Path> sources;
+        try (var files = Files.walk(tempDir)) {
+            sources = files.filter(p -> p.toString().endsWith(".c") || p.toString().endsWith(".h")).toList();
+        }
+        for (Path source : sources) {
+            Matcher m = WEAK_DECLARATION.matcher(stripCComments(Files.readString(source)));
+            while (m.find()) names.add(m.group(1));
+        }
+        Path list = tempDir.resolve("link_optional.rsp");
+        Files.write(list, names.stream().map(name -> "-U _" + name).toList(), StandardCharsets.UTF_8);
+        // Not -Xlinker: clang itself would unpack the file.
+        command.add("-Wl,@" + list.toAbsolutePath().toString().replace('\\', '/'));
+    }
+
     static void appendElfVisibility(List<String> command, TargetPlatform target, Path tempDir)
         throws IOException {
         if (!target.triple().toLowerCase(Locale.ROOT).contains("-linux")
@@ -1598,6 +1629,71 @@ public class Compiler implements CompilerPort {
             // Report the property name for malformed and out-of-range values alike.
         }
         throw new IllegalArgumentException(LTO_JOBS_PROPERTY + " must be a positive integer");
+    }
+
+    /** Clang writes the processor into the functions of C sources only; the generated ones get it here. */
+    private static List<String> processorOptions(TargetPlatform target, boolean msvcLinker) {
+        String option = switch (target.arch()) {
+            case "i686" -> "-mcpu=pentium4";
+            case "armv7" -> "-mattr=+neon,+vfp3,+d32";
+            case "riscv64" -> "-mattr=+m,+a,+f,+d,+c";
+            default -> null;
+        };
+        if (option == null) return List.of();
+        return msvcLinker ? List.of("-Xlinker", "/mllvm:" + option) : List.of("-Xlinker", "-mllvm", "-Xlinker", option);
+    }
+
+    /** The LLVM project's own Windows packages leave these processors out. */
+    private static void requireBackend(String compiler, TargetPlatform target) throws IOException, InterruptedException {
+        String backend = switch (target.arch()) {
+            case "powerpc64", "powerpc64le" -> "ppc64";
+            case "s390x" -> "systemz";
+            default -> null;
+        };
+        if (backend == null) return;
+        Process process = new ProcessBuilder(compiler, "--print-targets").redirectErrorStream(true).start();
+        String targets = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (process.waitFor() == 0 && !targets.contains(backend)) {
+            throw new IllegalStateException("'" + compiler + "' was built without the LLVM backend '" + backend + "' that "
+                + target.triple() + " needs. Put an LLVM with all backends first on PATH, such as the clang and lld packages of "
+                + "conda-forge or of a Linux distribution.");
+        }
+    }
+
+    /** Its Linux distributions use the first ELF ABI, which LLVM's linker does not know. */
+    private static boolean needsGnuLinker(TargetPlatform target) {
+        return target.arch().equals("powerpc64");
+    }
+
+    private static String findGnuLinker() {
+        for (String name : List.of("powerpc64-linux-gnu-ld.bfd", "powerpc64-linux-gnu-ld", "powerpc64-unknown-linux-gnu-ld")) {
+            for (String directory : System.getenv().getOrDefault("PATH", "").split(java.io.File.pathSeparator)) {
+                for (String suffix : List.of("", ".exe")) {
+                    Path linker = directory.isBlank() ? null : Path.of(directory.trim(), name + suffix);
+                    if (linker != null && Files.isExecutable(linker)) return linker.toAbsolutePath().toString();
+                }
+            }
+        }
+        throw new IllegalStateException("Linking for big-endian 64-bit POWER requires GNU ld for that target, because LLVM's linker "
+            + "does not support its ABI. Install e.g. Debian's 'binutils-powerpc64-linux-gnu' and put it on PATH.");
+    }
+
+    private static List<String> unixSystem(TargetPlatform target, String sysroot) {
+        List<String> options = new ArrayList<>();
+        // Without a version clang takes an old macOS that has no thread-local variables.
+        if (target.isDarwin()) options.add("-mmacos-version-min=11.0");
+        if (sysroot != null) options.addAll(target.isDarwin() ? List.of("-isysroot", sysroot) : List.of("--sysroot=" + sysroot));
+        return options;
+    }
+
+    /** Clang does not look for Debian's name of this one. */
+    private static List<String> gccInstallation(TargetPlatform target, String sysroot) throws IOException {
+        Path versions = Path.of(sysroot, "usr", "lib", "gcc", "s390x-linux-gnu");
+        if (!target.arch().equals("s390x") || !Files.isDirectory(versions)) return List.of();
+        try (var found = Files.list(versions)) {
+            return found.filter(v -> Files.exists(v.resolve("crtbegin.o"))).limit(1)
+                .map(v -> "--gcc-install-dir=" + v.toString().replace('\\', '/')).toList();
+        }
     }
 
     private static boolean implicitNullChecks(TargetPlatform target) {
@@ -1820,7 +1916,11 @@ public class Compiler implements CompilerPort {
         } else {
             // Without --target clang compiles the C runtime for the HOST (e.g. MSVC headers on Windows).
             command.add("--target=" + target.triple());
-            if (sysroot != null) command.add("--sysroot=" + sysroot);
+            command.addAll(unixSystem(target, sysroot));
+            if (task.kind == SourceKind.C && target.is32Bit()) {
+                command.add("-D_FILE_OFFSET_BITS=64");
+                command.add("-D_TIME_BITS=64");
+            }
             // The generated data is part of the same executable.
             if (task.kind == SourceKind.C && !target.isDarwin()) command.add("-fdirect-access-external-data");
         }
@@ -2372,6 +2472,8 @@ public class Compiler implements CompilerPort {
         linkCmd.add("-lpthread");
         linkCmd.add("-ldl");
         linkCmd.add("-lm");
+        // 64-bit values are atomic only through this library where a structure does not align them.
+        if (target.is32Bit()) linkCmd.add("-latomic");
     }
 
     // =====================================================================

@@ -10,45 +10,33 @@ import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.Function;
 import io.github.kubyk01.domain.ir.Instruction;
 import io.github.kubyk01.domain.ir.Module;
+import io.github.kubyk01.domain.ir.Parameter;
+import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 
-import static io.github.kubyk01.util.LlvmUtil.canonicalCalleeKey;
-import static io.github.kubyk01.util.LlvmUtil.extractCalleeName;
 import static io.github.kubyk01.util.LlvmUtil.isPointsToAllocation;
-import static io.github.kubyk01.util.LlvmUtil.isLazyClinitWrapper;
 
 /**
  * Interprocedural escape fixed point: runs IntraproceduralEscape over every
  * live function and merges the results into a global site->status map.
  * <p>
- * Two earlier gaps:
- *   1. IntraproceduralEscape started every site at STACK and read only its
- *      own map, so a site promoted by another function was invisible to
- *      its allocator on re-run. Fix: workers seed from the shared
- *      globalStatus map, and getMaxStatus takes max(local, seed).
- *   2. When a site was upgraded, only its callers were re-enqueued; the
- *      allocator (whose sitesReachableFromParams contributions had to be
- *      recomputed against the new status) was not. Fix: enqueue both
- *      the allocator and the callers of the observing function.
+ * Workers start from the shared globalStatus map. When a function raises a site,
+ * every other function with a value that may point to it runs again: a list of
+ * callers and allocators alone misses some, and then the result depends on the order.
  * <p>
  * The lattice is monotone (EscapeStatus.ordinal only grows), so the loop
  * terminates in O(sites x lattice height). globalStatus is a
  * ConcurrentHashMap: workers read it, the main thread writes after each
- * batch. Missing a write in one iteration is safe — every upgrade
- * re-enqueues everything that depends on it.
+ * batch.
  */
 @Slf4j
 public class InterproceduralEscape {
@@ -78,11 +66,7 @@ public class InterproceduralEscape {
      * {@link IntraproceduralEscape}'s seed mechanism and its
      * {@code getMaxStatus} fallback) and written by the main thread
      * after every batch. Iteration order is not observed anywhere, so
-     * the weak consistency of {@link ConcurrentHashMap} is sufficient:
-     * a worker that misses the latest status in one iteration will
-     * observe it in the next, because every upgraded site re-enqueues
-     * both its allocator and all callers of the function that first
-     * observed the upgrade.</p>
+     * the weak consistency of {@link ConcurrentHashMap} is sufficient.</p>
      */
     private final Map<AllocationSite, EscapeStatus> globalStatus =
             new ConcurrentHashMap<>();
@@ -147,137 +131,64 @@ public class InterproceduralEscape {
         }
         if (live.isEmpty()) return globalStatus;
 
-        // ------------------------------------------------------------------
-        // Reverse call graph.
-        //
-        // Maps a mangled callee name to every function that calls it. Used
-        // to re-enqueue callers when a function's own contribution to the
-        // global status map grows. Lazy-<clinit> wrappers are excluded:
-        // their caller edges are tens of thousands of trigger sites that
-        // never observe a change in the wrapper's own site statuses.
-        // ------------------------------------------------------------------
-        Map<String, Set<Function>> callersOf = new HashMap<>();
-        {
-            for (int jnIdx4 = 0; jnIdx4 < live.size(); jnIdx4++) { Function f = ((List<? extends Function>) live).get(jnIdx4);
-            for (BasicBlock b : f.getBlocks()) {
-                for (Instruction inst : b.getInstructions()) {
-                    String callee = extractCalleeName(inst);
-                    if (callee == null) continue;
-                    String calleeKey = canonicalCalleeKey(callee);
-                    if (isLazyClinitWrapper(calleeKey)) continue;
-                    callersOf.computeIfAbsent(calleeKey, k -> new HashSet<>()).add(f);
-                }
-            }
-        } }
-
-        // ------------------------------------------------------------------
-        // Allocator index.
-        //
-        // AllocationSite.getMethodName() returns the mangled name of the
-        // function whose NEW / NEW_ARRAY / MULTI_NEW_ARRAY produced the
-        // site (see AllocationSite.fromInstruction and the call to it in
-        // InterproceduralPointsTo.collectAllocationSites). This map is
-        // the inverse: mangled function name -> Function object. Used
-        // to re-enqueue the allocator when one of its sites is upgraded.
-        // ------------------------------------------------------------------
-        Map<String, Function> allocatorByMethodName = new HashMap<>(live.size() * 2);
-        {
-            for (int jnIdx5 = 0; jnIdx5 < live.size(); jnIdx5++) { Function f = ((List<? extends Function>) live).get(jnIdx5);
-            allocatorByMethodName.put(f.getName(), f);
-        } }
-
-        Deque<Function> worklist = new ArrayDeque<>(live);
-        Set<Function> inWorklist = new HashSet<>(live);
-
+        int n = live.size();
+        // The batch that evaluated a function last, the one that raised a site last, and the function that did it.
+        int[] evaluated = new int[n];
+        int[] raised = new int[AllocationSite.count()];
+        int[] raisedBy = new int[raised.length];
         NativeBodyEscapeAnalyzer nativeAnalyzer = new NativeBodyEscapeAnalyzer(resolver);
         // Points-to and function summaries are final throughout this pass.
         Map<String, EscapeSummary> dispatch = new ConcurrentHashMap<>();
+        List<Integer> all = IntStream.range(0, n).boxed().toList(), work = all;
         long processed = 0;
-        long lastLog = 0;
+        int batches = 0, rounds = 0;
 
-        while (!worklist.isEmpty()) {
-            // ------------------------------------------------------------------
-            // Pull one batch off the worklist and evaluate in parallel.
-            //
-            // Each IntraproceduralEscape instance receives the shared
-            // globalStatus map as its seed. This is the mechanism that
-            // makes an externally-promoted site visible to its allocator
-            // on the next run: the allocator seeds every local site from
-            // globalStatus before its own fixed point, so it sees the
-            // promotion and can propagate it further through its own
-            // sitesReachableFromParams contributions.
-            // ------------------------------------------------------------------
-            List<Function> batch = new ArrayList<>(EVAL_BATCH_SIZE);
-            while (!worklist.isEmpty() && batch.size() < EVAL_BATCH_SIZE) {
-                Function f = worklist.poll();
-                inWorklist.remove(f);
-                batch.add(f);
+        while (!work.isEmpty()) {
+            rounds++;
+            for (int from = 0; from < work.size(); from += EVAL_BATCH_SIZE) {
+                int batch = ++batches;
+                List<Integer> part = work.subList(from, Math.min(work.size(), from + EVAL_BATCH_SIZE));
+                List<Map<AllocationSite, EscapeStatus>> results = LlvmUtil.parallelMapOrdered(part, scheduler,
+                    f -> new IntraproceduralEscape(live.get(f), aliasResult, summaries, resolver, globalStatus, nativeAnalyzer,
+                        dispatch).analyze());
+                for (int i = 0; i < part.size(); i++) {
+                    int f = part.get(i);
+                    evaluated[f] = batch;
+                    results.get(i).forEach((site, status) -> {
+                        if (status.ordinal() <= globalStatus.getOrDefault(site, EscapeStatus.STACK).ordinal()) return;
+                        globalStatus.put(site, status);
+                        raised[site.getId()] = batch;
+                        raisedBy[site.getId()] = f;
+                    });
+                }
+                processed += part.size();
             }
-
-            List<Map<AllocationSite, EscapeStatus>> results =
-                    LlvmUtil.parallelMapOrdered(
-                            batch, scheduler,
-                            func -> new IntraproceduralEscape(
-                                    func, aliasResult, summaries, resolver, globalStatus, nativeAnalyzer, dispatch).analyze());
-
-            // ------------------------------------------------------------------
-            // Sequential commit.
-            //
-            // For every site whose local status exceeds the global status,
-            // upgrade the global status and re-enqueue:
-            //
-            //   1. The site's allocator, so its sitesReachableFromParams
-            //      propagation is recomputed against the new status.
-            //      Without this, a site promoted from outside its
-            //      allocator function would be visible on the allocator's
-            //      next run (through the seed) but nothing would trigger
-            //      that run.
-            //
-            //   2. All callers of the function that first observed the
-            //      upgrade, so their own sitesReachableFromParams
-            //      propagation can pick up the newly-promoted sites.
-            // ------------------------------------------------------------------
-            for (int i = 0; i < batch.size(); i++) {
-                Function func = batch.get(i);
-                Map<AllocationSite, EscapeStatus> localStatus = results.get(i);
-                processed++;
-
-                boolean functionChanged = false;
-                for (Map.Entry<AllocationSite, EscapeStatus> entry : localStatus.entrySet()) {
-                    AllocationSite site = entry.getKey();
-                    EscapeStatus old = globalStatus.getOrDefault(site, EscapeStatus.STACK);
-                    if (entry.getValue().ordinal() > old.ordinal()) {
-                        globalStatus.put(site, entry.getValue());
-                        functionChanged = true;
-
-                        Function allocatorFunc = allocatorByMethodName.get(site.getMethodName());
-                        if (allocatorFunc != null
-                                && allocatorFunc.getEntryBlock() != null
-                                && inWorklist.add(allocatorFunc)) {
-                            worklist.add(allocatorFunc);
-                        }
+            // A function counts on the status of every site that its values may point to.
+            List<Boolean> outdated = LlvmUtil.parallelMapOrdered(all, scheduler, f -> {
+                Function function = live.get(f);
+                for (Parameter p : function.getParameters()) if (outdated(p, f, evaluated[f], raised, raisedBy)) return true;
+                for (BasicBlock block : function.getBlocks()) {
+                    for (Instruction inst : block.getInstructions()) {
+                        if (outdated(inst.getResult(), f, evaluated[f], raised, raisedBy)) return true;
                     }
                 }
-
-                if (functionChanged) {
-                    Set<Function> callers = callersOf.get(func.getName());
-                    if (callers != null) {
-                        for (Function caller : callers) {
-                            if (inWorklist.add(caller)) worklist.add(caller);
-                        }
-                    }
-                }
-            }
-
-            if (processed - lastLog >= 5_000) {
-                lastLog = processed;
-                System.out.println("InterproceduralEscape: " + processed
-                        + " evaluations, " + worklist.size() + " queued");
-            }
+                return false;
+            });
+            work = all.stream().filter(outdated::get).toList();
         }
 
         System.out.println("InterproceduralEscape: converged after "
-                + processed + " function evaluations");
+                + processed + " function evaluations in " + rounds + " round(s)");
         return globalStatus;
+    }
+
+    private boolean outdated(Value value, int function, int evaluated, int[] raised, int[] raisedBy) {
+        if (value == null) return false;
+        PointsToSet sites = aliasResult.getPointsTo(value);
+        for (long c = sites.cursor(); sites.has(c); c = sites.next(c)) {
+            int site = sites.id(c);
+            if (raised[site] >= evaluated && raisedBy[site] != function) return true;
+        }
+        return false;
     }
 }

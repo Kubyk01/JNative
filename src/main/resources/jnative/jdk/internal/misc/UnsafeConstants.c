@@ -95,18 +95,19 @@ int32_t __jnative_unsafe_big_endian(void) {
  *
  * HotSpot sets this true on x86 and x86_64 (where unaligned access is
  * part of the base ISA), on aarch64 (where the architecture defines
- * unaligned normal-memory accesses as valid, though possibly slow),
+ * unaligned normal-memory accesses as valid, though possibly slow), on
+ * 64-bit POWER and s390x,
  * and false on the strict-alignment architectures (SPARC, PA-RISC,
  * the MIPS strict mode). It is what tells Unsafe whether a Java-level
  * unaligned read can be lowered to a plain memory load or has to go
  * through the byte-by-byte reconstruction path.
  *
- * The __x86_64__ / __i386__ / __aarch64__ macros are defined by clang
+ * The processor macros are defined by clang
  * and gcc for the same targets on every host, so this function also
  * needs no platform branch.
  */
 int32_t __jnative_unsafe_unaligned_access(void) {
-#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__powerpc64__) || defined(__s390x__)
     return 1;
 #else
     return 0;

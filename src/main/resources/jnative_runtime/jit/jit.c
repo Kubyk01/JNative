@@ -433,6 +433,8 @@ static struct {
     void*     profile;
     uint64_t  ready_ns;
     int       rounds;
+    size_t    space;          /* what the last round took from the code arena */
+    size_t    space_before;
     int       widened;        /* how often the counters showed functions that the samples missed */
 } jn_region;
 static uint32_t* jn_newest;   /* by position: the newest code in the arena, for calls from regions */
@@ -1118,13 +1120,17 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
     pthread_mutex_lock(&jn_code_lock);
     for (int32_t k = first; k < last; k++) if (jn_versions[k].state == JN_V_BUILT) need += jn_versions[k].object_size;
     if (need == 0) goto done;
-    /* On huge pages one entry of the instruction TLB covers it all. They need whole pages of equal rights. */
-    const uintptr_t huge = 2u << 20;
-    uintptr_t area = ((uintptr_t)jn_code_arena + jn_code_text + huge - 1) & ~(huge - 1);
-    size_t area_size = (need + huge - 1) & ~(huge - 1);
-    if (area - (uintptr_t)jn_code_arena + area_size + jn_code_data + huge > jn_code_limit
+    /* On huge pages one entry of the instruction TLB covers it all. They need whole pages of equal rights.
+     * Only the final code runs long enough for that. */
+    const int final = !early && !jn_versions[first].counting;
+    const uintptr_t page = final ? 2u << 20 : 4096;
+    uintptr_t area = ((uintptr_t)jn_code_arena + jn_code_text + page - 1) & ~(page - 1);
+    size_t area_size = (need + page - 1) & ~(page - 1);
+    if (area - (uintptr_t)jn_code_arena + area_size + page > jn_code_free() + jn_code_text
         || !jn_code_protect((void*)area, area_size, PROT_READ | PROT_WRITE | PROT_EXEC)) {
         jn_jit_log(1, "no code    for the region: the code arena is full (JN_JIT_ARENA)");
+        __atomic_store_n(&jn_jit_stopping, 1, __ATOMIC_RELEASE);
+        loaded = -1;
         for (int32_t k = first; k < last; k++) {
             JnVersion* v = &jn_versions[k];
             if (v->state != JN_V_BUILT) continue;
@@ -1134,7 +1140,7 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
         }
         goto done;
     }
-    if (jn_huge_pages() && !early) madvise((void*)area, area_size, MADV_HUGEPAGE);
+    if (final && jn_huge_pages()) madvise((void*)area, area_size, MADV_HUGEPAGE);
     jn_code_text = area - (uintptr_t)jn_code_arena;
     for (int32_t k = first; k < last; k++) {
         JnVersion* v = &jn_versions[k];
@@ -1368,7 +1374,16 @@ static void jn_region_look(void) {
                100.0 * (double)wanted / (double)(wanted + have + 1));
     /* In the order of the program, so that neighbours come from the same unit. */
     /* What the first round missed is old code in many places of the program: rarely run, but slow to fetch. */
-    if (n > 0 && wanted * 30 > have && jn_region_start(items, n, 1) > 0) {
+    int worth = n > 0 && wanted * 30 > have;
+    if (worth && jn_code_free() < jn_region.space + jn_region.space / 4) {
+        /* Nothing in the arena is ever freed, and every reload can start a new round. */
+        jn_jit_log(1, "the code arena is nearly full (JN_JIT_ARENA): no new code before a restart");
+        __atomic_store_n(&jn_jit_stopping, 1, __ATOMIC_RELEASE);
+        free(items);
+        return;
+    }
+    jn_region.space_before = jn_code_text + jn_code_data;
+    if (worth && jn_region_start(items, n, 1) > 0) {
         jn_region.stage = JN_REGION_BUILD_COUNTING;
         jn_region.counting_first = jn_region.first;
         jn_region.counting_last = jn_region.last;
@@ -1545,7 +1560,7 @@ static void jn_region_step(void) {
             break;
         case JN_REGION_BUILD_COUNTING:
             if (!jn_region_done()) break;
-            if (jn_region_install(jn_region.first, jn_region.last, 0) == 0 && jn_region.widened == 0) {
+            if (jn_region_install(jn_region.first, jn_region.last, 0) <= 0 && jn_region.widened == 0) {
                 jn_region_reset(30);
                 break;
             }
@@ -1564,9 +1579,12 @@ static void jn_region_step(void) {
                 jn_region_install_early();
                 break;
             }
-            jn_region_install(jn_region.first, jn_region.last, 0);
-            jn_region_end_early();
-            jn_jit_log(1, "the final code replaces the old one");
+            /* Without space for them side by side, the parts stay where they are. */
+            if (jn_region_install(jn_region.first, jn_region.last, 0) >= 0) {
+                jn_region_end_early();
+                jn_jit_log(1, "the final code replaces the old one");
+            }
+            jn_region.space = jn_code_text + jn_code_data - jn_region.space_before;
             jn_llvm_profile_free(jn_region.profile);
             jn_region.profile = NULL;
             jn_symbols_drop();
@@ -1621,6 +1639,16 @@ static void jn_jit_sleep(uint64_t ns) {
     while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
 }
 
+/* A program that hardly works needs no better code, and should not pay for the tables of the JIT. */
+static void jn_jit_wait_for_work(void) {
+    struct timespec before, after;
+    do {
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &before);
+        jn_jit_sleep(jn_jit_config.window);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &after);
+    } while ((after.tv_sec - before.tv_sec) * 1e9 + (double)(after.tv_nsec - before.tv_nsec) < (double)jn_jit_config.window / 8);
+}
+
 static int jn_prof_begin(void) {
     if (jn_jit_config.prof == JN_PROF_LBR) {
         int fd = jn_perf_open((pid_t)syscall(SYS_gettid));
@@ -1639,8 +1667,14 @@ static void* jn_jit_main(void* unused) {
     jn_jit_thread = 1;
     prctl(PR_SET_NAME, "jn-jit");
     jn_jit_epoch_ns = jn_jit_now();
+    int cached = jn_jit_config.cache[0] != '\0';
+    if (!cached) {
+        jn_jit_sleep(jn_jit_config.delay);
+        jn_jit_wait_for_work();
+    }
+    const char* asked = getenv("JN_JIT");
     pthread_mutex_lock(&jn_code_lock);
-    int ready = jn_code_start();
+    int ready = jn_code_start(asked != NULL && asked[0] != '\0');
     pthread_mutex_unlock(&jn_code_lock);
     if (!ready) return NULL;
     size_t functions = jn_sym_function_count + 1;
@@ -1653,10 +1687,13 @@ static void* jn_jit_main(void* unused) {
     if (jn_jit_config.regions) jn_region.seen = calloc(functions, sizeof(uint32_t));
     if (!jn_newest || !jn_version_of || !jn_attempts || !jn_self || !jn_traces || !jn_edges) return NULL;
     for (uint32_t i = 0; i < JN_EDGE_CAP; i++) jn_edges[i].callee = -1;
-    if (jn_jit_config.cache[0] != '\0') jn_cache_load();
+    if (cached) jn_cache_load();
     if (jn_jit_config.mode == JN_JIT_CACHE_ONLY || jn_jit_config.prof == JN_PROF_OFF) return NULL;
 
-    jn_jit_sleep(jn_jit_config.delay);
+    if (cached) {
+        jn_jit_sleep(jn_jit_config.delay);
+        jn_jit_wait_for_work();
+    }
     if (!jn_jit_llvm_start() || !jn_prof_begin()) return NULL;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);

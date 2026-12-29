@@ -209,7 +209,7 @@ static GlobalRefEntry*  global_ref_table[GLOBAL_REF_BUCKETS];
 static jn_mutex_t       global_ref_lock = JN_MUTEX_INITIALIZER;
 
 static uint32_t ref_hash(const void* p) {
-    uintptr_t h = (uintptr_t)p;
+    uint64_t h = (uintptr_t)p;
     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
     h ^= h >> 33;

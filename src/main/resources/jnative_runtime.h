@@ -544,21 +544,27 @@ struct ReflectionConstructor {
  * forcing an extension every time the JDK adds another transient
  * cache field.
  */
+/* The offsets are the same everywhere, so a 32-bit pointer takes 8 bytes as well. */
+#if UINTPTR_MAX > 0xffffffff
+#define JN_HALF(field)
+#else
+#define JN_HALF(field) uint32_t field##_half;
+#endif
 struct ReflectionClass {
     uint32_t                klass;
     uint32_t                rc;                         /* +4    RC word                        */
     jn_ref_t                name;                       /* +8    Java String | 0                */
     jn_ref_t                superclass_ref;             /* +12   Java view of superclass        */
-    ReflectionClass*        superclass;                 /* +16                                  */
-    ReflectionClass**       interfaces;                 /* +24                                  */
-    ReflectionMethod**      methods;                    /* +32                                  */
-    ReflectionField**       fields;                     /* +40                                  */
-    ReflectionConstructor** constructors;               /* +48                                  */
+    ReflectionClass*        superclass; JN_HALF(superclass) /* +16                                  */
+    ReflectionClass**       interfaces; JN_HALF(interfaces) /* +24                                  */
+    ReflectionMethod**      methods; JN_HALF(methods)       /* +32                                  */
+    ReflectionField**       fields; JN_HALF(fields)         /* +40                                  */
+    ReflectionConstructor** constructors; JN_HALF(constructors)/* +48                                  */
     int                     modifiers;                  /* +56                                  */
     int                     object_size;                /* +60                                  */
-    const char*             cname;                      /* +64   C string                       */
-    void*                   vtable;                     /* +72   %JNativeVTable* of instances   */
-    void*                   primitive;                  /* +80                                  */
+    const char*             cname; JN_HALF(cname)           /* +64   C string                       */
+    void*                   vtable; JN_HALF(vtable)         /* +72   %JNativeVTable* of instances   */
+    void*                   primitive; JN_HALF(primitive)   /* +80                                  */
     jn_ref_t                class_loader;               /* +88                                  */
     jn_ref_t                module;                     /* +92                                  */
     jn_ref_t                component_type;             /* +96                                  */
@@ -1543,7 +1549,7 @@ static inline void* jnative_lookup_class_vtable(ReflectionClass* cls)
 
 /* ---- Object allocation ---------------------------------------------- */
 
-extern void* __jnative_obj_alloc(size_t size);
+extern void* __jnative_obj_alloc(uint64_t size);
 // What native code creates is as young as any other object: it needs no counting and is never freed by hand.
 // References go in with __jnative_rc_store_fresh.
 extern void* __jnative_native_new(size_t size, void* vtable);

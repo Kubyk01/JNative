@@ -211,22 +211,31 @@ static const char* resolve_os_arch(void) {
     return "amd64";
 #elif defined(__aarch64__)
     return "aarch64";
+#elif defined(__i386__) && defined(_WIN32)
+    return "x86";
 #elif defined(__i386__)
     return "i386";
+#elif defined(__arm__)
+    return "arm";
+#elif defined(__riscv)
+    return "riscv64";
+#elif defined(__powerpc64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return "ppc64le";
+#elif defined(__powerpc64__)
+    return "ppc64";
+#elif defined(__s390x__)
+    return "s390x";
 #else
     return "unknown";
 #endif
 }
 
+/* The JDK sets it only on 32-bit ARM. */
 static const char* resolve_arch_abi(void) {
-#if defined(__x86_64__)
-    return "x86_64";
-#elif defined(__aarch64__)
-    return "aarch64";
-#elif defined(__i386__)
-    return "i386";
+#if defined(__arm__)
+    return "gnueabihf";
 #else
-    return "unknown";
+    return NULL;
 #endif
 }
 
@@ -549,9 +558,14 @@ void* __jnative_fn_jdk_internal_util_SystemProps_Raw_platformProperties____Ljava
     string_array_set(arr, RAW_NDX(stdin_encoding),  "UTF-8");
     string_array_set(arr, RAW_NDX(stdout_encoding), "UTF-8");
     string_array_set(arr, RAW_NDX(sun_arch_abi),    resolve_arch_abi());
-    string_array_set(arr, RAW_NDX(sun_arch_data_model), "64");
+    string_array_set(arr, RAW_NDX(sun_arch_data_model), sizeof(void*) == 8 ? "64" : "32");
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    string_array_set(arr, RAW_NDX(sun_cpu_endian),  "big");
+    string_array_set(arr, RAW_NDX(sun_io_unicode_encoding), "UnicodeBig");
+#else
     string_array_set(arr, RAW_NDX(sun_cpu_endian),  "little");
     string_array_set(arr, RAW_NDX(sun_io_unicode_encoding), "UnicodeLittle");
+#endif
     string_array_set(arr, RAW_NDX(sun_jnu_encoding), "UTF-8");
     string_array_set(arr, RAW_NDX(sun_os_patch_level), "unknown");
 

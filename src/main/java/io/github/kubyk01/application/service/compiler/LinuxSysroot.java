@@ -53,12 +53,19 @@ final class LinuxSysroot {
             throw new IllegalStateException("No automatic sysroot for '" + target.triple()
                     + "' (only glibc Linux targets). Set JNATIVE_SYSROOT to a sysroot for it.");
         }
-        String debArch = switch (triple.substring(0, triple.indexOf('-'))) {
-            case "x86_64", "amd64" -> "amd64";
-            case "aarch64", "arm64" -> "arm64";
-            default -> throw new IllegalStateException("No automatic sysroot for architecture of '"
+        String debArch = debianArch(target);
+        if (debArch == null) {
+            throw new IllegalStateException("No automatic sysroot for architecture of '"
                     + target.triple() + "'. Set JNATIVE_SYSROOT to a sysroot for it.");
+        }
+        // Debian 12 has no archive for these two, but the same libraries for its cross compilers.
+        String cross = switch (debArch) {
+            case "riscv64" -> "riscv64-linux-gnu";
+            case "ppc64" -> "powerpc64-linux-gnu";
+            default -> null;
         };
+        List<String> packages = cross == null ? PACKAGES
+                : PACKAGES.stream().map(p -> p + "-" + debArch + "-cross").toList();
 
         Path root = Paths.get(System.getProperty("user.home"), ".jnative", "sysroot", RELEASE + "-" + debArch);
         if (Files.exists(root.resolve(".complete"))) return root.toString();
@@ -66,13 +73,14 @@ final class LinuxSysroot {
         System.out.println("Downloading Linux sysroot (Debian " + RELEASE + " " + debArch + ") to " + root + " ...");
         HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
         Map<String, String[]> debs = findPackages(http,
-                MIRROR + "dists/" + RELEASE + "/main/binary-" + debArch + "/Packages.xz", PACKAGES::contains);
+                MIRROR + "dists/" + RELEASE + "/main/binary-" + (cross == null ? debArch : "all") + "/Packages.xz",
+                packages::contains);
 
         // Build in a temp dir and rename, so an interrupted download never leaves a half sysroot behind.
         Files.createDirectories(root.getParent());
         Path tmp = Files.createTempDirectory(root.getParent(), root.getFileName() + ".tmp");
         Map<Path, String> symlinks = new LinkedHashMap<>();
-        List<? extends String> jnLoop1 = PACKAGES;
+        List<? extends String> jnLoop1 = packages;
         for (String pkg : jnLoop1) {
             String[] info = debs.get(pkg);
             if (info == null) throw new IOException("Package '" + pkg + "' not found in Debian " + RELEASE + " " + debArch);
@@ -80,9 +88,29 @@ final class LinuxSysroot {
             extractDeb(downloadDeb(http, MIRROR, info), tmp, symlinks);
         }
         materializeSymlinks(tmp, symlinks);
+        if (cross != null) {
+            // Laid out like the others: usr/include, usr/lib/<name> and usr/lib/gcc/<name>.
+            Files.move(tmp.resolve("usr/" + cross + "/include"), tmp.resolve("usr/include"));
+            Files.move(tmp.resolve("usr/" + cross + "/lib"), tmp.resolve("usr/lib/" + cross));
+            Files.move(tmp.resolve("usr/lib/gcc-cross"), tmp.resolve("usr/lib/gcc"));
+        }
         rewriteLinkerScripts(tmp, root);
         publish(tmp, root, RELEASE + " " + debArch);
         return root.toString();
+    }
+
+    /** Debian's name of the target's processor, or null if Debian does not support it. */
+    static String debianArch(TargetPlatform target) {
+        return switch (target.arch()) {
+            case "x86_64" -> "amd64";
+            case "aarch64" -> "arm64";
+            case "i686" -> "i386";
+            case "armv7" -> "armhf";
+            case "riscv64", "s390x" -> target.arch();
+            case "powerpc64le" -> "ppc64el";
+            case "powerpc64" -> "ppc64";
+            default -> null;
+        };
     }
 
     static void publish(Path tmp, Path root, String marker) throws IOException {
@@ -277,7 +305,7 @@ final class LinuxSysroot {
             if (Files.size(p) > 4096) continue; // real ELF shared objects are far larger
             String text = new String(Files.readAllBytes(p), StandardCharsets.ISO_8859_1);
             if (!text.contains("GNU ld script")) continue;
-            String fixed = abs.matcher(text).replaceAll(
+            String fixed = abs.matcher(text.replaceAll("/usr/([\\w-]+-linux-gnu)/lib/", "/usr/lib/$1/")).replaceAll(
                     m -> java.util.regex.Matcher.quoteReplacement("\"" + rootPrefix + m.group(1) + "\""));
             Files.writeString(p, fixed, StandardCharsets.ISO_8859_1);
         }

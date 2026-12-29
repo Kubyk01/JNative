@@ -627,7 +627,7 @@ static void* jn_reload_main(void* unused) {
     (void)unused;
     prctl(PR_SET_NAME, "jn-reload");
     pthread_mutex_lock(&jn_code_lock);
-    int ready = jn_code_start();
+    int ready = jn_code_start(1);
     pthread_mutex_unlock(&jn_code_lock);
     if (!ready) return NULL;
     if (jn_reload_config.file) jn_reload_watch();

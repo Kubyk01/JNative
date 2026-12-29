@@ -3,12 +3,21 @@ package io.github.kubyk01.application.service.codegen.llvm.speculative_optimisat
 import io.github.kubyk01.domain.ir.*;
 
 import java.util.StringJoiner;
+import java.util.regex.Pattern;
 
 import static io.github.kubyk01.application.service.codegen.llvm.LlvmTypeMapper.toLlvmType;
 
 /** One exact argument tuple per thread and method. Deopt happens before any Java work. */
 public final class SpeculativeOptimization {
+    private static final Pattern WRAPPED = Pattern.compile("(?m)^(define [^\\n]*@([\\w.$]+)\\([^\\n]*\\n)entry:\\n"
+        + "  %state = load i8, i8\\* @__jn_spec\\.\\2\\.state\\n[\\s\\S]*?^define internal [^\\n]*@__jn_spec\\.\\2\\.body\\([^\\n]*\\n");
+
     private SpeculativeOptimization() {}
+
+    /** The functions of a unit as they were: code that is loaded into a running program cannot have thread-local variables. */
+    public static String remove(String unit) {
+        return unit.contains("@__jn_spec.") ? WRAPPED.matcher(unit).replaceAll("$1") : unit;
+    }
 
     private static boolean scalar(Type type) {
         return type.isPrimitive() && !type.isVoid();

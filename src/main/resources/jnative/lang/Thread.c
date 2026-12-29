@@ -562,7 +562,7 @@ void* __jnative_fn_java_lang_Thread_currentCarrierThread___Ljava_lang_Thread_(vo
  * =========================================================================
  */
 
-void __jnative_fn_java_lang_Thread_sleep__J(long millis) {
+void __jnative_fn_java_lang_Thread_sleep__J(int64_t millis) {
     if (millis < 0) millis = 0;
     struct timespec req, rem;
     req.tv_sec = millis / 1000;

@@ -1,5 +1,6 @@
 package io.github.kubyk01.application.service.codegen.llvm;
 
+import io.github.kubyk01.application.service.compiler.ApplicationHotCode;
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
@@ -117,10 +118,10 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     }
 
     private final Map<String, String> unitOfClass = new HashMap<>();
-    private Set<String> windowsClasses = Set.of();
+    private Set<String> applicationClasses = Set.of();
 
-    public void setWindowsClasses(Set<String> classes) {
-        windowsClasses = classes;
+    public void setApplicationClasses(Set<String> classes) {
+        applicationClasses = classes;
     }
     private Map<String, String> knownUnits = Map.of();
     private String sourceDir;
@@ -238,6 +239,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Map<String, Path> classSpools = new LinkedHashMap<>();
         Map<String, Long> classBytes = new HashMap<>();
         globalEmitter.setPatchable(HotCode.linux(targetPlatform));
+        globalEmitter.setTarget(targetPlatform);
         globalEmitter.receivers().setClassSymbols(!targetPlatform.isWindows() && !targetPlatform.isDarwin());
         globalEmitter.setAdaptorSink((className, text) -> {
             try (java.io.Writer w = openSpool(classSpools.computeIfAbsent(className, k -> spoolPath(spoolDir, k)))) {
@@ -317,9 +319,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     for (int i = group.start(); i < group.end(); i++) {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
-                        emitter.setUnwinding(!targetPlatform.isWindows());
+                        emitter.setUnwinding(!NativeAbi.jumpsToHandlers(targetPlatform));
                         emitter.setPatchable(HotCode.linux(targetPlatform));
-                        emitter.setLoopEntries(loopEntries && !targetPlatform.isWindows());
+                        emitter.setLoopEntries(loopEntries && HotCode.linux(targetPlatform));
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -485,17 +487,17 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             globalEmitter.writeEmbeddedResources(w);
         }
 
-        // Keep the application together so the Windows worker can optimize it without loading the JDK.
+        // Keep the application together so the JIT can optimize it without loading the JDK.
         List<Path> application = new ArrayList<>();
-        for (String name : windowsClasses) {
+        for (String name : applicationClasses) {
             Path spool = classSpools.remove(name);
             if (spool != null) {
                 application.add(spool);
-                unitOfClass.put(name, "_windows_app");
+                unitOfClass.put(name, ApplicationHotCode.UNIT);
             }
         }
         List<ClassUnit> classUnits = partitionClassBodies(classSpools, classBytes, maxUnitBytes, knownUnits, unitOfClass);
-        if (!application.isEmpty()) classUnits.add(new ClassUnit("_windows_app", application));
+        if (!application.isEmpty()) classUnits.add(new ClassUnit(ApplicationHotCode.UNIT, application));
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());
@@ -1419,12 +1421,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return "source_filename = \"" + sourceDir + "/" + outputDir.relativize(out).toString().replace('\\', '/') + "\"\n";
     }
 
-    private static void writeLl(Path out, String source, String prelude, String externs, String body) throws IOException {
+    private void writeLl(Path out, String source, String prelude, String externs, String body) throws IOException {
+        NativeAbi abi = new NativeAbi(targetPlatform);
         try (var w = Files.newBufferedWriter(out, StandardCharsets.UTF_8)) {
             w.write(source);
-            w.write(prelude);
-            w.write(externs);
-            w.write(body);
+            w.write(abi.adapt(prelude));
+            w.write(abi.adapt(externs));
+            w.write(abi.adapt(body));
         }
     }
 

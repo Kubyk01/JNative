@@ -273,7 +273,7 @@ static const char* jn_sym_function_name(int32_t position) { return jn_sym_name(j
 /* Inside the image, so that calls and compressed references reach it like any other static data.
  * Code grows from the start, its data from the end. Nothing is ever freed: a frame may still use it. */
 static char            jn_code_arena[JN_CODE_ARENA_SIZE] __attribute__((aligned(4096)));
-static size_t          jn_code_limit = 64u << 20;
+static size_t          jn_code_limit = JN_CODE_ARENA_SIZE;
 static size_t          jn_code_text;
 static size_t          jn_code_data;
 static pthread_mutex_t jn_code_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -289,7 +289,7 @@ typedef struct {
     const char* name;
 } JnCodeRange;
 
-#define JN_CODE_RANGES 65536
+#define JN_CODE_RANGES (1 << 20)
 static JnCodeRange jn_code_ranges[JN_CODE_RANGES];
 static uint32_t    jn_code_range_count;
 
@@ -349,22 +349,36 @@ static void jn_code_sync(void) {
 
 #include "jnative_runtime/jit/loops.c"
 
+/* What patches need must stay free however often the JIT learns. */
+static size_t jn_code_free(void) {
+    size_t used = jn_code_text + jn_code_data + jn_code_limit / 8;
+    return used < jn_code_limit ? jn_code_limit - used : 0;
+}
+
 static int jn_code_ready;
 
-static int jn_code_start(void) {
-    if (jn_code_ready) return jn_code_ready > 0;
+/* asked: somebody wants this feature by name, so its absence is worth a message. */
+static int jn_code_start(int asked) {
+    static char problem[200];
+    if (jn_code_ready != 0) {
+        if (jn_code_ready < 0 && asked) fprintf(stderr, "[jnative] cannot replace code: %s\n", problem);
+        return jn_code_ready > 0;
+    }
     jn_code_ready = -1;
-    uint64_t limit = jn_env_size("JN_JIT_ARENA", 64u << 20) & ~(uint64_t)4095;
+    uint64_t limit = jn_env_size("JN_JIT_ARENA", JN_CODE_ARENA_SIZE) & ~(uint64_t)4095;
     jn_code_limit = limit < 65536 ? 65536 : limit > JN_CODE_ARENA_SIZE ? JN_CODE_ARENA_SIZE : (size_t)limit;
     if (!jn_symbols_load()) {
-        fprintf(stderr, "[jnative] cannot replace code: the program has no symbol table (was it stripped?)\n");
-        return 0;
+        snprintf(problem, sizeof(problem), "the program has no symbol table (was it stripped?)");
+        return jn_code_start(asked);
     }
     jn_entries = calloc(jn_sym_function_count + 1, sizeof(JnEntry));
-    if (jn_entries == NULL) return 0;
+    if (jn_entries == NULL) {
+        snprintf(problem, sizeof(problem), "out of memory");
+        return jn_code_start(asked);
+    }
     if (!jn_code_protect(jn_code_arena, 4096, PROT_READ | PROT_WRITE | PROT_EXEC)) {
-        fprintf(stderr, "[jnative] cannot replace code: the system does not allow writable code (%s)\n", strerror(errno));
-        return 0;
+        snprintf(problem, sizeof(problem), "the system does not allow writable code (%s)", strerror(errno));
+        return jn_code_start(asked);
     }
     jn_code_protect(jn_code_arena, 4096, PROT_READ | PROT_EXEC);
     jn_code_barrier = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;

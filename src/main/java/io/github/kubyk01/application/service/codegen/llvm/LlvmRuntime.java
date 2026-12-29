@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.domain.ir.Type;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -345,13 +346,10 @@ public class LlvmRuntime {
             return cached;
         }
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            int v = b & 0xFF;
-            sb.append(Character.forDigit(v >>> 4, 16));
-            sb.append(Character.forDigit(v & 0xF, 16));
-        }
-        String result = sb.toString();
+        // UTF-8 has no form for half a surrogate pair: such texts would share a name.
+        boolean valid = new String(bytes, StandardCharsets.UTF_8).equals(s);
+        String result = valid ? HexFormat.of().formatHex(bytes)
+            : "u" + HexFormat.of().formatHex(s.getBytes(StandardCharsets.UTF_16BE));
         STRING_ID_CACHE.put(s, result);
         return result;
     }
