@@ -3792,7 +3792,8 @@ public class LlvmFunctionEmitter {
 
         String concatResult = newAux("concat_result");
         sb.append("  ").append(concatResult)
-                .append(" = call i8* @__jnative_concat_strings(i32 ")
+                // Without its real type, some ABIs pass variable arguments elsewhere or reserve no space for them.
+                .append(" = call i8* (i32, ...) @__jnative_concat_strings(i32 ")
                 .append(parts.size());
         for (String p : parts) {
             sb.append(", i8* ").append(p);

@@ -7254,6 +7254,19 @@ static const FunctionIndexSortedEntry* function_index_lookup(uintptr_t pc) {
 #include "jnative_runtime/jit/code.c"
 #endif
 
+#if defined(__ARM_EABI__) && !defined(_WIN32)
+/* The unwind table of the program: a function per entry (--no-merge-exidx-entries), sorted, and one after the last. */
+typedef struct {
+    uint32_t start; /* 31 bits, relative to the entry */
+    uint32_t unwind;
+} JnExidx;
+extern const JnExidx __exidx_start[], __exidx_end[];
+
+static uintptr_t jn_exidx_function(const JnExidx* e) {
+    return (uintptr_t)e + (uintptr_t)((int32_t)(e->start << 1) >> 1);
+}
+#endif
+
 static uintptr_t function_start(uintptr_t pc) {
 #if defined(_M_IX86)
     (void)pc; /* no function tables there */
@@ -7262,6 +7275,15 @@ static uintptr_t function_start(uintptr_t pc) {
     DWORD64 base = 0;
     PRUNTIME_FUNCTION f = RtlLookupFunctionEntry((DWORD64)pc - 1, &base, NULL);
     return f ? (uintptr_t)(base + f->BeginAddress) : 0;
+#elif defined(__ARM_EABI__)
+    size_t low = 0, high = (size_t)(__exidx_end - __exidx_start);
+    size_t last = high - 1;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (jn_exidx_function(&__exidx_start[middle]) < pc) low = middle + 1;
+        else high = middle;
+    }
+    return low == 0 || low > last ? 0 : jn_exidx_function(&__exidx_start[low - 1]);
 #else
     return (uintptr_t)_Unwind_FindEnclosingFunction((void*)pc);
 #endif
@@ -9074,10 +9096,11 @@ static int32_t jn_string_to_utf8(const uint8_t* src, int32_t blen, uint8_t coder
         return w;
     }
     int32_t n = blen / 2;
+    const uint16_t* units = (const uint16_t*)src;
     for (int32_t i = 0; i < n; i++) {
-        uint32_t c = (uint32_t)src[i * 2] | ((uint32_t)src[i * 2 + 1] << 8);
+        uint32_t c = units[i];
         if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n) {
-            uint32_t d = (uint32_t)src[i * 2 + 2] | ((uint32_t)src[i * 2 + 3] << 8);
+            uint32_t d = units[i + 1];
             if (d >= 0xDC00 && d <= 0xDFFF) {
                 uint32_t cp = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00);
                 out[w++] = (char)(0xF0 | (cp >> 18));
@@ -9258,10 +9281,7 @@ void* __jnative_concat_strings(int count, ...) {
             if (blen > 0) memcpy(out, src, (size_t)blen);
             out += blen;
         } else {
-            for (int32_t j = 0; j < blen; j++, out += 2) {
-                out[0] = src[j];
-                out[1] = 0;
-            }
+            for (int32_t j = 0; j < blen; j++, out += 2) *(uint16_t*)out = src[j];
         }
     }
     va_end(args);

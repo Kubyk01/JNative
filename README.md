@@ -56,7 +56,7 @@ The target is selected with `--target` and/or `--data-layout`, or auto-detected 
 
 These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout.
 
-JIT and hot reload work on every glibc Linux, MSVC Windows and macOS target in the table. x86-64 glibc Linux optimizes groups of methods from the whole program. The other targets optimize the methods of the application with the LLVM library of the machine that runs the program.
+Every glibc Linux, MSVC Windows and macOS target in the table is built with JIT and hot reload. x86-64 glibc Linux optimizes groups of methods from the whole program. The other targets optimize the methods of the application with the LLVM library of the machine that runs the program.
 
 | Target | Needs |
 | --- | --- |
@@ -68,6 +68,14 @@ JIT and hot reload work on every glibc Linux, MSVC Windows and macOS target in t
 | Big-endian POWER | GNU ld for `powerpc64-linux-gnu`; LLD does not support this ABI, so there is no LTO |
 
 A program without a usable LLVM library keeps its ahead-of-time code. Set `JN_LLVM_LIBRARY` to choose another library.
+
+A test program with exceptions, virtual calls, objects and texts was checked against Java on these targets, with the JIT on and off, and with a reload there and back:
+
+| Target | Checked |
+| --- | --- |
+| Linux x86-64 and i686, Windows x64 and i686 | on real hardware |
+| Linux AArch64, ARMv7, RISC-V, POWER (both byte orders), s390x | in QEMU |
+| macOS (both processors), Windows ARM64 | only compiled and linked, **never run** |
 
 The Java heap is limited to 32 GB, on 32-bit targets to what the address space holds.
 

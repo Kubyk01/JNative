@@ -364,6 +364,8 @@ public class Compiler implements CompilerPort {
                 linkCmd.add("-Wl,--disable-high-entropy-va");
             } else if (!target.isDarwin()) {
                 linkCmd.add("-no-pie");
+                // The runtime finds the start of a function in this table.
+                if (target.arch().equals("armv7")) linkCmd.add("-Wl,--no-merge-exidx-entries");
             }
             appendRuntimeImageLayout(linkCmd, target, tempDir);
             for (Path ll : llPaths) {

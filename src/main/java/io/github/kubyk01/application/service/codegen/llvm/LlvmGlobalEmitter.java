@@ -4841,7 +4841,8 @@ public class LlvmGlobalEmitter {
                 .append(", i8* ").append(ensureStringConstantPtr(strConsts, className)).append(pad)
                 .append(instanceVtable != null && !isPrimitive && !isArrayPseudoClass
                     ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null").append(pad)
-                .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null").append(pad)
+                // C reads the whole slot, Java only its first byte.
+                .append(isPrimitive ? ", i8* inttoptr (i64 " + (bigEndian ? 1L << 56 : 1) + " to i8*)" : ", i8* null").append(pad)
                 .append(", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0")
                 .append(", [").append(JNativeLayout.JN_CLASS_RESERVED_SLOTS).append(" x i32] zeroinitializer")
                 .append(" }, align 16\n");
