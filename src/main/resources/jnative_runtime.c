@@ -4968,7 +4968,8 @@ static void jn_turn_send(int64_t now) {
         setsockopt(jn_turn.fd[i], IPPROTO_TCP, TCP_CORK, &off, sizeof(off));
     }
     jn_turn.n = 0;
-    if (kept && now - jn_turn.since > JN_TURN_NS) jn_turn.direct = 1000;
+    // A scheduling delay can make one turn slow. Retry batching after a few turns.
+    if (kept && now - jn_turn.since > JN_TURN_NS) jn_turn.direct = 5;
     else if (jn_turn.direct > 0) jn_turn.direct--;
     errno = error;
 }
