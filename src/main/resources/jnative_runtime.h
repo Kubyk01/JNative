@@ -1395,8 +1395,6 @@ extern void* __jnative_concat_strings(int count, ...);
 
 extern void* __jnative_value_to_string_int(int32_t v);
 extern void* __jnative_value_to_string_long(int64_t v);
-extern void* __jnative_value_to_string_float(float v);
-extern void* __jnative_value_to_string_double(double v);
 extern void* __jnative_value_to_string_boolean(int32_t v);
 extern void* __jnative_value_to_string_char(int32_t v);
 extern void* __jnative_value_to_string_byte(int32_t v);

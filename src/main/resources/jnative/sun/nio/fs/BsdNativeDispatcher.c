@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 extern void jn_throw_unix_exception(int error);
+extern void jn_set_mount_field(void* entry, const char* field, const char* text);
 
 typedef struct {
     struct statfs* mounts;
@@ -45,19 +46,14 @@ int64_t __jnative_fn_sun_nio_fs_BsdNativeDispatcher_getfsstat___J(void) {
     return (int64_t)(intptr_t)all;
 }
 
-static void set_bytes(void* entry, const char* field, const char* text) {
-    int offset = jnative_field_offset(jnative_class_by_name("sun/nio/fs/UnixMountEntry"), field);
-    if (offset >= 0) __jnative_rc_store_ref((char*)entry + offset, jnative_byte_array(text, (int32_t)strlen(text)), entry);
-}
-
 int32_t __jnative_fn_sun_nio_fs_BsdNativeDispatcher_fsstatEntry__JLsun_nio_fs_UnixMountEntry__I(int64_t value, void* entry) {
     Mounts* all = (Mounts*)(intptr_t)value;
     if (all == NULL || all->next >= all->count) return -1;
     struct statfs* mount = &all->mounts[all->next++];
-    set_bytes(entry, "name", mount->f_mntfromname);
-    set_bytes(entry, "dir", mount->f_mntonname);
-    set_bytes(entry, "fstype", mount->f_fstypename);
-    set_bytes(entry, "opts", mount->f_flags & MNT_RDONLY ? "ro" : "");
+    jn_set_mount_field(entry, "name", mount->f_mntfromname);
+    jn_set_mount_field(entry, "dir", mount->f_mntonname);
+    jn_set_mount_field(entry, "fstype", mount->f_fstypename);
+    jn_set_mount_field(entry, "opts", mount->f_flags & MNT_RDONLY ? "ro" : "");
     return 0;
 }
 

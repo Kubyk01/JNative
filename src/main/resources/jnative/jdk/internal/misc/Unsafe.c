@@ -508,36 +508,37 @@ void __jnative_fn_jdk_internal_misc_Unsafe_putFloat__JF_V(void* this_unsafe, int
 double __jnative_fn_jdk_internal_misc_Unsafe_getDouble__J_D(void* this_unsafe, int64_t addr) { (void)this_unsafe; return *(double*)(uintptr_t)addr; }
 void __jnative_fn_jdk_internal_misc_Unsafe_putDouble__JD_V(void* this_unsafe, int64_t addr, double x) { (void)this_unsafe; *(double*)(uintptr_t)addr = x; }
 
-/* ---- Memory management ---- */
-void* __jnative_fn_jdk_internal_misc_Unsafe_allocateMemory__J_J(void* this_unsafe, int64_t bytes) {
+/* ---- Memory management ----
+ * Addresses are Java longs: 64 bits wide on 32-bit processors too. */
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_allocateMemory__J_J(void* this_unsafe, int64_t bytes) {
     (void)this_unsafe;
-    if (bytes < 0) return NULL;
+    if (bytes < 0) return 0;
     void* p = malloc((size_t)bytes);
     if (!p) __jnative_throw_exception(NULL);
-    return p;
+    return (int64_t)(uintptr_t)p;
 }
-void* __jnative_fn_jdk_internal_misc_Unsafe_reallocateMemory__JJ_J(void* this_unsafe, void* addr, int64_t bytes) {
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_reallocateMemory__JJ_J(void* this_unsafe, int64_t addr, int64_t bytes) {
     (void)this_unsafe;
-    if (bytes < 0) return NULL;
-    void* p = realloc(addr, (size_t)bytes);
+    if (bytes < 0) return 0;
+    void* p = realloc((void*)(uintptr_t)addr, (size_t)bytes);
     if (!p) __jnative_throw_exception(NULL);
-    return p;
+    return (int64_t)(uintptr_t)p;
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_freeMemory__J_V(void* this_unsafe, void* addr) {
+void __jnative_fn_jdk_internal_misc_Unsafe_freeMemory__J_V(void* this_unsafe, int64_t addr) {
     (void)this_unsafe;
-    free(addr);
+    free((void*)(uintptr_t)addr);
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_setMemory__JJB_V(void* this_unsafe, void* addr, int64_t bytes, int8_t value) {
+void __jnative_fn_jdk_internal_misc_Unsafe_setMemory__JJB_V(void* this_unsafe, int64_t addr, int64_t bytes, int8_t value) {
     (void)this_unsafe;
-    memset(addr, value, (size_t)bytes);
+    memset((void*)(uintptr_t)addr, value, (size_t)bytes);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_setMemory__Ljava_lang_Object_JJBB_V(void* this_unsafe, void* obj, int64_t offset, int64_t bytes, int8_t value) {
     (void)this_unsafe;
     memset(effective_address(obj, offset), value, (size_t)bytes);
 }
-void __jnative_fn_jdk_internal_misc_Unsafe_copyMemory__JJJ_V(void* this_unsafe, void* src, void* dst, int64_t bytes) {
+void __jnative_fn_jdk_internal_misc_Unsafe_copyMemory__JJJ_V(void* this_unsafe, int64_t src, int64_t dst, int64_t bytes) {
     (void)this_unsafe;
-    memmove(dst, src, (size_t)bytes);
+    memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)bytes);
 }
 void __jnative_fn_jdk_internal_misc_Unsafe_copyMemory__Ljava_lang_Object_JLjava_lang_Object_JJ_V(
         void* this_unsafe,
@@ -1063,17 +1064,28 @@ void __jnative_fn_jdk_internal_misc_Unsafe_copyMemory0__Ljava_lang_Object_JLjava
 /*
  * long allocateMemory0(long bytes)
  *
- * JDK 17+ name of allocateMemory. Same contract: returns a raw malloc'd
- * buffer of the requested size, or throws on failure. Negative sizes are
- * rejected before the allocator is touched so no size_t wrap-around can
- * produce a huge under-allocation.
+ * JDK 17+ name of allocateMemory. Java checks the size before the call and
+ * throws the OutOfMemoryError when the result is 0.
  */
-void* __jnative_fn_jdk_internal_misc_Unsafe_allocateMemory0__J_J(void* this_unsafe, int64_t bytes) {
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_allocateMemory0__J_J(void* this_unsafe, int64_t bytes) {
     (void)this_unsafe;
-    if (bytes < 0) return NULL;
-    void* p = malloc((size_t)bytes);
-    if (!p) __jnative_throw_exception(NULL);
-    return p;
+    return (int64_t)(uintptr_t)malloc((size_t)bytes);
+}
+
+/* The caller throws the OutOfMemoryError. */
+int64_t __jnative_fn_jdk_internal_misc_Unsafe_reallocateMemory0__JJ_J(void* this_unsafe, int64_t addr, int64_t bytes) {
+    (void)this_unsafe;
+    return (int64_t)(uintptr_t)realloc((void*)(uintptr_t)addr, (size_t)bytes);
+}
+
+int32_t __jnative_fn_jdk_internal_misc_Unsafe_getLoadAverage0___DI_I(void* this_unsafe, void* averages, int32_t count) {
+    (void)this_unsafe;
+#ifdef _WIN32
+    (void)averages; (void)count;
+    return -1;
+#else
+    return getloadavg((double*)jnative_array_data(averages), count);
+#endif
 }
 
 /*
@@ -1100,9 +1112,9 @@ void __jnative_fn_jdk_internal_misc_Unsafe_setMemory0__Ljava_lang_Object_JJB_V(
  * example, invoking a registered cleaner on the freed block) only has to
  * happen in one place.
  */
-void __jnative_fn_jdk_internal_misc_Unsafe_freeMemory0__J_V(void* this_unsafe, void* addr) {
+void __jnative_fn_jdk_internal_misc_Unsafe_freeMemory0__J_V(void* this_unsafe, int64_t addr) {
     (void)this_unsafe;
-    free(addr);
+    free((void*)(uintptr_t)addr);
 }
 
 /*

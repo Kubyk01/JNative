@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.analyzer.reachabilityanalysis;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.analyzer.ssa.MethodTranslator;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
@@ -478,6 +479,14 @@ public class MethodBytecodeVisitor extends ClassVisitor {
                         implHandle.getDesc()
                     );
                     addMethodWithContext(implRef, reachableFromUser);
+                }
+            }
+            if (MethodTranslator.joinsStrings(bsm)) {
+                for (org.objectweb.asm.Type type : org.objectweb.asm.Type.getArgumentTypes(desc)) {
+                    MethodReference toText = MethodTranslator.decimalToText(type);
+                    if (toText == null) continue;
+                    addMethodWithContext(toText, reachableFromUser);
+                    analysis.triggerClinit(toText.getOwner(), reachableFromUser);
                 }
             }
             super.visitInvokeDynamicInsn(name, desc, bsm, bsmArgs);

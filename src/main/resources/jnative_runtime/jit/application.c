@@ -744,6 +744,7 @@ static int install(const unsigned char *ir, size_t size) {
     InitializeMCJITCompilerOptions(&options, sizeof(options));
     options.level = 3;
     options.code_model = g->code_model;
+    options.no_frame_pointer_elimination = 1; /* Otherwise it takes the frame pointers from all methods, and stack walks skip callers. */
     options.memory = CreateSimpleMCJITMemoryManager(g, allocate_code, allocate_data, make_executable, keep_memory);
     int failed = CreateMCJITCompilerForModule(&engine, module, &options, sizeof(options), &message);
     module = NULL; /* The engine builder takes ownership even on failure. */

@@ -4,7 +4,7 @@ import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.C
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
-import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.application.service.reload.ReloadRefusedException;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
@@ -3845,6 +3845,9 @@ public class LlvmGlobalEmitter {
         if ("java/lang/Class".equals(className)) {
             Integer mapped = JAVA_LANG_CLASS_FIELD_OFFSETS.get(fieldName);
             if (mapped != null) {
+                // C keeps an int there, Java 25 reads a char: its half is the second one on big-endian processors.
+                FieldNode declared = resolver.getField(className, fieldName);
+                if (bigEndian && fieldName.equals("modifiers") && declared != null && "C".equals(declared.getDescriptor())) mapped += 2;
                 fieldOffsets.put(key, mapped);
                 return mapped;
             }

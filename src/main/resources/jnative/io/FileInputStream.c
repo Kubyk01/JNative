@@ -11,6 +11,7 @@
 #if defined(_WIN32)
 #  include <io.h>
 #else
+#  include <sys/ioctl.h>
 #  include <unistd.h>
 #endif
 
@@ -142,19 +143,11 @@ int64_t __jnative_fn_java_io_FileInputStream_skip0__J_J(
     int32_t fd = fis_raw_fd(this_fis);
     if (fd < 0) fis_throw_io("stream closed");
 
+    /* Java can go past the end of the file here. */
     int64_t cur = fis_lseek(fd, 0, SEEK_CUR);
-    if (cur < 0) fis_throw_io("lseek failed");
-
-    int64_t end = fis_lseek(fd, 0, SEEK_END);
-    if (end < 0) fis_throw_io("lseek failed");
-
-    int64_t target = cur + n;
-    if (target > end) target = end;
-
-    int64_t actual = fis_lseek(fd, target, SEEK_SET);
-    if (actual < 0) fis_throw_io("lseek failed");
-
-    return actual - cur;
+    int64_t end = cur < 0 ? -1 : fis_lseek(fd, n, SEEK_CUR);
+    if (end < 0) fis_throw_io("Seek error");
+    return end - cur;
 }
 
 int32_t __jnative_fn_java_io_FileInputStream_available0___I(void* this_fis) {
@@ -162,6 +155,14 @@ int32_t __jnative_fn_java_io_FileInputStream_available0___I(void* this_fis) {
 
     int32_t fd = fis_raw_fd(this_fis);
     if (fd < 0) fis_throw_io("stream closed");
+
+#ifndef _WIN32
+    /* A pipe, a socket or a terminal has no position. */
+    struct stat st;
+    int waiting;
+    if (fstat(fd, &st) == 0 && (S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))
+        && ioctl(fd, FIONREAD, &waiting) == 0) return waiting;
+#endif
 
     int64_t cur = fis_lseek(fd, 0, SEEK_CUR);
     if (cur < 0) fis_throw_io("lseek failed");

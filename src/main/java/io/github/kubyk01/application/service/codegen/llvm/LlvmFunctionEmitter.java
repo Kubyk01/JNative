@@ -3827,6 +3827,7 @@ public class LlvmFunctionEmitter {
             case org.objectweb.asm.Type.CHAR -> Type.CHAR;
             case org.objectweb.asm.Type.BYTE -> Type.BYTE;
             case org.objectweb.asm.Type.SHORT -> Type.SHORT;
+            case org.objectweb.asm.Type.INT -> Type.INT;
             default -> arg.getType();
         };
         String ref = getLlvmValue(sb, arg);
@@ -3873,21 +3874,8 @@ public class LlvmFunctionEmitter {
             return res;
         }
 
-        if (t == Type.FLOAT) {
-            String res = newAux("to_str");
-            sb.append("  ").append(res).append(" = call i8* @__jnative_value_to_string_float(float ")
-                    .append(ref).append(")\n");
-            return res;
-        }
-
-        if (t == Type.DOUBLE) {
-            String res = newAux("to_str");
-            sb.append("  ").append(res).append(" = call i8* @__jnative_value_to_string_double(double ")
-                    .append(ref).append(")\n");
-            return res;
-        }
-
-        return emitLiteralString(sb, "");
+        // MethodTranslator has turned float and double into text already.
+        throw new IllegalStateException("Cannot join " + declared + " to a string");
     }
 
     private Object[] parseConstants(String packed) {

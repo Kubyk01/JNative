@@ -142,6 +142,7 @@ typedef SRWLOCK          jn_lock_t;
 typedef CONDITION_VARIABLE jn_cond_t;
 typedef INIT_ONCE        jn_once_t;
 typedef DWORD            jn_tls_key_t;
+#define JN_TLS_DESTRUCTOR WINAPI /* Windows calls it at the end of a thread */
 
 #  define JN_LOCK_INIT  SRWLOCK_INIT
 #  define JN_COND_INIT  CONDITION_VARIABLE_INIT
@@ -169,7 +170,7 @@ void jn_cond_broadcast (jn_cond_t*);
 
 int  jn_once(jn_once_t*, void (*fn)(void));
 
-int  jn_tls_key_create(jn_tls_key_t* k, void (*destructor)(void*));
+int  jn_tls_key_create(jn_tls_key_t* k, void (JN_TLS_DESTRUCTOR *destructor)(void*));
 void* jn_tls_get(jn_tls_key_t k);
 int  jn_tls_set(jn_tls_key_t k, void* v);
 
@@ -181,6 +182,7 @@ typedef pthread_mutex_t jn_lock_t;
 typedef pthread_cond_t  jn_cond_t;
 typedef pthread_once_t  jn_once_t;
 typedef pthread_key_t   jn_tls_key_t;
+#define JN_TLS_DESTRUCTOR
 
 #  define JN_LOCK_INIT  PTHREAD_MUTEX_INITIALIZER
 #  define JN_COND_INIT  PTHREAD_COND_INITIALIZER
@@ -257,15 +259,17 @@ typedef jn_mutex_t jn_recmutex_t;
    typedef INIT_ONCE jn_once_t;
 #  define JN_ONCE_INIT INIT_ONCE_STATIC_INIT
    typedef DWORD     jn_tls_key_t;
+#  define JN_TLS_DESTRUCTOR WINAPI
 
    int   jn_once(jn_once_t*, void (*fn)(void));
-   int   jn_tls_key_create(jn_tls_key_t* k, void (*destructor)(void*));
+   int   jn_tls_key_create(jn_tls_key_t* k, void (JN_TLS_DESTRUCTOR *destructor)(void*));
    void* jn_tls_get(jn_tls_key_t k);
    int   jn_tls_set(jn_tls_key_t k, void* v);
 #else
    typedef pthread_once_t jn_once_t;
 #  define JN_ONCE_INIT PTHREAD_ONCE_INIT
    typedef pthread_key_t  jn_tls_key_t;
+#  define JN_TLS_DESTRUCTOR
 
    static inline int jn_once(jn_once_t* o, void (*fn)(void)) {
        return pthread_once(o, fn);
@@ -356,6 +360,10 @@ typedef struct {
 int  jn_dladdr(void* addr, jn_dl_info* info);
 void jn_dl_info_free(jn_dl_info* info);
 int  jn_backtrace(void** buffer, int size);
+#ifdef _WIN32
+/* Every step costs a table lookup there. The walk ends when visit returns 0. */
+void jn_walk_stack(int (*visit)(void* pc, void* data), void* data);
+#endif
 
 /* ==================================================================
  *  5. FATAL SIGNAL / SEH HANDLER

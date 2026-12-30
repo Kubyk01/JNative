@@ -133,9 +133,10 @@ class ApplicationHotCodeTest {
                 return fn_Test_value(10)==75 ? 0 : 3;
             }
             """);
-        Process build = new ProcessBuilder(llvm.resolve("clang.exe").toString(), "-O2", "-flto=thin", "-fuse-ld=lld",
-            "-D_CRT_SECURE_NO_WARNINGS", "-ladvapi32", main.toString(), units.getFirst().toString(),
-            worker.toString(), "-o", exe.toString()).directory(dir.toFile()).redirectErrorStream(true).start();
+        var command = new ArrayList<>(List.of(llvm.resolve("clang.exe").toString(), "-O2", "-flto=thin", "-fuse-ld=lld",
+            "-D_CRT_SECURE_NO_WARNINGS", "-ladvapi32", main.toString(), worker.toString(), "-o", exe.toString()));
+        for (Path unit : units) command.add(unit.toString());
+        Process build = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true).start();
         String diagnostics = new String(build.getInputStream().readAllBytes());
         assertEquals(0, build.waitFor(), diagnostics);
         var run = new ProcessBuilder(exe.toString()).directory(dir.toFile()).redirectErrorStream(true);

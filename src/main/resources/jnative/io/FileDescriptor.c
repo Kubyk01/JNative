@@ -36,19 +36,22 @@ void __jnative_fn_java_io_FileDescriptor_sync___V(void* this_fd) {
     }
 
     int32_t fd = jnative_fd_of(this_fd);
-    if (fd < 0) {
-        return;
-    }
+    if (fd < 0) fd_throw_io("sync failed");
 
 #if defined(_WIN32)
     if (_commit(fd) < 0) {
         fd_throw_io("fsync failed");
     }
 #else
-    if (fsync(fd) < 0) {
-        fd_throw_io("fsync failed");
+    if (JN_BLOCKING(fsync(fd)) < 0) {
+        fd_throw_io("sync failed");
     }
 #endif
+}
+
+/* The name since JDK 21. */
+void __jnative_fn_java_io_FileDescriptor_sync0___V(void* this_fd) {
+    __jnative_fn_java_io_FileDescriptor_sync___V(this_fd);
 }
 
 /*

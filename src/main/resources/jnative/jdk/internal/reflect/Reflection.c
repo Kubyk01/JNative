@@ -258,8 +258,6 @@ static struct ReflectionClass* class_for_active_clinit(void) {
     return cls;
 }
 
-#if defined(__linux__) || defined(__APPLE__) || defined(__unix__) || defined(__unix)
-
 typedef struct {
     unsigned depth;
     struct ReflectionClass* caller;
@@ -289,6 +287,8 @@ static struct ReflectionClass* caller_class_at(uintptr_t pc) {
     return cls;
 }
 
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__) || defined(__unix)
+
 static _Unwind_Reason_Code jn_caller_frame(struct _Unwind_Context* ctx, void* data) {
     JnCallerWalk* walk = data;
     if (walk->depth++ >= JNATIVE_MAX_FRAMES) return _URC_END_OF_STACK;
@@ -316,36 +316,17 @@ static struct ReflectionClass* find_first_java_caller(void) {
 
 #elif defined(_WIN32)
 
+static int jn_caller_frame(void* pc, void* data) {
+    JnCallerWalk* walk = data;
+    walk->caller = caller_class_at((uintptr_t)pc);
+    return walk->caller == NULL && ++walk->depth < JNATIVE_MAX_FRAMES;
+}
+
 __attribute__((noinline))
 static struct ReflectionClass* find_first_java_caller(void) {
-    void* frames[JNATIVE_MAX_FRAMES];
-    int n = jn_backtrace(frames, JNATIVE_MAX_FRAMES);
-
-    for (int i = 0; i < n; i++) {
-        const char* sym = NULL;
-        struct ReflectionClass* entry_cls = NULL;
-
-        if (!__jnative_function_at_address((uintptr_t)frames[i],
-                                            &sym, &entry_cls)) {
-            continue;
-        }
-
-        if (!is_java_frame_symbol(sym)) continue;
-
-        if (has_prefix(sym, JNATIVE_LAZY_CLINIT_PREFIX)) {
-            struct ReflectionClass* cls = class_for_active_clinit();
-            if (cls != NULL) return cls;
-            continue;
-        }
-
-        if (is_service_frame_symbol(sym)) continue;
-
-        if (entry_cls != NULL) return entry_cls;
-
-        struct ReflectionClass* cls = class_for_symbol(sym);
-        if (cls != NULL) return cls;
-    }
-    return NULL;
+    JnCallerWalk walk = {0};
+    jn_walk_stack(jn_caller_frame, &walk);
+    return walk.caller;
 }
 
 #else

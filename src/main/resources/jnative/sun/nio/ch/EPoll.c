@@ -32,11 +32,22 @@
 #  include <unistd.h>
 #  include <sys/epoll.h>
 #  include <errno.h>
+#  include <string.h>
+#  include <stdio.h>
 #endif
 
 #include "jnative_runtime.h"
 
 #if defined(__linux__)
+
+#define IOS_INTERRUPTED (-3)
+
+__attribute__((noreturn))
+static void epoll_throw(const char* what) {
+    char text[256];
+    snprintf(text, sizeof(text), "%s: %s", what, strerror(errno));
+    __jnative_throw_exception(__jnative_construct_exception("vtable_java_io_IOException", text));
+}
 
 /* -------------------------------------------------------------------------
  * static native int create();
@@ -46,14 +57,14 @@
 int32_t __jnative_fn_sun_nio_ch_EPoll_create___I(void)
 {
     int fd = epoll_create1(EPOLL_CLOEXEC);
-    if (fd < 0) {
-        __jnative_throw_exception(NULL);
-    }
+    if (fd < 0) epoll_throw("epoll_create1 failed");
     return (int32_t)fd;
 }
 
 /* -------------------------------------------------------------------------
  * static native int ctl(int epfd, int opcode, int fd, int events);
+ *
+ * Returns the error number: the callers expect some of them.
  * ----------------------------------------------------------------------- */
 int32_t __jnative_fn_sun_nio_ch_EPoll_ctl__IIII_I(
         int32_t epfd, int32_t opcode, int32_t fd, int32_t events)
@@ -62,11 +73,7 @@ int32_t __jnative_fn_sun_nio_ch_EPoll_ctl__IIII_I(
     ev.events  = (uint32_t)events;
     ev.data.fd = fd;
 
-    int rc = epoll_ctl(epfd, opcode, fd, &ev);
-    if (rc < 0) {
-        __jnative_throw_exception(NULL);
-    }
-    return 0;
+    return epoll_ctl(epfd, opcode, fd, &ev) == 0 ? 0 : errno;
 }
 
 /* -------------------------------------------------------------------------
@@ -89,15 +96,11 @@ int32_t __jnative_fn_sun_nio_ch_EPoll_wait__IJII_I(
         return 0;
     }
 
-    int n;
-    do {
-        n = JN_BLOCKING(epoll_wait(epfd, events, numfds, timeout));
-    } while (n < 0 && errno == EINTR);
-
-    if (n < 0) {
-        __jnative_throw_exception(NULL);
-    }
-    return (int32_t)n;
+    int n = JN_BLOCKING(epoll_wait(epfd, events, numfds, timeout));
+    if (n >= 0) return (int32_t)n;
+    /* The caller waits again, for the rest of its time. */
+    if (errno == EINTR) return IOS_INTERRUPTED;
+    epoll_throw("epoll_wait failed");
 }
 
 /* -------------------------------------------------------------------------

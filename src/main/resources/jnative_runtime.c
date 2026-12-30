@@ -5716,6 +5716,20 @@ static void jn_drop_file_pages(uintptr_t lo, uintptr_t hi, int pagemap) {
     if (start != 0) madvise((void*)start, lo - start, MADV_DONTNEED);
 }
 
+/* An emulator hands out the pagemap of the host: its byte order and addresses need not be ours. Pages written here must look written. */
+static int jn_pagemap_usable(int pagemap) {
+    enum { PROBES = 4 };
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char* probe = mmap(NULL, PROBES * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED) return 0;
+    for (int i = 0; i < PROBES; i++) *(volatile char*)(probe + i * page) = 1;
+    uint64_t entries[PROBES];
+    int usable = pread(pagemap, entries, sizeof(entries), (off_t)((uintptr_t)probe / page * 8)) == (ssize_t)sizeof(entries);
+    for (int i = 0; usable && i < PROBES; i++) usable = entries[i] >> 57 == 64;    /* present, not swapped, no file, four bits that are always 0 */
+    munmap(probe, PROBES * page);
+    return usable;
+}
+
 static int jn_drop_startup_segment(struct dl_phdr_info* info, size_t size, void* data) {
     (void)size;
     if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0') return 0;
@@ -5733,7 +5747,7 @@ static int jn_drop_startup_segment(struct dl_phdr_info* info, size_t size, void*
 void __jnative_release_startup_memory(void) {
     int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pagemap >= 0) {
-        dl_iterate_phdr(jn_drop_startup_segment, &pagemap);
+        if (jn_pagemap_usable(pagemap)) dl_iterate_phdr(jn_drop_startup_segment, &pagemap);
         close(pagemap);
     }
 #if defined(__GLIBC__)
@@ -7388,6 +7402,7 @@ int64_t __jnative_function_row(uintptr_t pc) {
     if (pc < jnative_static_low || pc >= jnative_static_high) {
         pc = jn_moved_code(pc);
         if (pc <= 1) return -1;
+        pc++; /* The lookup takes return addresses: at its very start it would find the function before. */
     }
     uint64_t offset = pc - jnative_static_low;
     if (offset >> 32) return function_row_lookup(pc);
@@ -9070,7 +9085,7 @@ typedef struct { char* buf[JN_UTF8_RING]; size_t cap[JN_UTF8_RING]; int next; } 
 static jn_tls_key_t jn_utf8_ring_key;
 static jn_once_t jn_utf8_ring_once = JN_ONCE_INIT;
 
-static void jn_utf8_ring_destroy(void* p) {
+static void JN_TLS_DESTRUCTOR jn_utf8_ring_destroy(void* p) {
     if (p == NULL) return;
     JnUtf8Ring* r = (JnUtf8Ring*)p;
     for (int i = 0; i < JN_UTF8_RING; i++) free(r->buf[i]);
@@ -9183,7 +9198,7 @@ static jn_once_t tls_cstr_key_once = JN_ONCE_INIT;
 
 typedef struct { char* buf; size_t cap; } TlsCstrBuf;
 
-static void tls_cstr_destroy(void* p) {
+static void JN_TLS_DESTRUCTOR tls_cstr_destroy(void* p) {
     if (p != NULL) {
         TlsCstrBuf* t = (TlsCstrBuf*)p;
         free(t->buf);
@@ -9250,7 +9265,12 @@ static uint32_t __jnative_string_hash(void* s) {
 }
 
 static const uint8_t* jn_string_payload(void* s, int32_t* blen, uint8_t* coder) {
-    void* value = s != NULL ? JN_FIELD_REF(s, JN_OFF(String_value)) : NULL;
+    if (s == NULL) {
+        *blen = 4;
+        *coder = 0;
+        return (const uint8_t*)"null";
+    }
+    void* value = JN_FIELD_REF(s, JN_OFF(String_value));
     *blen = value != NULL ? *(int32_t*)((char*)value + JAVA_ARR_LENGTH_OFFSET) : 0;
     *coder = *blen > 0 ? *(uint8_t*)((char*)s + JN_OFF(String_coder)) : 0;
     return (const uint8_t*)value + JAVA_ARR_HDR;
@@ -9299,16 +9319,6 @@ void* __jnative_value_to_string_int(int32_t v) {
 void* __jnative_value_to_string_long(int64_t v) {
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%lld", (long long)v);
-    return __jnative_make_string_obj(buf, n);
-}
-void* __jnative_value_to_string_float(float v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%g", (double)v);
-    return __jnative_make_string_obj(buf, n);
-}
-void* __jnative_value_to_string_double(double v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%g", v);
     return __jnative_make_string_obj(buf, n);
 }
 void* __jnative_value_to_string_boolean(int32_t v) {

@@ -75,7 +75,8 @@ A test program with exceptions, virtual calls, objects and texts was checked aga
 | --- | --- |
 | Linux x86-64 and i686, Windows x64 and i686 | on real hardware |
 | Linux AArch64, ARMv7, RISC-V, POWER (both byte orders), s390x | in QEMU |
-| macOS (both processors), Windows ARM64 | only compiled and linked, **never run** |
+| Windows ARM64 | in QEMU with Wine |
+| macOS (both processors) | only compiled and linked, **never run** |
 
 The Java heap is limited to 32 GB, on 32-bit targets to what the address space holds.
 

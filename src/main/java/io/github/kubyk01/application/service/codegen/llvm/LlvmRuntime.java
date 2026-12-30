@@ -265,8 +265,6 @@ public class LlvmRuntime {
 
             declare i8* @__jnative_value_to_string_int(i32)
             declare i8* @__jnative_value_to_string_long(i64)
-            declare i8* @__jnative_value_to_string_float(float)
-            declare i8* @__jnative_value_to_string_double(double)
             declare i8* @__jnative_value_to_string_boolean(i32)
             declare i8* @__jnative_value_to_string_char(i32)
             declare i8* @__jnative_value_to_string_byte(i32)

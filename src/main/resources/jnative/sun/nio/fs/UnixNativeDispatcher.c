@@ -1661,15 +1661,106 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_llistxattr0__JJI_I(
     return (r < 0) ? -errno : (int32_t)r;
 }
 
-/* User / group lookups: return NULL (JDK 21 byte[] form). */
-void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrgid0__I__B(int32_t gid)
-{ (void)gid; return NULL; }
+/*
+ * Looks up a user or a group by its name, or by its number when `name` is NULL.
+ * Returns the error number, 0 also when there is no such entry (then `found` stays NULL).
+ */
+#define JN_LOOKUP(function, record, by_name, by_number)                                               \
+static int function(const char* name, uint32_t number, struct record* entry, char** memory, struct record** found) { \
+    *memory = NULL;                                                                                   \
+    *found = NULL;                                                                                    \
+    for (size_t size = 1024; ; size *= 2) {                                                           \
+        char* larger = realloc(*memory, size);                                                        \
+        if (larger == NULL) return ENOMEM;                                                            \
+        *memory = larger;                                                                             \
+        int error = name != NULL ? by_name(name, entry, larger, size, found)                          \
+                                 : by_number(number, entry, larger, size, found);                     \
+        if (error == EINTR) size /= 2;                                                                \
+        else if (error != ERANGE) return error;                                                       \
+    }                                                                                                 \
+}
+JN_LOOKUP(find_user, passwd, getpwnam_r, getpwuid_r)
+JN_LOOKUP(find_group, group, getgrnam_r, getgrgid_r)
+
+/* The caller shows the number instead when there is no name. */
+static void* name_or_throw(int error, const char* name, char* memory) {
+    void* bytes = name != NULL && *name != '\0' ? jnative_byte_array(name, (int32_t)strlen(name)) : NULL;
+    free(memory);
+    if (bytes == NULL) throw_unix_exception(error != 0 ? error : ENOENT);
+    return bytes;
+}
+
+/* These errors only say that there is no such name. */
+static int32_t number_or_throw(int error, int64_t number, char* memory) {
+    free(memory);
+    if (error != 0 && error != ENOENT && error != ESRCH && error != EBADF && error != EPERM) throw_unix_exception(error);
+    return (int32_t)number;
+}
+
 void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getpwuid0__I__B(int32_t uid)
-{ (void)uid; return NULL; }
-void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrnam0___B__B(void* name)
-{ (void)name; return NULL; }
-void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getpwnam0___B__B(void* name)
-{ (void)name; return NULL; }
+{
+    struct passwd entry, *found;
+    char* memory;
+    int error = find_user(NULL, (uint32_t)uid, &entry, &memory, &found);
+    return name_or_throw(error, found != NULL ? found->pw_name : NULL, memory);
+}
+void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrgid0__I__B(int32_t gid)
+{
+    struct group entry, *found;
+    char* memory;
+    int error = find_group(NULL, (uint32_t)gid, &entry, &memory, &found);
+    return name_or_throw(error, found != NULL ? found->gr_name : NULL, memory);
+}
+int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getpwnam0__J_I(int64_t name)
+{
+    struct passwd entry, *found;
+    char* memory;
+    int error = find_user((const char*)(intptr_t)name, 0, &entry, &memory, &found);
+    return number_or_throw(error, found != NULL ? (int64_t)found->pw_uid : -1, memory);
+}
+int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrnam0__J_I(int64_t name)
+{
+    struct group entry, *found;
+    char* memory;
+    int error = find_group((const char*)(intptr_t)name, 0, &entry, &memory, &found);
+    return number_or_throw(error, found != NULL ? (int64_t)found->gr_gid : -1, memory);
+}
+
+void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_mknod0__JIJ_V(int64_t path, int32_t mode, int64_t device)
+{
+    int result;
+    do result = mknod((const char*)(intptr_t)path, (mode_t)mode, (dev_t)device); while (result < 0 && errno == EINTR);
+    if (result < 0) throw_unix_exception_from_errno();
+}
+
+void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_rewind__J_V(int64_t stream)
+{
+    FILE* file = (FILE*)(intptr_t)stream;
+    errno = 0;
+    rewind(file);
+    if (ferror(file)) throw_unix_exception_from_errno();
+}
+
+/* The length of the next line, -1 at the end. */
+int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getlinelen__J_I(int64_t stream)
+{
+    FILE* file = (FILE*)(intptr_t)stream;
+    char* line = NULL;
+    size_t size = 0;
+    ssize_t length = getline(&line, &size, file);
+    int error = errno;
+    free(line);
+    if (feof(file)) return -1;
+    if (length < 0) throw_unix_exception(error);
+    if (length > INT32_MAX) throw_unix_exception(EOVERFLOW);
+    return (int32_t)length;
+}
+
+void jn_set_mount_field(void* entry, const char* field, const char* text)
+{
+    int offset = jnative_field_offset(jnative_class_by_name("sun/nio/fs/UnixMountEntry"), field);
+    if (offset >= 0) __jnative_rc_store_ref((char*)entry + offset, jnative_byte_array(text, (int32_t)strlen(text)), entry);
+}
 
 /* Older JDK form (compatibility) */
 void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrgid0__I_Lsun_nio_fs_UnixNativeDispatcher_Group_(int32_t gid)

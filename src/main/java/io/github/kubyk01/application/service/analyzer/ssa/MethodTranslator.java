@@ -936,6 +936,7 @@ public class MethodTranslator extends MethodVisitor {
     @Override
     public void visitInvokeDynamicInsn(String name, String desc, Handle bsm, Object... bsmArgs) {
         recordBlockOffset();
+        if (joinsStrings(bsm)) desc = decimalsToText(desc);
         List<Type> paramTypes = TypeResolver.descToParamTypes(desc);
         List<Value> captured = new ArrayList<>();
         for (int i = 0; i < paramTypes.size(); i++) {
@@ -962,6 +963,36 @@ public class MethodTranslator extends MethodVisitor {
         builder.currentBlock().addInstruction(inst);
     }
 
+    public static boolean joinsStrings(Handle bsm) {
+        return bsm != null && bsm.getOwner().equals("java/lang/invoke/StringConcatFactory")
+            && (bsm.getName().equals("makeConcat") || bsm.getName().equals("makeConcatWithConstants"));
+    }
+
+    /** The method that writes a float or double as text, null for another type. */
+    public static MethodReference decimalToText(org.objectweb.asm.Type type) {
+        return switch (type.getSort()) {
+            case org.objectweb.asm.Type.FLOAT -> new MethodReference("java/lang/Float", "toString", "(F)Ljava/lang/String;");
+            case org.objectweb.asm.Type.DOUBLE -> new MethodReference("java/lang/Double", "toString", "(D)Ljava/lang/String;");
+            default -> null;
+        };
+    }
+
+    /** Replaces the floats and doubles among the arguments on the stack; returns the descriptor for the new ones. */
+    private String decimalsToText(String desc) {
+        org.objectweb.asm.Type[] types = org.objectweb.asm.Type.getArgumentTypes(desc);
+        if (Arrays.stream(types).allMatch(type -> decimalToText(type) == null)) return desc;
+        Value[] values = new Value[types.length];
+        for (int i = values.length - 1; i >= 0; i--) values[i] = frame.pop();
+        for (int i = 0; i < values.length; i++) {
+            frame.push(values[i]);
+            MethodReference toText = decimalToText(types[i]);
+            if (toText == null) continue;
+            handlers.callMethod(Opcodes.INVOKESTATIC, toText.getOwner(), toText.getName(), toText.getDescriptor(), false);
+            types[i] = org.objectweb.asm.Type.getObjectType("java/lang/String");
+        }
+        return org.objectweb.asm.Type.getMethodDescriptor(org.objectweb.asm.Type.getReturnType(desc), types);
+    }
+
     private ResolvedCall resolveInvokeDynamic(String samName, Handle bsm,
                                               Object[] bsmArgs, List<Value> captured) {
         if (bsm == null) return ResolvedCall.unsupported();
@@ -984,8 +1015,7 @@ public class MethodTranslator extends MethodVisitor {
             return ResolvedCall.lambda(lambdaId, interfaceMethodSig, capturedTypes);
         }
 
-        if (owner.equals("java/lang/invoke/StringConcatFactory") &&
-            (methodName.equals("makeConcat") || methodName.equals("makeConcatWithConstants"))) {
+        if (joinsStrings(bsm)) {
 
             String recipe = null;
             Object[] constants = null;
