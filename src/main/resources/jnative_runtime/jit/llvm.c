@@ -5,7 +5,6 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm-c/ErrorHandling.h>
-#include <llvm-c/Linker.h>
 #include <llvm-c/Support.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
@@ -273,10 +272,16 @@ static size_t read_site(const uint64_t *seen, Target *targets, uint64_t *total) 
 }
 
 /* LLVM profile metadata is built once from block counters, then shared by all optimized regions. */
+/* A fault costs as much as some ten thousand tests. */
+#define NULL_SAMPLES 2000
+
 static const uint32_t cutoffs[] = {
     10000, 100000, 200000, 300000, 400000, 500000, 600000, 700000,
     800000, 900000, 950000, 990000, 999000, 999900, 999990, 999999
 };
+
+/* What LLVM's own passes call hot and cold: places in the table above. */
+enum { HOT_CUTOFF = 11, COLD_CUTOFF = 15 };
 
 typedef struct {
     VECTOR(uint64_t) counts;
@@ -367,14 +372,19 @@ typedef struct {
     Map functions;
     VECTOR(Unit *) units;
     Summary summary;
+    void *older;    /* what was counted before, at the rate of these counters */
+    double seconds;
     bool invalid;
 } Profile;
 
 void *jn_llvm_profile_new(void) { return calloc(1, sizeof(Profile)); }
 
 static const Counted *profile_find(const Profile *p, const char *name) {
-    Entry *e = p && !p->invalid ? find(&p->functions, name) : NULL;
-    return e ? e->ptr : NULL;
+    for (; p && !p->invalid; p = p->older) {
+        Entry *e = find(&p->functions, name);
+        if (e) return e->ptr;
+    }
+    return NULL;
 }
 
 static bool read_u32(const char **at, const char *end, uint32_t *value) {
@@ -463,6 +473,27 @@ void jn_llvm_profile_finish(void *of) {
     finish_summary(&p->summary);
 }
 
+/* Functions that got their final code earlier are not counted again, but callers built later want them inside. */
+void jn_llvm_profile_join(void *of, void *older, double seconds) {
+    Profile *p = of, *before = older;
+    p->seconds = seconds;
+    p->older = older;
+    if (!before) return;
+    double scale = seconds / before->seconds;
+    for (; before; before = before->older) {
+        before->seconds = seconds;
+        EACH_ENTRY(e, before->functions) {
+            Counted *c = e->ptr;
+            uint64_t *site = c->words + c->blocks;
+            for (uint32_t i = 0; i < c->blocks; ++i) c->words[i] = c->words[i] * scale;
+            for (uint32_t i = 0; i < c->sites; ++i, site += JN_SITE_WORDS) {
+                for (int j = 0; j < JN_SITE_TARGETS; ++j) site[3 * j + 2] = site[3 * j + 2] * scale;
+                site[3 * JN_SITE_TARGETS] = site[3 * JN_SITE_TARGETS] * scale;
+            }
+        }
+    }
+}
+
 uint64_t jn_llvm_profile_calls(const void *of, const char *name) {
     const Counted *c = profile_find(of, name);
     return c ? c->words[0] : 0;
@@ -486,16 +517,20 @@ void jn_llvm_profile_edges(const void *of, void (*found)(void *, const char *, c
     }
 }
 
+void jn_llvm_drop_cache(void) {
+    pthread_mutex_lock(&cache_lock);
+    while (cache.next != &cache) evict();
+    pthread_mutex_unlock(&cache_lock);
+}
+
 void jn_llvm_profile_free(void *of) {
-    Profile *p = of;
-    if (p) {
+    for (Profile *p = of, *older; p; p = older) {
+        older = p->older;
         for (size_t i = 0; i < p->units.len; ++i) free(p->units.data[i]->data);
         clear(&p->arena);
         free(p);
     }
-    pthread_mutex_lock(&cache_lock);
-    while (cache.next != &cache) evict();
-    pthread_mutex_unlock(&cache_lock);
+    jn_llvm_drop_cache();
 }
 
 /* Module construction. */
@@ -505,9 +540,10 @@ typedef struct Source {
     const Unit *compact;
     Raw *raw;
     LLVMModuleRef module;
+    LLVMPassManagerRef loader;
     Values link, order;
-    Map admitted, globals, refs;
-    char *text;
+    Map admitted, globals, refs, flags;
+    bool flagged;
 } Source;
 
 typedef struct { const char *name; double base; int heat; } Candidate;
@@ -528,7 +564,6 @@ typedef struct {
     LLVMModuleRef out;
     LLVMBuilderRef ir;
     LLVMPassBuilderOptionsRef options;
-    Map selected;
     Source *sources, *last;
     Arena mem, round;
     Map tree, refused, decided, promoted, finals, weighed, reach;
@@ -624,31 +659,46 @@ static const char *key_of(Builder *b, Value f) {
     return memcpy(text, raw, len);
 }
 
-/* llvm-c exposes function attributes directly, but prints global attributes as numbered groups. */
+/* llvm-c shows the attributes of variables only in the text of a module, as numbered groups. */
+static void read_flags(Builder *b, Source *s) {
+    s->flagged = true;
+    char *text = LLVMPrintModuleToString(s->module), *next;
+    Map groups = {0};
+    const char *key = "\"" JN_FINAL_FIELD "\"";
+    for (char *line = strstr(text, "\nattributes #"); line; line = strstr(next, "\nattributes #")) {
+        char *number = line + strlen("\nattributes #"), *end = strchr(number, '\n');
+        next = end ? end : number + strlen(number);
+        char *at = strstr(number, key);
+        if (!at || at > next) continue;
+        at += strlen(key);
+        const char *flag = "";
+        if (*at == '=' && at[1] == '"') {
+            size_t len = strcspn(at += 2, "\"\n");
+            flag = memcpy(alloc_bytes(&b->round, len + 1), at, len);
+        }
+        number[strspn(number, "0123456789")] = 0;
+        put(&b->round, &groups, number)->ptr = (void *)flag;
+        *next = '\n';
+        if (!end) break;
+    }
+    if (groups.len) for (char *line = text; line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        if (!starts(line, "@gv_")) continue;
+        char *group = strrchr(line, '#'), *name = line + 1;
+        if (!group) continue;
+        name[strcspn(name, " ")] = 0;
+        Entry *e = find(&groups, group + 1);
+        if (e) put(&b->round, &s->flags, name)->ptr = e->ptr;
+    }
+    LLVMDisposeMessage(text);
+}
+
 static const char *final_flag(Builder *b, Source *s, Value g) {
     if (!starts(name_of(g), "gv_")) return NULL;
-    char *line = LLVMPrintValueToString(g);
-    const char *attrs = line;
-    const char *group = strrchr(line, '#');
-    char pattern[48];
-    if (group && group[1] >= '0' && group[1] <= '9') {
-        if (!s->text) s->text = LLVMPrintModuleToString(s->module);
-        snprintf(pattern, sizeof pattern, "attributes #%lu = {", strtoul(group + 1, NULL, 10));
-        attrs = strstr(s->text, pattern);
-    }
-    const char *key = attrs ? strstr(attrs, "\"" JN_FINAL_FIELD "\"") : NULL;
-    const char *flag = NULL;
-    if (key && key - attrs < (ptrdiff_t)strcspn(attrs, "\n")) {
-        key += sizeof(JN_FINAL_FIELD) + 1;
-        if (key[0] != '=') flag = "";
-        else if (key[1] == '"') {
-            key += 2;
-            size_t len = strcspn(key, "\"\n");
-            if (key[len] == '"') flag = memcpy(alloc_bytes(&b->round, len + 1), key, len);
-        }
-    }
-    LLVMDisposeMessage(line);
-    return flag;
+    if (!s->flagged) read_flags(b, s);
+    Entry *e = find(&s->flags, name_of(g));
+    return e ? e->ptr : NULL;
 }
 
 static bool fail(Builder *b, const char *why) {
@@ -665,7 +715,7 @@ static bool reject(Builder *b, const char *why, const char *name) {
 
 static void close_sources(Builder *b) {
     for (Source *s = b->sources; s; s = s->next) {
-        if (s->text) LLVMDisposeMessage(s->text);
+        if (s->loader) LLVMDisposePassManager(s->loader);
         if (s->module) LLVMDisposeModule(s->module);
         release(s->raw);
     }
@@ -673,9 +723,9 @@ static void close_sources(Builder *b) {
     b->sources = b->last = NULL;
 }
 
-static Source *open_unit(Builder *b, uint32_t unit, const Unit *compact, const char *name) {
+static Source *open_unit(Builder *b, uint32_t unit, const Unit *compact) {
     for (Source *s = b->sources; s; s = s->next)
-        if (s->unit == unit && s->compact == compact && s->module && LLVMGetNamedFunction(s->module, name)) return s;
+        if (s->unit == unit && s->compact == compact) return s->module ? s : NULL;
     Source *s = alloc_bytes(&b->round, sizeof *s);
     if (b->last) b->last->next = s;
     else b->sources = s;
@@ -683,8 +733,7 @@ static Source *open_unit(Builder *b, uint32_t unit, const Unit *compact, const c
     s->unit = unit;
     s->compact = compact;
     if (!compact && !(s->raw = unit_data(unit))) return NULL;
-    s->module = read_unit(b, s, name);
-    return s->module ? s : NULL;
+    return read_unit(b, s) ? s : NULL;
 }
 
 static uint64_t parse_address(const char *text) {
@@ -852,6 +901,7 @@ static bool admit(Builder *b, Source *s, Value f, Names *calls) {
         reject(b, "replaceable function ", name);
         goto refuse;
     }
+    LLVMRunFunctionPassManager(s->loader, f); /* without passes it only reads the body */
     forget_results(b, f);
     if (b->r->root_count && !key_of(b, f)) {
         size_t n = strlen(name) + 12;
@@ -918,7 +968,7 @@ static int recorded_heat(Builder *b, Value f) {
     LLVMMetadataRef summary = LLVMGetModuleFlag(b->out, "ProfileSummary", 14);
     if (!summary) return 0;
     Value detail = md_item(md_item(LLVMMetadataAsValue(b->ctx, summary), 9), 1);
-    Value hot = md_item(md_item(detail, 12), 1), cold = md_item(md_item(detail, 15), 1);
+    Value hot = md_item(md_item(detail, HOT_CUTOFF), 1), cold = md_item(md_item(detail, COLD_CUTOFF), 1);
     if (!hot || !cold || !LLVMIsAConstantInt(hot) || !LLVMIsAConstantInt(cold)) return 0;
     uint64_t n = LLVMConstIntGetZExtValue(count);
     return n >= LLVMConstIntGetZExtValue(hot) ? 1 : n <= LLVMConstIntGetZExtValue(cold) ? -1 : 0;
@@ -936,7 +986,7 @@ static bool import(Builder *b, const char *name, bool root, double limit, double
         return reject(b, "no bitcode for ", name);
     }
     if (!root && size > limit * 4) return reject(b, "too large", "");
-    Source *s = open_unit(b, unit, compact, name);
+    Source *s = open_unit(b, unit, compact);
     Value f = s ? LLVMGetNamedFunction(s->module, name) : NULL;
     if (f) for (size_t i = 0; i < s->link.len; ++i) if (s->link.data[i] == f) return true;
     Names calls = {0};
@@ -1508,7 +1558,7 @@ static bool shape_region(Builder *b) {
     const Profile *p = b->r->profile;
     if (!p || p->invalid || !p->summary.functions) return fail(b, "missing region profile");
     set_summary(b->out, &p->summary);
-    Limits limits = {.hot = p->summary.minimum[12], .cold = p->summary.minimum[15]};
+    Limits limits = {.hot = p->summary.minimum[HOT_CUTOFF], .cold = p->summary.minimum[COLD_CUTOFF]};
     for (int round = 0; round < 8; ++round) {
         FUNCTIONS(f, b->out) {
             if (!LLVMIsDeclaration(f) && !index_ptr(&b->mem, &b->weighed, f)->count++) want_calls(b, f, limits);
@@ -1779,6 +1829,33 @@ static Value poll_flag(Block block) {
     return slow && !strcmp(name_of(slow), "jn_poll_slow") ? load : NULL;
 }
 
+/* Where the counters never saw null, the read that follows can find it: the code generator then leaves the test out. */
+static void expect_no_null(Builder *b, Value f) {
+    unsigned implicit = KIND(b->ctx, "make.implicit");
+    BLOCKS(block, f) {
+        Value branch = LLVMGetBasicBlockTerminator(block);
+        if (!LLVMIsACondBrInst(branch)) continue;
+        Value cmp = LLVMGetCondition(branch);
+        if (!LLVMIsAICmpInst(cmp) || !LLVMIsNull(LLVMGetOperand(cmp, 1))) continue;
+        Value v = LLVMGetOperand(cmp, 0);
+        LLVMIntPredicate pred = LLVMGetICmpPredicate(cmp);
+        if ((!pointer(v) && !integer(v, 64)) || (pred != LLVMIntEQ && pred != LLVMIntNE)) continue;
+        Value weights = LLVMGetMetadata(branch, b->prof), item[4];
+        unsigned n = weights ? LLVMGetMDNodeNumOperands(weights) : 0;
+        if (n < 3 || n > 4) continue;
+        LLVMGetMDNodeOperands(weights, item);
+        Value null = item[n - (pred == LLVMIntEQ ? 2 : 1)], other = item[n - (pred == LLVMIntEQ ? 1 : 2)];
+        if (LLVMIsAConstantInt(null) && LLVMIsAConstantInt(other) && !LLVMConstIntGetZExtValue(null)
+            && LLVMConstIntGetZExtValue(other) >= NULL_SAMPLES) LLVMSetMetadata(branch, implicit, md_node(b->ctx, NULL, 0));
+    }
+}
+
+static bool meets_null(Builder *b, Value f) {
+    for (size_t i = 0; b->r->root_nulls && i < b->r->root_count; i++)
+        if (b->r->root_nulls[i] && !strcmp(b->r->roots[i], name_of(f))) return true;
+    return false;
+}
+
 /* Reverse postorder keeps the immediate-dominator walk short on large inlined methods. */
 typedef struct Node {
     Block block;
@@ -1945,6 +2022,7 @@ static bool optimize(Builder *b, int level) {
         if (LLVMIsDeclaration(f) || !starts(name_of(f), "fn_") || !merge_polls(b, f, NULL)) continue;
         if (!run_passes(b, f, "simplifycfg,early-cse<memssa>,jump-threading,gvn,instcombine,simplifycfg")) return false;
     }
+    if (!b->r->null_tests) FUNCTIONS(f, b->out) if (!LLVMIsDeclaration(f) && !meets_null(b, f)) expect_no_null(b, f);
     /* Outline cold paths before code generation, while fault maps still belong to whole functions. */
     return run_passes(b, NULL, "hotcoldsplit");
 }
@@ -1953,7 +2031,6 @@ static bool build(Builder *b) {
     const JnCompile *r = b->r;
     if (r->root_count) {
         b->budget = 200000;
-        for (size_t i = 0; i < r->root_count; ++i) put(&b->mem, &b->selected, r->roots[i]);
         for (size_t i = 0; i < r->root_count; ++i) import(b, r->roots[i], true, 0, 100);
         if (!import_queue(b)) return false;
         if (r->instrument ? !count_region(b) : !shape_region(b)) return false;
@@ -2008,6 +2085,45 @@ static void diagnostic(LLVMDiagnosticInfoRef info, void *ctx) {
     LLVMDisposeMessage(text);
 }
 
+/* LLVM's table of null checks holds distances from the start of a function. Where rare blocks have a section of their own,
+ * no object file can express them. In the text of the program they become addresses, which is what the loader adds up to. */
+static void absolute_null_checks(char *text) {
+    char *at = strstr(text, "\t.section\t.llvm_faultmaps");
+    for (at = at ? strchr(at, '\n') : NULL; at && strncmp(++at, "\t.section", 9); at = strchr(at, '\n')) {
+        bool function = !strncmp(at, "\t.quad\t", 7), quoted = false;
+        if (!function && strncmp(at, "\t.long\t", 7)) continue;
+        for (at += 7; !function && *at != '\n' && (quoted || *at != '-'); ++at) quoted ^= *at == '"';
+        for (; *at != '\n'; ++at, function = false) *at = function ? '0' : ' ';
+    }
+}
+
+static bool emit(Builder *b, LLVMModuleRef m, LLVMCodeGenFileType type, LLVMMemoryBufferRef *buffer) {
+    char *error = NULL;
+    if (LLVMTargetMachineEmitToMemoryBuffer(b->machine, m, type, &error, buffer)) {
+        fail(b, error ? error : "no object writer");
+        LLVMDisposeMessage(error);
+        return false;
+    }
+    if (!*b->diagnostic) return true;
+    LLVMDisposeMemoryBuffer(*buffer);
+    return fail(b, "code generation");
+}
+
+static bool emit_split(Builder *b, LLVMMemoryBufferRef *buffer) {
+    LLVMMemoryBufferRef text;
+    LLVMSetTargetMachineAsmVerbosity(b->machine, false);
+    if (!emit(b, b->out, LLVMAssemblyFile, &text)) return false;
+    absolute_null_checks((char *)LLVMGetBufferStart(text));
+    LLVMModuleRef m = LLVMModuleCreateWithNameInContext(b->r->root, b->ctx);
+    LLVMSetTarget(m, "x86_64-pc-linux-gnu");
+    LLVMSetModuleDataLayout(m, b->layout);
+    LLVMSetModuleInlineAsm2(m, LLVMGetBufferStart(text), LLVMGetBufferSize(text));
+    LLVMDisposeMemoryBuffer(text);
+    bool ok = emit(b, m, LLVMObjectFile, buffer);
+    LLVMDisposeModule(m);
+    return ok;
+}
+
 static uint64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2050,16 +2166,9 @@ static bool compile(Builder *b) {
     if (!optimize(b, level)) return false;
     uint64_t optimized = now_ns();
     b->result->ms[1] = (optimized - read) / 1000000;
-    LLVMMemoryBufferRef buffer = NULL;
-    if (LLVMTargetMachineEmitToMemoryBuffer(b->machine, b->out, LLVMObjectFile, &error, &buffer)) {
-        fail(b, error ? error : "no object writer");
-        LLVMDisposeMessage(error);
-        return false;
-    }
-    if (*b->diagnostic) {
-        LLVMDisposeMemoryBuffer(buffer);
-        return fail(b, "code generation");
-    }
+    LLVMMemoryBufferRef buffer;
+    if (b->r->instrument) FUNCTIONS(f, b->out) LLVMGlobalEraseMetadata(f, b->prof);
+    if (!(b->r->instrument ? emit(b, b->out, LLVMObjectFile, &buffer) : emit_split(b, &buffer))) return false;
     bool ok = copy_buffer(b, buffer, &b->result->object, &b->result->object_size);
     b->result->ms[2] = (now_ns() - optimized) / 1000000;
     return ok;
@@ -2080,9 +2189,11 @@ int jn_llvm_start(const JnLlvmHost *callbacks, size_t limit) {
     LLVMInitializeX86TargetMC();
     LLVMInitializeX86AsmPrinter();
     LLVMInitializeX86AsmParser();
-    const char *flags[] = {name, "-disable-lsr", "-enable-implicit-null-checks", "-disable-basic-aa"};
+    /* Only what ran less than once in a while goes away from the rest: a jump there and back costs more than it saves. */
+    const char *flags[] = {name, "-disable-lsr", "-enable-implicit-null-checks", "-disable-basic-aa",
+                           "-enable-split-machine-functions", "-mfs-psi-cutoff=0", "-mfs-count-threshold=50"};
     LLVMInstallFatalErrorHandler(failed);
-    LLVMParseCommandLineOptions(4, flags, NULL);
+    LLVMParseCommandLineOptions(sizeof flags / sizeof *flags, flags, NULL);
     cpu = LLVMGetHostCPUName();
     features = LLVMGetHostCPUFeatures();
     return asprintf(&cpu_text, "%s %s", cpu, features) >= 0;

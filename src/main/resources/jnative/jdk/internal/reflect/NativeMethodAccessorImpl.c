@@ -286,10 +286,11 @@ static ReflectionMethod* reflect_find_override(ReflectionClass* cls, ReflectionM
     return declared;
 }
 
-static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionMethod* declared)
+static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionClass* declaring, ReflectionMethod* declared)
 {
     ReflectionClass* cls =
         (ReflectionClass*)__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(obj);
+    if (cls == declaring && declared->adaptor != NULL) return declared;
     uintptr_t h = ((uintptr_t)cls >> 4) * 31 + ((uintptr_t)declared >> 4);
     size_t i = (h ^ (h >> 8)) & (REFLECT_TARGETS - 1);
     if (reflect_targets[i].cls != cls || reflect_targets[i].declared != declared) {
@@ -339,7 +340,7 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
     ReflectionMethod* m = methods != NULL && slot >= 0 ? methods[slot] : NULL;
     if (m != NULL && m->name != NULL && m->descriptor != NULL
         && (modifiers & (REFLECT_ACC_STATIC | REFLECT_ACC_PRIVATE)) == 0) {
-        m = reflect_resolve_virtual(obj, m);
+        m = reflect_resolve_virtual(obj, (ReflectionClass*)clazz, m);
     }
     if (m == NULL || m->adaptor == NULL) {
         char msg[1400];

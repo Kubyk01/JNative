@@ -168,36 +168,23 @@ static LLVMModuleRef lazy_module(LLVMContextRef ctx, const char *data, size_t si
     return m;
 }
 
-/* Linking pulls in referenced bodies lazily. Link-once definitions not reachable from a root stay on disk. */
-static LLVMModuleRef read_unit(Builder *b, Source *s, const char *name) {
+/* Bodies stay on disk until a function is admitted. */
+static bool read_unit(Builder *b, Source *s) {
     const Unit *compact = s->compact;
-    LLVMModuleRef input = lazy_module(b->ctx, compact ? compact->data : s->raw->data,
-                                     compact ? compact->size : s->raw->size);
-    if (!input) return NULL;
-    size_t len;
-    const char *file = LLVMGetSourceFileName(input, &len);
-    LLVMModuleRef m = LLVMModuleCreateWithNameInContext("unit", b->ctx);
-    LLVMSetSourceFileName(m, file, len);
-    LLVMSetTarget(m, LLVMGetTarget(b->out));
-    LLVMSetModuleDataLayout(m, b->layout);
-    Map deferred = {0};
-    FUNCTIONS(f, input) {
-        if (LLVMIsDeclaration(f) || local(f) || LLVMGetLinkage(f) != LLVMExternalLinkage ||
-            !strcmp(name_of(f), name) || find(&b->selected, name_of(f))) continue;
-        LLVMSetLinkage(f, LLVMLinkOnceODRLinkage);
-        put(&b->round, &deferred, name_of(f));
-    }
-    if (LLVMLinkModules2(m, input)) {
-        LLVMDisposeModule(m);
-        return NULL;
-    }
+    LLVMModuleRef m = s->module = lazy_module(b->ctx, compact ? compact->data : s->raw->data,
+                                              compact ? compact->size : s->raw->size);
+    if (!m) return false;
     LLVMStripModuleDebugInfo(m);
-    FUNCTIONS(f, m) if (find(&deferred, name_of(f))) LLVMSetLinkage(f, LLVMExternalLinkage);
+    s->loader = LLVMCreateFunctionPassManagerForModule(m);
     if (!b->r->profile && !b->r->counts && !LLVMGetModuleFlag(b->out, "ProfileSummary", 14)) {
         LLVMMetadataRef summary = LLVMGetModuleFlag(m, "ProfileSummary", 14);
         if (summary) LLVMAddModuleFlag(b->out, LLVMModuleFlagBehaviorError, "ProfileSummary", 14, summary);
     }
-    return m;
+    /* link_units() hides everything. What the program knows by name is no part of its callers, though: taken for one, it would
+     * come along with each of them, or they would keep the address of its old code. */
+    if (compact) FUNCTIONS(f, m)
+        if (!local(f) && !LLVMGetIntrinsicID(f) && host->has_function(name_of(f))) LLVMSetVisibility(f, LLVMDefaultVisibility);
+    return true;
 }
 
 /* Split a guard without changing the order of the fallback, the return value or the unwind target. */
@@ -287,6 +274,20 @@ static Value equal_address(Builder *b, Value ptr, uint64_t address) {
     return LLVMBuildICmp(b->ir, LLVMIntEQ, ptr, LLVMConstIntToPtr(bits, LLVMTypeOf(ptr)), "");
 }
 
+/* The tables may lead straight to new code, so the entry of the function is not what a call finds in them. */
+static Value table_target(Builder *b, Value fn) {
+    const char *name = name_of(fn);
+    size_t size = sizeof JN_SYMBOL_TARGET + strlen(name);
+    char *text = alloc_bytes(&b->mem, size);
+    snprintf(text, size, "%s%s", JN_SYMBOL_TARGET, name);
+    Value g = LLVMGetNamedGlobal(b->out, text);
+    if (!g) {
+        g = LLVMAddGlobal(b->out, LLVMInt8TypeInContext(b->ctx), text);
+        LLVMSetVisibility(g, LLVMHiddenVisibility);
+    }
+    return g;
+}
+
 static Value promote_call(Builder *b, Value call, Value fn, Value receiver, const uint64_t *classes,
                           size_t n, uint32_t hits, uint32_t misses) {
     if (LLVMGetCalledFunctionType(call) != LLVMGlobalGetValueType(fn)
@@ -294,7 +295,7 @@ static Value promote_call(Builder *b, Value call, Value fn, Value receiver, cons
         || LLVMGetOperand(call, LLVMGetNumOperands(call) - 1) != LLVMGetCalledValue(call)) return NULL;
     LLVMPositionBuilderBefore(b->ir, call);
     Value match = n ? equal_address(b, receiver, classes[0])
-                    : LLVMBuildICmp(b->ir, LLVMIntEQ, LLVMGetCalledValue(call), fn, "");
+                    : LLVMBuildICmp(b->ir, LLVMIntEQ, LLVMGetCalledValue(call), table_target(b, fn), "");
     for (size_t i = 1; i < n; ++i) match = LLVMBuildOr(b->ir, match, equal_address(b, receiver, classes[i]), "");
     Value direct = LLVMInstructionClone(call);
     set_callee(direct, fn);

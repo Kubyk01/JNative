@@ -121,8 +121,13 @@ static inline void jn_cursor_note(JnCursor* k) {
 static inline void jn_cells_fetch(uintptr_t base, uint64_t cells) {
     cells |= cells >> 1;
     cells |= cells >> 2;
-    for (cells &= 0x1111111111111111u; cells != 0; cells &= cells - 1)
-        JN_PREFETCHW(base + ((uintptr_t)__builtin_ctzll(cells) << 4));
+    cells &= 0x1111111111111111u;
+    if (cells == 0x1111111111111111u) {
+#pragma clang loop unroll(full)
+        for (unsigned i = 0; i < 16; i++) JN_PREFETCHW(base + i * 64);
+        return;
+    }
+    for (; cells != 0; cells &= cells - 1) JN_PREFETCHW(base + ((uintptr_t)__builtin_ctzll(cells) << 4));
 }
 
 static int jn_cursor_next(JnCursor* k, uint32_t from) {

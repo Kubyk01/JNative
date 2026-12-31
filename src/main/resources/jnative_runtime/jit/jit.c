@@ -249,6 +249,7 @@ static int jn_dispatch_collect(JnDispatch* d) {
             at += (uint64_t)d->offsets[k];
             at = at < jnative_static_low || at + 8 > jnative_static_high || (at & 7) != 0 ? 0 : *(const uint64_t*)(uintptr_t)at;
         }
+        at = jn_image_code(at);
         if (at == 0 || at > UINT32_MAX) continue;
         uint32_t slot = (uint32_t)(at * 0x9E3779B97F4A7C15ull >> 32) & (cap - 1);
         while (set[slot] != 0 && set[slot] != at) slot = (slot + 1) & (cap - 1);
@@ -291,6 +292,7 @@ static int jn_host_dispatches_to(const char* name, const int64_t* offsets, int c
 }
 
 static const char* jn_host_function_name(uint64_t address) {
+    address = jn_image_code(address);
     int32_t at = jn_sym_at(address);
     if (at < 0 || jn_sym_address(at) != address) return NULL;
     return ELF64_ST_BIND(jn_syms[jn_sym_functions[at]].st_info) == STB_LOCAL ? NULL : jn_sym_function_name(at);
@@ -421,6 +423,9 @@ static uint32_t     jn_edge_used;
  * then with what they counted. One function alone gains little: most of its calls lead out of it. */
 enum { JN_REGION_LOOK, JN_REGION_BUILD_COUNTING, JN_REGION_COUNT, JN_REGION_BUILD_FINAL };
 
+#define JN_NULLS_PER_WINDOW 2000    /* some 5 us each: more of them cost more than the tests did */
+#define JN_NULL_ROUNDS      2       /* first tests where the nulls are, then everywhere */
+
 static struct {
     int       stage;
     uint32_t* seen;           /* samples with the function on the stack, by position */
@@ -431,12 +436,18 @@ static struct {
     int32_t   counting_first, counting_last;
     int32_t   early_first, early_last;    /* finished parts that run before the others are there */
     void*     profile;
+    void*     known;          /* the profile of the rounds before, and how many reloads it has seen */
+    uint32_t  known_reloads;
     uint64_t  ready_ns;
     int       rounds;
     size_t    space;          /* what the last round took from the code arena */
     size_t    space_before;
+    uint32_t  nulls;          /* as many faults there were at the last look */
+    int       null_rounds, null_windows;
+    int32_t   replaced_last;  /* the versions before it go when their successors are there */
     int       widened;        /* how often the counters showed functions that the samples missed */
 } jn_region;
+static uint8_t*  jn_meets_null;   /* by position: functions whose code keeps its tests for null */
 static uint32_t* jn_newest;   /* by position: the newest code in the arena, for calls from regions */
 
 static void jn_edge_add(int32_t caller, int32_t callee, float weight) {
@@ -629,6 +640,12 @@ static int jn_version_has_root(const JnVersion* v, int32_t position) {
 
 /* The caller holds jn_code_lock and calls jn_loops_update afterwards. */
 static void jn_version_drop(JnVersion* v, const char* why) {
+    for (uint32_t i = 0; jn_direct != NULL && v->target != 0 && i < v->root_count; i++) {
+        uint32_t direct = jn_direct[v->roots[i]];
+        if (direct < v->target || direct >= v->text_end) continue;
+        jn_tables_restore();
+        break;
+    }
     for (uint32_t i = 0; i < v->root_count; i++) {
         int32_t root = v->roots[i];
         if (jn_newest[root] >= v->target && jn_newest[root] < v->text_end) jn_newest[root] = 0;
@@ -789,7 +806,9 @@ static void jn_jit_compile(int32_t index) {
     const char* name = jn_sym_function_name(v->root);
     uint32_t reloads = __atomic_load_n(&jn_reload_count, __ATOMIC_ACQUIRE);
     const char** roots = v->root_count ? malloc(v->root_count * sizeof(char*)) : NULL;
+    uint8_t* nulls = jn_meets_null != NULL && v->root_count ? malloc(v->root_count) : NULL;
     for (uint32_t i = 0; roots != NULL && i < v->root_count; i++) roots[i] = jn_sym_function_name(v->order[i]);
+    for (uint32_t i = 0; nulls != NULL && i < v->root_count; i++) nulls[i] = jn_meets_null[v->order[i]];
     JnCompile request = {
         .roots = roots, .root_count = roots ? v->root_count : 0, .profile = v->profile,
         .root = name, .edges = v->edges, .edge_count = v->edge_count,
@@ -797,6 +816,7 @@ static void jn_jit_compile(int32_t index) {
         .opt_level = jn_jit_config.opt, .instrument = v->counting,
         .counts = v->counting ? NULL : v->counters, .count_words = v->count_words,
         .guards = !v->counting && v->roots == NULL,
+        .null_tests = jn_region.null_rounds >= JN_NULL_ROUNDS, .root_nulls = nulls,
         .settled = jn_jit_config.cache[0] == '\0' && __atomic_load_n(&jn_classes_ready, __ATOMIC_ACQUIRE),
     };
     JnCompiled result;
@@ -808,6 +828,7 @@ static void jn_jit_compile(int32_t index) {
     double ms = (double)(jn_jit_now() - started) / 1e6;
     const char* error = result.error;
     free(roots);
+    free(nulls);
     if (v->roots != NULL) {
         jn_region_built(v, &result, ok, compiled, reloads, ms);
         jn_llvm_free(&result);
@@ -1141,6 +1162,7 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
         goto done;
     }
     if (final && jn_huge_pages()) madvise((void*)area, area_size, MADV_HUGEPAGE);
+    const int tables = final ? jn_tables_open() : -1;
     jn_code_text = area - (uintptr_t)jn_code_arena;
     for (int32_t k = first; k < last; k++) {
         JnVersion* v = &jn_versions[k];
@@ -1182,11 +1204,16 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
             uint32_t target = jn_newest[call->callee];
             /* The parts of the counting step before this one go away, final ones stay. */
             if (target == 0 || (jn_versions[first].counting && (target < from || target >= to)) || call->at < from || call->at >= to) continue;
+            if (call->compared) {
+                if (tables >= 0) memcpy((void*)(uintptr_t)call->at, &target, 4);
+                continue;
+            }
             int32_t delta = (int32_t)((int64_t)target + call->addend - (int64_t)call->at);
             memcpy((void*)(uintptr_t)call->at, &delta, 4);
         }
         jn_code_sync();
     }
+    if (final && jn_huge_pages()) jn_huge_now(area, (to + page - 1) & ~(page - 1));
     jn_code_protect((void*)area, area_size, PROT_READ | PROT_EXEC);
     free(calls.list);
     for (int32_t k = first; k < last; k++) {
@@ -1196,7 +1223,9 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
         for (uint32_t i = 0; i < v->root_count; i++) {
             int32_t root = v->roots[i];
             uint32_t target = jn_newest[root];
-            if (target < v->target || target < from || !jn_code_replaceable(jn_sym_address(root))) continue;
+            if (target < v->target || target < from) continue;
+            if (tables >= 0) jn_direct[root] = target;
+            if (!jn_code_replaceable(jn_sym_address(root))) continue;
             if (!jn_code_switch(root, target)) continue;
             jn_jit_active += jn_version_of[root] == 0;
             jn_version_of[root] = k + 1;
@@ -1205,6 +1234,11 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
         v->installed_ns = jn_jit_now();
         v->state = v->counting ? JN_V_COUNTING : JN_V_ACTIVE;
         jn_jit_log(1, "installed  %u of %u functions", switched, v->root_count);
+    }
+    if (tables >= 0) {
+        jn_tables_update(tables);
+        close(tables);
+        jn_jit_log(1, "tables     %zu places lead straight to new code", jn_table_slot_count);
     }
     jn_loops_update();
 done:
@@ -1474,6 +1508,14 @@ static void jn_region_finish_counting(void) {
         cap += v->root_count;
     }
     jn_llvm_profile_finish(jn_region.profile);
+    uint32_t reloads = __atomic_load_n(&jn_reload_count, __ATOMIC_ACQUIRE);
+    if (jn_region.known != NULL && jn_region.known_reloads != reloads) {
+        jn_llvm_profile_free(jn_region.known);
+        jn_region.known = NULL;
+    }
+    jn_llvm_profile_join(jn_region.profile, jn_region.known,
+                         (double)(jn_jit_now() + jn_jit_config.region_time - jn_region.ready_ns) / 1e9);
+    jn_region.known_reloads = reloads;
     JnRegionItem* items = malloc((cap + 1) * sizeof(*items));
     for (int32_t k = jn_region.counting_first; items != NULL && k < jn_region.counting_last; k++) {
         JnVersion* v = &jn_versions[k];
@@ -1493,7 +1535,11 @@ static void jn_region_finish_counting(void) {
     jn_region_end_counting("it has counted enough");
     if (items != NULL) jn_region_order(items, n);
     if (n > 0 && jn_region_start(items, n, 0) > 0) jn_region.stage = JN_REGION_BUILD_FINAL;
-    else jn_region_reset(30);
+    else {
+        jn_region.known = jn_region.profile;
+        jn_region.profile = NULL;
+        jn_region_reset(30);
+    }
     free(items);
 }
 
@@ -1555,6 +1601,75 @@ static int jn_region_counted_enough(void) {
     return sum >= 20000000;
 }
 
+/* Where the counters never saw null, the code reads without a test, and a null there is found by a fault. When nulls are
+ * common there by now, all parts are built once more from the same counts, with the tests. They call each other directly,
+ * so they can only be replaced together. */
+static void jn_region_nulls(void) {
+    uint32_t seen = __atomic_load_n(&jn_code_nulls, __ATOMIC_RELAXED), now = seen - jn_region.nulls;
+    jn_region.nulls = seen;
+    jn_region.null_windows = now > JN_NULLS_PER_WINDOW ? jn_region.null_windows + 1 : 0;
+    if (jn_region.null_windows < 3 || jn_region.stage != JN_REGION_LOOK || jn_region.null_rounds >= JN_NULL_ROUNDS
+        || jn_region.known == NULL || jn_region.known_reloads != __atomic_load_n(&jn_reload_count, __ATOMIC_ACQUIRE)) return;
+    size_t n = 0, cap = 0, text = 0;
+    if (jn_meets_null == NULL) jn_meets_null = calloc(jn_sym_function_count + 1, 1);
+    for (int32_t k = 0; k < jn_version_count; k++) {
+        const JnVersion* v = &jn_versions[k];
+        if (v->roots == NULL || v->state != JN_V_ACTIVE) continue;
+        cap += v->root_count;
+        text += v->text_end - v->target;
+        for (uint32_t i = 0; jn_meets_null != NULL && i < JN_NULL_PLACES; i++) {
+            uint32_t pc = __atomic_load_n(&jn_code_null_at[i], __ATOMIC_RELAXED);
+            if (pc < v->target || pc >= v->text_end) continue;
+            const JnCodeRange* r = jn_code_range(pc);
+            int32_t at = r != NULL && r->origin ? jn_sym_at(r->origin) : -1;
+            if (at >= 0 && jn_version_has_root(v, at)) jn_meets_null[at] = 1;
+            else for (uint32_t j = 0; j < v->root_count; j++) jn_meets_null[v->roots[j]] = 1;
+        }
+    }
+    JnRegionItem* items = 3 * text < jn_code_free() ? malloc((cap + 1) * sizeof(*items)) : NULL;
+    for (int32_t k = 0; items != NULL && k < jn_version_count; k++) {
+        const JnVersion* v = &jn_versions[k];
+        for (uint32_t i = 0; v->roots != NULL && v->state == JN_V_ACTIVE && i < v->root_count; i++) {
+            uint32_t unit, size = 0;
+            const char* name = jn_sym_function_name(v->roots[i]);
+            uint64_t count = jn_llvm_profile_calls(jn_region.known, name);
+            /* Two rounds can have the same function: only one of them leads. */
+            if (jn_version_of[v->roots[i]] != k + 1 && (jn_newest[v->roots[i]] < v->target || jn_newest[v->roots[i]] >= v->text_end)) continue;
+            if (!jn_host_find_function(name, &unit, &size)) continue;
+            items[n++] = (JnRegionItem){v->roots[i], size <= 1 ? 150 : size, count};
+        }
+    }
+    jn_region.null_rounds++;
+    jn_region.null_windows = 0;
+    jn_region.profile = jn_region.known;
+    jn_region.known = NULL;
+    jn_region.space_before = jn_code_text + jn_code_data;
+    if (items != NULL) jn_region_order(items, n);
+    if (n > 0 && jn_region_start(items, n, 0) > 0) {
+        jn_jit_log(1, "nulls      %u in a second: %zu functions are built again with tests for them", now, n);
+        jn_region.replaced_last = jn_region.first;
+        jn_region.stage = JN_REGION_BUILD_FINAL;
+    } else {
+        jn_region.known = jn_region.profile;
+        jn_region.profile = NULL;
+    }
+    free(items);
+}
+
+/* The code from before jn_region_nulls. A part that did not get new code stays. */
+static void jn_region_end_replaced(void) {
+    pthread_mutex_lock(&jn_code_lock);
+    for (int32_t k = 0; k < jn_region.replaced_last; k++) {
+        JnVersion* v = &jn_versions[k];
+        int used = v->roots == NULL || v->state != JN_V_ACTIVE;
+        for (uint32_t i = 0; i < v->root_count && !used; i++) used = jn_newest[v->roots[i]] >= v->target && jn_newest[v->roots[i]] < v->text_end;
+        if (!used) jn_version_drop(v, "its nulls are tested now");
+    }
+    jn_region.replaced_last = 0;
+    jn_loops_update();
+    pthread_mutex_unlock(&jn_code_lock);
+}
+
 static void jn_region_step(void) {
     switch (jn_region.stage) {
         case JN_REGION_LOOK:
@@ -1584,11 +1699,13 @@ static void jn_region_step(void) {
             /* Without space for them side by side, the parts stay where they are. */
             if (jn_region_install(jn_region.first, jn_region.last, 0) >= 0) {
                 jn_region_end_early();
+                if (jn_region.replaced_last > 0) jn_region_end_replaced();
                 jn_jit_log(1, "the final code replaces the old one");
             }
             jn_region.space = jn_code_text + jn_code_data - jn_region.space_before;
-            jn_llvm_profile_free(jn_region.profile);
+            jn_region.known = jn_region.profile;
             jn_region.profile = NULL;
+            jn_llvm_drop_cache();
             jn_symbols_drop();
             jn_bitcode_drop();
             // Learning read far more of the program than its new code needs.
@@ -1717,6 +1834,7 @@ static void* jn_jit_main(void* unused) {
         }
         jn_jit_check_versions();
         if (jn_region.seen != NULL && !jn_jit_stopping) {
+            jn_region_nulls();
             jn_region_step();
             jn_profile_decay();
             continue;

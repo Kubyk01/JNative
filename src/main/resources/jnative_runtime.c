@@ -628,6 +628,9 @@ static JnObjBlock* jn_obj_blocks;
 #ifndef JN_ROUND_KB_MAX
 #define JN_ROUND_KB_MAX  65536
 #endif
+#ifndef JN_ROUND_KB_BUSY
+#define JN_ROUND_KB_BUSY 262144     /* the same for a program that opens that much within a third of a second */
+#endif
 
 typedef struct {
     uint64_t free[JN_WORDS];                /* nobody uses these cells */
@@ -1038,6 +1041,15 @@ static int jn_huge_pages(void) {
     return state == 1;
 }
 
+/* At the first touch the kernel takes a huge page only if it finds one soon enough. Here it makes one.
+ * Before Linux 6.1 that fails, and everything stays as it is. */
+static void jn_huge_now(uintptr_t lo, uintptr_t hi) {
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+    for (; lo + JN_HUGE_PAGE <= hi; lo += JN_HUGE_PAGE) madvise((void*)lo, JN_HUGE_PAGE, MADV_COLLAPSE);
+}
+
 // Replaces a mapped range with an equal copy on huge pages. No other thread may run yet.
 static void jn_huge_copy(uintptr_t lo, uintptr_t hi, int prot) {
     size_t n = hi - lo;
@@ -1046,6 +1058,7 @@ static void jn_huge_copy(uintptr_t lo, uintptr_t hi, int prot) {
     char* copy = (char*)(((uintptr_t)raw + JN_HUGE_PAGE - 1) & ~(JN_HUGE_PAGE - 1));
     if (madvise(copy, n, MADV_HUGEPAGE) == 0) {
         memcpy(copy, (void*)lo, n);
+        jn_huge_now((uintptr_t)copy, (uintptr_t)copy + n);
         if (mprotect(copy, n, prot) == 0) mremap(copy, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, (void*)lo);
     }
     munmap(raw, n + JN_HUGE_PAGE);
@@ -1093,6 +1106,7 @@ static void jn_huge_heap(uintptr_t lo, size_t bytes) {
 }
 #else
 static int jn_huge_pages(void) { return 0; }
+static void jn_huge_now(uintptr_t lo, uintptr_t hi) { (void)lo; (void)hi; }
 static void jn_huge_heap(uintptr_t lo, size_t bytes) { (void)lo; (void)bytes; }
 #endif
 
@@ -1888,10 +1902,35 @@ static inline __attribute__((always_inline)) void* jn_cell_take(unsigned c, int 
 // Without a call to memset, for which registers would have to be saved.
 static inline __attribute__((always_inline)) void* jn_cell_zero(void* p, size_t n) {
 #if defined(__x86_64__)
-    if (!__builtin_constant_p(n) && n > 16u * JN_OBJ_SMALL) {
-        void* to = p;
-        size_t words = n / 8;
-        __asm__ volatile("rep stosq" : "+D"(to), "+c"(words) : "a"(0) : "memory", "cc");
+    if (!__builtin_constant_p(n)) {
+        // Cells are aligned to 16 bytes and as long as a multiple of that. Two halves may overlap.
+        typedef long long JnZero __attribute__((vector_size(16), aligned(16)));
+#define JN_ZERO_AT(at) *(volatile JnZero*)((char*)p + (at)) = (JnZero){0, 0}
+        if (n <= 32) {
+            JN_ZERO_AT(0);
+            JN_ZERO_AT(n - 16);
+        } else if (n <= 64) {
+            JN_ZERO_AT(0);
+            JN_ZERO_AT(16);
+            JN_ZERO_AT(n - 32);
+            JN_ZERO_AT(n - 16);
+        } else if (n <= 1024) {
+            for (size_t at = 0; at < n - 64; at += 64) {
+                JN_ZERO_AT(at);
+                JN_ZERO_AT(at + 16);
+                JN_ZERO_AT(at + 32);
+                JN_ZERO_AT(at + 48);
+            }
+            JN_ZERO_AT(n - 64);
+            JN_ZERO_AT(n - 48);
+            JN_ZERO_AT(n - 32);
+            JN_ZERO_AT(n - 16);
+        } else {
+            void* to = p;
+            size_t words = n / 8;
+            __asm__ volatile("rep stosq" : "+D"(to), "+c"(words) : "a"(0) : "memory", "cc");
+        }
+#undef JN_ZERO_AT
         return p;
     }
 #endif
@@ -4539,7 +4578,7 @@ static uint64_t jn_cpu_ns(clockid_t clock) {
 /* Sizes the rounds by what they cost. A round costs about the same whether much or little has been opened since
  * the last one, so larger ones cost less per object, but let more dead objects pile up in between. */
 static void jn_round_tune(void) {
-    static uint64_t mine, all;
+    static uint64_t mine, all, before;
     if (jn_round_fixed) return;
     uint64_t mine_now = jn_cpu_ns(CLOCK_THREAD_CPUTIME_ID), all_now = jn_cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
     size_t size = jn_round_bytes;
@@ -4547,11 +4586,16 @@ static void jn_round_tune(void) {
     int counts = all != 0 && jn_round_opened >= size / 2;
     uint64_t cost = mine_now - mine, total = all_now - all;
     if (counts && total < 20000000) return;
+    uint64_t now = jn_cpu_ns(CLOCK_MONOTONIC), passed = now - before;
     mine = mine_now;
     all = all_now;
+    before = now;
     if (!counts) return;
-    if (cost * 50 > total && size < (size_t)JN_ROUND_KB_MAX << 10) size *= 2;
-    else if (cost * 200 < total && size > (size_t)JN_ROUND_KB << 10) size /= 2;
+    size_t most = (size_t)((double)jn_round_opened * 333333333 / (double)(passed + 1));
+    if (most < (size_t)JN_ROUND_KB_MAX << 10) most = (size_t)JN_ROUND_KB_MAX << 10;
+    if (most > (size_t)JN_ROUND_KB_BUSY << 10) most = (size_t)JN_ROUND_KB_BUSY << 10;
+    if (cost * 50 > total && size * 2 <= most) size *= 2;
+    else if ((cost * 200 < total || size > 2 * most) && size > (size_t)JN_ROUND_KB << 10) size /= 2;
     __atomic_store_n(&jn_round_bytes, size, __ATOMIC_RELAXED);
 }
 #endif
@@ -5507,12 +5551,16 @@ JN_SHORT void* jn_make_any(void* vtable, size_t size, uint32_t header) {
 _Static_assert(OBJECT_CLASS_OFFSET == 0 && OBJECT_RC_OFFSET == 4, "jn_make_* write the header");
 #define JN_MAKE(name, size, header, zero)                                      \
 JN_SLOW JN_REF_SLOW __attribute__((used)) static void* jn_make_slow_##name(void* vtable) { return jn_make_slow(vtable, size, header); } \
-JN_MAKE_BY(jn_make_##name, JN_LOOK_AT_CLASS, name, size, header, zero)         \
-JN_MAKE_BY(jn_make_light_##name, "", name, size, header, zero)
+JN_SLOW JN_REF_SLOW __attribute__((used)) static void* jn_make_more_##name(void* vtable) { \
+    void* cell = jn_cell_more((size) / 16 - 1);                                \
+    return __builtin_expect(cell != NULL, 1) ? jn_make_in(cell, (size) / 16 - 1, vtable, header) : jn_make_slow(vtable, size, header); \
+}                                                                              \
+JN_MAKE_BY(jn_make_##name, JN_LOOK_AT_CLASS, slow_##name, size, header, zero)  \
+JN_MAKE_BY(jn_make_light_##name, "", more_##name, size, header, zero)
 #define JN_LOOK_AT_CLASS                                                       \
             "movq %c[info](%%rdi), %%r11\n\ttestq %%r11, %%r11\n\tje 1f\n\t"      \
             "testl %[light], %c[flags](%%r11)\n\tje 1f\n\t"
-#define JN_MAKE_BY(function, look, name, size, header, zero)                   \
+#define JN_MAKE_BY(function, look, slow, size, header, zero)                   \
 JN_HAND void* function(void* vtable) {                                         \
     __asm__ volatile(look "movq %%fs:jn_cursor@tpoff+%c[word], %%rax\n\ttestq %%rax, %%rax\n\tje 1f\n\t" \
             "leaq -1(%%rax), %%r11\n\tandq %%rax, %%r11\n\t"                    \
@@ -5522,11 +5570,11 @@ JN_HAND void* function(void* vtable) {                                         \
             "movq %%rdi, %%r11\n\tshrq $" JN_TEXT(JN_REF_SHIFT) ", %%r11\n\t"                           \
             "xorps %%xmm0, %%xmm0\n\t"                                          \
             "movl %%r11d, (%%rax)\n\tmovl %[head], 4(%%rax)\n\tmovlps %%xmm0, 8(%%rax)\n\t" \
-            zero "retq\n1:\tjmp %P[slow]"                                       \
+            zero "retq\n1:\tjmp %P[out]"                                       \
             :: [info] "i"(offsetof(JNativeVTable, rc_cache)), [flags] "i"(offsetof(JnRcInfo, flags)), [light] "i"(JN_RC_LIGHT), \
                [word] "i"(((size) / 16 - 1) * sizeof(JnCursor) + offsetof(JnCursor, word)), \
                [base] "i"(((size) / 16 - 1) * sizeof(JnCursor) + offsetof(JnCursor, base)), \
-               [head] "i"(header), [slow] "i"(jn_make_slow_##name) : "memory");           \
+               [head] "i"(header), [out] "i"(jn_make_##slow) : "memory");                 \
 }
 #else
 #define JN_MAKE(name, size, header, zero) JN_SHORT void* jn_make_##name(void* vtable) { return jn_make(vtable, size, header); }
@@ -8018,6 +8066,13 @@ static uint64_t jn_faultmap_find(uint64_t pc) {
     return jn_faultmap_search(pc, start, (const char*)__atomic_load_n(&jn_faultmap_end, __ATOMIC_RELAXED));
 }
 
+/* Nulls found by a fault in the code of the JIT, and where the last ones were. Each costs thousands of cycles, see
+ * jn_region_nulls. */
+#ifdef JN_HOTCODE
+#define JN_NULL_PLACES 256
+static uint32_t jn_code_nulls, jn_code_null_at[JN_NULL_PLACES];
+#endif
+
 static int jn_resume_null_check(siginfo_t* info, void* ucontext) {
     if (info == NULL || ucontext == NULL || info->si_code <= 0 || (uintptr_t)info->si_addr >= 4096) return 0;
     ucontext_t* uc = (ucontext_t*)ucontext;
@@ -8025,6 +8080,12 @@ static int jn_resume_null_check(siginfo_t* info, void* ucontext) {
     uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
 #else
     uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
+#endif
+#ifdef JN_HOTCODE
+    if (jn_in_arena(pc)) {
+        uint32_t n = __atomic_fetch_add(&jn_code_nulls, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&jn_code_null_at[n % JN_NULL_PLACES], (uint32_t)pc, __ATOMIC_RELAXED);
+    }
 #endif
     uint64_t* recent = &jn_fault_recent[(pc ^ (pc >> 8)) & 255];
     uint64_t hit = __atomic_load_n(recent, __ATOMIC_RELAXED);
@@ -8811,7 +8872,7 @@ JN_SLOW JN_REF_SLOW static void* jn_new_array_slow(void* mirror, int32_t length,
     return array;
 }
 
-JN_SHORT void* jn_new_array(void* mirror, int32_t length, int32_t elem_size, uint32_t header) {
+JN_SHORT void* jn_new_array_any(void* mirror, int32_t length, int32_t elem_size, uint32_t header) {
     size_t bytes = jn_array_bytes(length, elem_size);
     // A negative length is out of range as well.
     if (__builtin_expect(bytes <= JN_OBJ_MAX, 1)) {
@@ -8824,6 +8885,37 @@ JN_SHORT void* jn_new_array(void* mirror, int32_t length, int32_t elem_size, uin
     }
     return jn_new_array_slow(mirror, length, elem_size, header);
 }
+
+#if JN_BY_HAND
+_Static_assert(!JN_ARR_PREFIXED && JAVA_ARR_HDR == 16 && JAVA_ARR_LENGTH_OFFSET == 8 && JAVA_ARR_ELEM_SIZE_OFFSET == 12
+    && sizeof(JnCursor) == 40, "jn_new_array writes the header and finds the cursor");
+/* Up to 256 bytes. The registers that the caller wants back wait in xmm1 and xmm2. */
+JN_HAND void* jn_new_array(void* mirror, int32_t length, int32_t elem_size, uint32_t header) {
+    __asm__ volatile("movl %%esi, %%eax\n\tmovl %%edx, %%r11d\n\timulq %%rax, %%r11\n\t"
+        "addq $31, %%r11\n\tandq $-16, %%r11\n\tcmpq $256, %%r11\n\tja 1f\n\t"
+        "leaq (%%r11,%%r11,4), %%rax\n\tshrq $1, %%rax\n\tmovq %%rcx, %%xmm2\n\t"
+        "movq %%fs:jn_cursor@tpoff%c[word](%%rax), %%rcx\n\ttestq %%rcx, %%rcx\n\tje 2f\n\t"
+        "movq %%rdx, %%xmm1\n\tleaq -1(%%rcx), %%rdx\n\tandq %%rcx, %%rdx\n\t"
+        "movq %%rdx, %%fs:jn_cursor@tpoff%c[word](%%rax)\n\t"
+        "rep bsfq %%rcx, %%rcx\n\tshlq $4, %%rcx\n\taddq %%fs:jn_cursor@tpoff%c[base](%%rax), %%rcx\n\t"
+        "xorps %%xmm0, %%xmm0\n\tleaq (%%rcx,%%r11), %%rdx\n\t"
+        "cmpl $32, %%r11d\n\tjbe 3f\n\tcmpl $64, %%r11d\n\tjbe 4f\n\tcmpl $128, %%r11d\n\tjbe 5f\n\t"
+        "movaps %%xmm0, 64(%%rcx)\n\tmovaps %%xmm0, 80(%%rcx)\n\tmovaps %%xmm0, 96(%%rcx)\n\tmovaps %%xmm0, 112(%%rcx)\n\t"
+        "movaps %%xmm0, -128(%%rdx)\n\tmovaps %%xmm0, -112(%%rdx)\n\tmovaps %%xmm0, -96(%%rdx)\n\tmovaps %%xmm0, -80(%%rdx)\n"
+        "5:\tmovaps %%xmm0, 32(%%rcx)\n\tmovaps %%xmm0, 48(%%rcx)\n\tmovaps %%xmm0, -64(%%rdx)\n\tmovaps %%xmm0, -48(%%rdx)\n"
+        "4:\tmovaps %%xmm0, 16(%%rcx)\n\tmovaps %%xmm0, -32(%%rdx)\n"
+        "3:\tmovaps %%xmm0, -16(%%rdx)\n\tmovq %%rcx, %%rax\n\tmovq %%xmm1, %%rdx\n\tmovq %%xmm2, %%rcx\n\t"
+        "movq %%rdi, %%r11\n\tshrq $" JN_TEXT(JN_REF_SHIFT) ", %%r11\n\tmovl %%r11d, (%%rax)\n\tmovl %%ecx, 4(%%rax)\n\t"
+        "movl %%edx, %%r11d\n\torl %[flags], %%r11d\n\tmovl %%esi, 8(%%rax)\n\tmovl %%r11d, 12(%%rax)\n\tretq\n"
+        "2:\tmovq %%xmm2, %%rcx\n1:\tjmp %P[any]"
+        :: [word] "i"((int)offsetof(JnCursor, word) - 40), [base] "i"((int)offsetof(JnCursor, base) - 40), [flags] "i"(JAVA_ARR_FLAG_MANAGED),
+           [any] "i"(jn_new_array_any) : "memory");
+}
+#else
+JN_SHORT void* jn_new_array(void* mirror, int32_t length, int32_t elem_size, uint32_t header) {
+    return jn_new_array_any(mirror, length, elem_size, header);
+}
+#endif
 
 JN_SLOW __attribute__((cold,noinline,noreturn)) void jn_new_array_failed(int32_t length) {
     if (length < 0) {

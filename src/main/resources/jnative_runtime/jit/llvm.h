@@ -15,6 +15,7 @@ extern "C" {
 #define JN_SYMBOL_GUARDS   "jn$tls$guards"  /* thread-local {hits, misses}; cached code gets another place in every run */
 #define JN_SYMBOL_COUNTERS "jn$counters"
 #define JN_SYMBOL_LOOP     "jn_osr$"     /* each version has its own records of loops */
+#define JN_SYMBOL_TARGET   "jn$to$"      /* + a function: where class tables lead for it, to compare with what they held */
 
 /* On a global: a final static field. The value names the variable that tells when its class is initialized;
  * it is empty for a class initialized before main. */
@@ -77,6 +78,8 @@ typedef struct {
     const uint64_t* counts;       /* what the counting version collected, or NULL */
     size_t          count_words;
     int             guards;       /* count how often the guesses hit and miss */
+    int             null_tests;   /* keep the tests that never found null */
+    const uint8_t*  root_nulls;   /* the same for single roots, or NULL */
     int             settled;      /* initialized classes and final fields are constants: only for this run */
 } JnCompile;
 
@@ -109,9 +112,12 @@ void*    jn_llvm_profile_new(void);
 void     jn_llvm_profile_add(void* profile, const char* layout, size_t size, const uint64_t* counts,
                              size_t count_words, char* bitcode, size_t bitcode_size);
 void     jn_llvm_profile_finish(void* profile);
+/* Takes over what was counted before (or NULL). seconds: how long the new counters ran. */
+void     jn_llvm_profile_join(void* profile, void* older, double seconds);
 uint64_t jn_llvm_profile_calls(const void* profile, const char* name);
 void     jn_llvm_profile_edges(const void* profile, void (*found)(void* to, const char* caller, const char* callee, uint64_t calls), void* to);
 void     jn_llvm_profile_free(void* profile);
+void     jn_llvm_drop_cache(void);
 
 #ifdef __cplusplus
 }
