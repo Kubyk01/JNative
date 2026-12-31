@@ -543,6 +543,9 @@ static void jn_tables_update(int pagemap) {
         map[slot][0] = entry;
         map[slot][1] = jn_direct[i];
     }
+    /* These hold the code of the build before, and the search below only finds entries. */
+    for (size_t i = 0; i < jn_table_slot_count; i++)
+        __atomic_store_n((uint64_t*)(uintptr_t)jn_table_slots[i].at, jn_table_target(jn_table_slots[i].entry), __ATOMIC_RELEASE);
     uint64_t first = UINT64_MAX, last = 0;
     for (uint32_t i = 0; i < jn_sym_table_count; i++) {
         const Elf64_Sym* s = &jn_syms[jn_sym_tables[i]];

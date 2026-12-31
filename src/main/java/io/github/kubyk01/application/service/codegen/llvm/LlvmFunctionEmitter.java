@@ -3275,6 +3275,7 @@ public class LlvmFunctionEmitter {
                 Value idx = args.get(1);
                 emitNullCheck(sb, arr, ranges, "<array>");
                 String arrPtr = asPointer(sb, arr);
+                selfBase = arrPtr;
                 String idxI32 = castValueToType(sb, getLlvmValue(sb, idx), idx.getType(), Type.INT);
                 emitBoundsCheck(sb, arrPtr, idxI32, ranges);
                 String offset = newAux("vh_offset");

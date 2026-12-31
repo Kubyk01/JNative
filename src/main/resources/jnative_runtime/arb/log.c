@@ -18,7 +18,7 @@
  * unless they have a bit since they became long-lived. So do static fields and what has no count itself.
  */
 #define JN_LOG_ROOM    4092     /* words for notes in a chunk */
-#define JN_LOG_LARGEST 256      /* references of an object that gets a note */
+#define JN_LOG_LARGEST 2048     /* references of an object that gets a note */
 #define JN_LOG_SPARE   64       /* chunks kept for the next round */
 
 typedef struct JnLogChunk {
