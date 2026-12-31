@@ -95,21 +95,21 @@ record LlvmSdk(Path root, int major) {
         return Integer.parseInt(m.group(1));
     }
 
-    /** Compiles the C++ side of the JIT, or reuses the object of an earlier build. */
+    /** Compile the JIT against the LLVM C API, or reuse the cached object. */
     Path compileShim(String compiler, Path source, TargetPlatform target, String sysroot)
         throws IOException, InterruptedException {
         Path usr = root.resolve("usr");
-        List<String> command = new ArrayList<>(List.of(compiler, "-c", "-x", "c++", "-std=c++17", "-O2",
-            "--target=" + target.triple(), "-fno-exceptions", "-fno-rtti", "-fvisibility=hidden",
-            "-fno-omit-frame-pointer", "-ffunction-sections", "-nostdinc++"));
+        List<String> command = new ArrayList<>(List.of(compiler, "-c", "-x", "c", "-std=c11", "-O2", "--target=" + target.triple(),
+            "-fvisibility=hidden", "-fno-omit-frame-pointer", "-ffunction-sections"));
         if (sysroot != null) command.add("--sysroot=" + sysroot);
-        for (String dir : List.of("c++/12", "x86_64-linux-gnu/c++/12", "llvm-" + major, "llvm-c-" + major, "")) {
+        for (String dir : List.of("llvm-" + major, "llvm-c-" + major, "")) {
             command.addAll(List.of("-isystem", usr.resolve("include").resolve(dir).toString()));
         }
         command.addAll(List.of("-D_GNU_SOURCE", "-D__STDC_LIMIT_MACROS", "-D__STDC_CONSTANT_MACROS",
             "-D__STDC_FORMAT_MACROS"));
         byte[] key = LinuxSysroot.sha256((String.join("\0", command) + "\0"
-            + Files.readString(source) + Files.readString(source.resolveSibling("llvm.h"))).getBytes(StandardCharsets.UTF_8));
+            + Files.readString(source) + "\0" + Files.readString(source.resolveSibling("llvm_bridge.c"))
+            + "\0" + Files.readString(source.resolveSibling("llvm.h"))).getBytes(StandardCharsets.UTF_8));
         Path object = root.resolve("shim").resolve(HexFormat.of().formatHex(key, 0, 12) + ".o");
         if (Files.isRegularFile(object)) return object;
 

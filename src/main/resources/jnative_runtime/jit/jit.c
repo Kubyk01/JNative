@@ -1436,7 +1436,8 @@ static int jn_region_widen(void) {
     if (missed.calls != NULL && items != NULL) {
         for (int32_t k = jn_region.counting_first; k < jn_region.counting_last; k++) {
             JnVersion* v = &jn_versions[k];
-            if (v->state == JN_V_COUNTING) jn_llvm_profile_add(profile, v->layout, v->layout_size, v->counters, NULL, 0);
+            if (v->state == JN_V_COUNTING)
+                jn_llvm_profile_add(profile, v->layout, v->layout_size, v->counters, v->count_words, NULL, 0);
         }
         jn_llvm_profile_edges(profile, jn_region_missed, &missed);
         for (uint32_t i = 0; i < jn_sym_function_count && n < cap; i++) {
@@ -1467,7 +1468,8 @@ static void jn_region_finish_counting(void) {
     for (int32_t k = jn_region.counting_first; k < jn_region.counting_last; k++) {
         JnVersion* v = &jn_versions[k];
         if (v->state != JN_V_COUNTING) continue;
-        jn_llvm_profile_add(jn_region.profile, v->layout, v->layout_size, v->counters, v->bitcode, v->bitcode_size);
+        jn_llvm_profile_add(jn_region.profile, v->layout, v->layout_size, v->counters, v->count_words,
+                            v->bitcode, v->bitcode_size);
         v->bitcode = NULL;
         cap += v->root_count;
     }

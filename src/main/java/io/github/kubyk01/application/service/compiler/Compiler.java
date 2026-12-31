@@ -46,7 +46,7 @@ public class Compiler implements CompilerPort {
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
     private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
     private static final String RUNTIME_DIR_RESOURCE_PATH = "jnative_runtime";
-    private static final String JIT_SHIM_RESOURCE_PATH = RUNTIME_DIR_RESOURCE_PATH + "/jit/llvm.cpp";
+    private static final String JIT_SHIM_RESOURCE_PATH = RUNTIME_DIR_RESOURCE_PATH + "/jit/llvm.c";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
     private static final String EMBEDDED_RUNTIME_RESOURCE_PATH = "jnative_embedded_runtime.c";
 

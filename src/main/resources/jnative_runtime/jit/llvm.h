@@ -1,4 +1,4 @@
-/* Between the C runtime and the C++ side of the JIT (llvm.cpp). */
+/* Between the runtime and the LLVM JIT (llvm.c). */
 #ifndef JNATIVE_JIT_LLVM_H
 #define JNATIVE_JIT_LLVM_H
 
@@ -106,7 +106,8 @@ void jn_llvm_free(JnCompiled* result);
 
 void*    jn_llvm_profile_new(void);
 /* Takes the bitcode over. */
-void     jn_llvm_profile_add(void* profile, const char* layout, size_t size, const uint64_t* counts, char* bitcode, size_t bitcode_size);
+void     jn_llvm_profile_add(void* profile, const char* layout, size_t size, const uint64_t* counts,
+                             size_t count_words, char* bitcode, size_t bitcode_size);
 void     jn_llvm_profile_finish(void* profile);
 uint64_t jn_llvm_profile_calls(const void* profile, const char* name);
 void     jn_llvm_profile_edges(const void* profile, void (*found)(void* to, const char* caller, const char* callee, uint64_t calls), void* to);
