@@ -729,6 +729,7 @@ void* __jnative_make_bootstrap_props(
     char country_buf[32];
     resolve_locale(lang_buf, sizeof(lang_buf), country_buf, sizeof(country_buf));
 
+    JNATIVE_INSERT("sun.misc.unsafe.memory.access", "allow");
     JNATIVE_INSERT("java.home", java_home);
     JNATIVE_INSERT("user.home", home);
     JNATIVE_INSERT("user.dir",  cwd);

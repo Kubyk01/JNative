@@ -2,6 +2,7 @@ package io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunc
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
+import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.ir.Instruction;
@@ -51,6 +52,24 @@ public class VarHandleTargetResolver {
 
     public VarHandleTargetResolver(DependencyResolver resolver) {
         this.resolver = resolver;
+    }
+
+    public static MethodReference byteArrayViewAccessor(String owner, String name, String desc) {
+        if (!VAR_HANDLE.equals(owner) || !desc.startsWith("([BI")) return null;
+        org.objectweb.asm.Type[] params = org.objectweb.asm.Type.getArgumentTypes(desc);
+        org.objectweb.asm.Type value = params.length > 2 ? params[2] : org.objectweb.asm.Type.getReturnType(desc);
+        String view = switch (value.getSort()) {
+            case org.objectweb.asm.Type.SHORT -> "Shorts";
+            case org.objectweb.asm.Type.CHAR -> "Chars";
+            case org.objectweb.asm.Type.INT -> "Ints";
+            case org.objectweb.asm.Type.LONG -> "Longs";
+            case org.objectweb.asm.Type.FLOAT -> "Floats";
+            case org.objectweb.asm.Type.DOUBLE -> "Doubles";
+            default -> null;
+        };
+        if (view == null) return null;
+        return new MethodReference("java/lang/invoke/VarHandleByteArrayAs" + view + "$ArrayHandle", name,
+                "(Ljava/lang/invoke/VarHandle;Ljava/lang/Object;" + desc.substring(3));
     }
 
     public Target resolve(String holderClass, String handleField) {

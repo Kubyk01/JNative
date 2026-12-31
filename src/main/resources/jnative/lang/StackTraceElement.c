@@ -62,11 +62,9 @@ void __jnative_fn_java_lang_StackTraceElement_initStackTraceElement__Ljava_lang_
     char* base = (char*)ste;
     jn_ref_put(base + JNATIVE_STE_DECLARING_CLASS_OBJECT_OFFSET, cls);
     void* declaring = ste_binary_name(cls->cname);
-    __jnative_rc_inc(declaring);
-    __jnative_rc_inc(method_name);
-    __jnative_rc_dec(jn_ref_xchg(base + JNATIVE_STE_DECLARING_CLASS_OFFSET, declaring));
-    __jnative_rc_dec(jn_ref_xchg(base + JNATIVE_STE_METHOD_NAME_OFFSET, method_name));
-    __jnative_rc_dec(jn_ref_xchg(base + JNATIVE_STE_FILE_NAME_OFFSET, NULL));
+    __jnative_ref_store(ste, base + JNATIVE_STE_DECLARING_CLASS_OFFSET, declaring);
+    __jnative_ref_store(ste, base + JNATIVE_STE_METHOD_NAME_OFFSET, method_name);
+    __jnative_ref_store(ste, base + JNATIVE_STE_FILE_NAME_OFFSET, NULL);
     *(int32_t*)(base + JNATIVE_STE_LINE_NUMBER_OFFSET) =
         (modifiers & STE_ACC_NATIVE) ? -2 : -1;
 }

@@ -453,7 +453,10 @@ static int thread_is_daemon(ThreadState* s) {
     return s->is_daemon;
 }
 
+extern void __jnative_release_startup_memory(void);
+
 void __jnative_wait_non_daemon_threads(void) {
+    int released = 0;
     for (;;) {
         ThreadState* pending = NULL;
         jn_mutex_lock(&thread_table_lock);
@@ -465,6 +468,8 @@ void __jnative_wait_non_daemon_threads(void) {
         }
         jn_mutex_unlock(&thread_table_lock);
         if (pending == NULL) return;
+        if (!released) __jnative_release_startup_memory();
+        released = 1;
         jn_mutex_lock(&pending->mutex);
         while (!pending->finished) jn_cond_wait(&pending->cond, &pending->mutex);
         jn_mutex_unlock(&pending->mutex);
@@ -530,8 +535,12 @@ static void* thread_entry(void* arg) {
 
 void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void) {
     ThreadState* s = tls_state;
-    if (!s) s = ensure_main_thread();
-    return s ? s->java_thread : NULL;
+    if (s) return s->java_thread;
+    int32_t frame = __jnative_rc_native_enter();
+    s = ensure_main_thread();
+    void* thread = s ? s->java_thread : NULL;
+    __jnative_rc_native_exit(frame, thread);
+    return thread;
 }
 
 void __jnative_fn_java_lang_Thread_setCurrentThread__Ljava_lang_Thread__V(void* t) {
@@ -610,6 +619,7 @@ void __jnative_fn_java_lang_Thread_sleepNanos0__J_V(int64_t nanos) {
         return;
     }
 
+    if (nanos > 0) __jnative_wait_prepare();
     jn_mutex_lock(&s->mutex);
     if (s->interrupted) throw_sleep_interrupted(s);
     if (nanos <= 0) {
@@ -706,6 +716,8 @@ void __jnative_fn_java_lang_Thread_start0___V(void* this_thread) {
  * =========================================================================
  */
 
+void __jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V(void* this_unsafe, void* thread) JNATIVE_WEAK;
+
 void __jnative_fn_java_lang_Thread_interrupt0___V(void* this_thread) {
     if (!this_thread) {
         __jnative_throw_null_pointer_exception();
@@ -717,6 +729,8 @@ void __jnative_fn_java_lang_Thread_interrupt0___V(void* this_thread) {
     s->interrupted = 1;
     jn_cond_broadcast(&s->cond);
     jn_mutex_unlock(&s->mutex);
+    if (__jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V)
+        __jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V(NULL, this_thread);
 }
 
 void __jnative_fn_java_lang_Thread_interrupt__V(void* this_thread) {

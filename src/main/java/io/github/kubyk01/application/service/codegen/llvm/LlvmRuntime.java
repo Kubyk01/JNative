@@ -133,8 +133,6 @@ public class LlvmRuntime {
             declare void @__jnative_free_unshared_array(i8*)
             declare void @__jnative_free_container(i8*)
             declare void @__jnative_free_container_storage(i8*)
-            declare void @__jnative_borrow_enter(i8*)
-            declare void @__jnative_borrow_exit()
             declare void @__jnative_replace_array(i8*, i8*, i8*, i32)
             declare void @__jnative_release_array_field(i8*, i8*)
             declare i8* @__jnative_rc_new_array(i8*, i32, i32, i8**, i32)
@@ -142,6 +140,8 @@ public class LlvmRuntime {
             declare void @__jnative_frame_list(i8*)
             declare i8* @__jnative_list_array(i8*, i32, i32, i8**, i32, i8*)
             declare void @__jnative_rc_stack_push(i8*, i8**)
+            declare void @__jnative_rc_local_begin(i8*)
+            declare void @__jnative_rc_local_uncount(i8*)
             declare void @__jnative_rc_hold(i8**, i8*)
             declare void @__jnative_rc_birth(i8**, i8*, i32)
             declare i8** @__jnative_rc_forward_enter()
@@ -163,7 +163,9 @@ public class LlvmRuntime {
             declare i8* @__jnative_weak_load_ref(i8*, i8**)
             declare i8** @__jnative_rc_frame_enter(i32)
             declare void @__jnative_rc_frame_exit(i8**, i32, i8*)
-            declare void @__jnative_rc_return_born(i8**, i8*)
+            declare void @__jnative_rc_return_born(i8**, i32, i8*)
+            declare void @__jnative_rc_poll()
+            declare void @__jnative_rc_leaf_return(i8*)
             declare i32 @__jnative_rc_native_enter()
             declare i8* @__jnative_block_begin()
             declare void @__jnative_block_end(i8*)
@@ -230,6 +232,9 @@ public class LlvmRuntime {
             declare i1 @__jnative_array_instanceof(i8*, i8*)
             declare void @__jnative_push_catch(i8*, i8**)
             declare void @__jnative_pop_catch()
+            declare void @__jnative_try_mark(i8*)
+            declare i8* @__jnative_try_landed(i8*)
+            declare i32 @__gcc_personality_v0(...)
             declare void @__jnative_throw_exception(i8*)
             declare i8* @__jnative_construct_exception(i8*, i8*)
             declare i8* @__jnative_methodhandle_invoke(i8*, i8**, i8*)
@@ -309,7 +314,7 @@ public class LlvmRuntime {
         return """
             %JNativeIfaceMapEntry = type { i32, i8** }
             %JNativeIfaceMap      = type { i32, %JNativeIfaceMapEntry* }
-            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8* }
+            %JNativeVTable       = type { i8**, %JNativeIfaceMap*, i8*, i8*, i64, i8*** }
             """;
     }
 

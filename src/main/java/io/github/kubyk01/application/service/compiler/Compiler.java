@@ -122,13 +122,11 @@ public class Compiler implements CompilerPort {
         final int effectiveCores = (cores <= 0) ? 1 : cores;
         final int effectiveOptLevel = clampOptLevel(optimizationLevel);
         final String ltoFlag = resolveLtoFlag(ltoMode);
-        validateProfileOptions();
+        final TargetPlatform target = targetPlatform != null ? targetPlatform : TargetPlatform.detectFromBuildHost();
+        validateProfileOptions(target);
         final boolean ltoEnabled = !"-fno-lto".equals(ltoFlag);
         final Integer ltoJobs = ltoEnabled ? configuredLtoJobs(System.getProperty(LTO_JOBS_PROPERTY)) : null;
         final boolean thinLtoEnabled = "-flto=thin".equals(ltoFlag);
-        final TargetPlatform target = (targetPlatform != null)
-            ? targetPlatform
-            : TargetPlatform.detectFromBuildHost();
         RuntimeImageEmbedder.validate(resolver.getRuntimeJavaHome());
 
         try (BuildWorkspace workspace = BuildWorkspace.create(effectiveCores);
@@ -386,7 +384,11 @@ public class Compiler implements CompilerPort {
             int linkJobs = ltoJobs == null ? effectiveCores : Math.min(effectiveCores, ltoJobs);
             linkCmd.addAll(linkerOptimizationFlags(msvcLinker, effectiveOptLevel,
                 linkJobs, ltoFlag));
+            if (implicitNullChecks(target)) linkCmd.add("-Wl,-mllvm,-enable-implicit-null-checks,-mllvm,-disable-basic-aa");
             if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
+            Path functionOrder = profilePath("jnative.functionOrder");
+            if (functionOrder != null) linkCmd.addAll(List.of("-Xlinker", "--symbol-ordering-file=" + functionOrder,
+                "-Xlinker", "--no-warn-symbol-ordering"));
             System.out.println("Linking for target " + target.triple() + " using "
                 + linkJobs + " worker(s) ("
                 + (ltoEnabled ? ltoFlag + " -O" + effectiveOptLevel : "LTO disabled")
@@ -1183,7 +1185,7 @@ public class Compiler implements CompilerPort {
         return path == null || path.isBlank() ? null : Path.of(path).toAbsolutePath().normalize();
     }
 
-    private static void validateProfileOptions() throws IOException {
+    private static void validateProfileOptions(TargetPlatform target) throws IOException {
         Path generate = profilePath("jnative.pgoGenerate");
         Path use = profilePath("jnative.pgoUse");
         if (generate != null && use != null)
@@ -1191,6 +1193,11 @@ public class Compiler implements CompilerPort {
         if (generate != null) Files.createDirectories(generate);
         if (use != null && (!Files.isRegularFile(use) || !Files.isReadable(use) || Files.size(use) == 0))
             throw new IOException("Missing or unreadable merged LLVM profile " + use);
+        Path order = profilePath("jnative.functionOrder");
+        if (order != null && (target.isWindows() || target.isDarwin()))
+            throw new IllegalArgumentException("jnative.functionOrder needs an ELF target, not " + target.triple());
+        if (order != null && !Files.isReadable(order))
+            throw new IOException("Missing or unreadable function order file " + order);
     }
 
     private static String resolveLtoFlag(String ltoMode) {
@@ -1358,6 +1365,12 @@ public class Compiler implements CompilerPort {
         throw new IllegalArgumentException(LTO_JOBS_PROPERTY + " must be a positive integer");
     }
 
+    private static boolean implicitNullChecks(TargetPlatform target) {
+        String triple = target.triple().toLowerCase(Locale.ROOT);
+        return triple.contains("-linux")
+            && (triple.startsWith("x86_64-") || triple.startsWith("amd64-") || triple.startsWith("aarch64-"));
+    }
+
     static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
                                                 int jobs, String ltoFlag) {
         List<String> flags = new ArrayList<>();
@@ -1371,11 +1384,13 @@ public class Compiler implements CompilerPort {
             if (msvc) {
                 flags.add("-Wl,/opt:lldltojobs=" + jobs);
                 flags.add("-Wl,/opt:lldlto=" + optimizationLevel);
+                flags.add("-Wl,/mllvm:-disable-lsr");
             } else {
                 flags.add(ltoFlag.contains("thin")
                     ? "-Wl,--thinlto-jobs=" + jobs
                     : "-Wl,--lto-jobs=" + jobs);
                 flags.add("-Wl,--lto-O" + optimizationLevel);
+                flags.add("-Wl,-mllvm,-disable-lsr");
             }
         }
         return flags;
@@ -1507,18 +1522,22 @@ public class Compiler implements CompilerPort {
             Path use = profilePath("jnative.pgoUse");
             if (generate != null) command.add("-fprofile-generate=" + generate);
             if (use != null) command.add("-fprofile-use=" + use);
+            if (use != null && task.kind == SourceKind.C) command.add("-DJN_PGO");
         }
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
+        if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
 
         List<String> extraCFlags = task.kind == SourceKind.IR ? List.of() : extraFlags("JNATIVE_EXTRA_CFLAGS");
         // User flags and cross toolchains may resolve paths relative to the caller.
         boolean localSource = task.kind == SourceKind.C && "-flto=thin".equals(ltoFlag)
-            && extraCFlags.isEmpty() && sysroot == null && msvcToolchain == null
+            && extraCFlags.isEmpty() && (sysroot == null || Path.of(sysroot).isAbsolute()) && msvcToolchain == null
             && !isMinGwWrapper(compiler);
         Path headers = localSource ? Path.of(".") : includeDir;
         if (task.kind == SourceKind.IR) {
             command.add("-Wno-override-module");
+            command.addAll(List.of("-mllvm", "-disable-lsr"));
+            if (implicitNullChecks(target)) command.addAll(List.of("-mllvm", "-enable-implicit-null-checks", "-mllvm", "-disable-basic-aa"));
         } else {
             command.addAll(extraCFlags);
             command.add("-I" + headers);
@@ -1577,7 +1596,8 @@ public class Compiler implements CompilerPort {
             source = workspace.relativize(source);
             object = object.toAbsolutePath();
         }
-        command.addAll(List.of(source.toString(), "-o", object.toString()));
+        // Profiles name static functions "<file>;<function>", with forward slashes on every host.
+        command.addAll(List.of(source.toString().replace(File.separatorChar, '/'), "-o", object.toString()));
         ProcessBuilder process = new ProcessBuilder(command);
         if (workspace != null) process.directory(workspace.toFile());
         return process;

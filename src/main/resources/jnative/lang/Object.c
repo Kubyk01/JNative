@@ -256,10 +256,17 @@ void *__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void *obj) {
      *
      * Both checks are O(1) after the registry hash tables are built.
      */
-    struct ReflectionClass *arr_cls = find_class_object_in_registry(first_word);
-    if (arr_cls != NULL) return (void *)arr_cls;
-
-    return (void *)find_class_by_vtable(first_word);
+    static __thread void *keys[512];
+    static __thread void *classes[512];
+    size_t slot = (((uintptr_t)first_word >> 4) ^ ((uintptr_t)first_word >> 13)) & 511;
+    if (first_word != NULL && keys[slot] == first_word) return classes[slot];
+    void *cls = find_class_object_in_registry(first_word);
+    if (cls == NULL) cls = find_class_by_vtable(first_word);
+    if (cls != NULL) {
+        classes[slot] = cls;
+        keys[slot] = first_word;
+    }
+    return cls;
 }
 
 // public native int hashCode();
@@ -313,7 +320,10 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
         return NULL;
     }
 
-    if (!is_cloneable(cls)) {
+    static __thread struct ReflectionClass *plain[64];
+    size_t plain_slot = ((uintptr_t)cls >> 4) & 63;
+    int known = plain[plain_slot] == cls;
+    if (!known && !is_cloneable(cls)) {
         __jnative_throw_clone_not_supported_exception();
         return NULL;
     }
@@ -333,7 +343,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
     // Copy Reference.referent through the registry so both wrappers can be
     // cleared independently and the referent stays protected during the copy.
     void* weak_slot = NULL;
-    for (struct ReflectionClass *c = cls; c != NULL; c = c->superclass) {
+    for (struct ReflectionClass *c = known ? NULL : cls; c != NULL; c = c->superclass) {
         if (c->cname != NULL && strcmp(c->cname, "java/lang/ref/Reference") == 0) {
             weak_slot = __jnative_referent_slot(obj);
             break;
@@ -350,7 +360,7 @@ void *__jnative_fn_java_lang_Object_clone___Ljava_lang_Object_(void *obj) {
     } else {
         memcpy(clone, obj, (size_t)size);
     }
-    __jnative_container_detach_clone(clone);
+    if (!known && !__jnative_container_detach_clone(clone) && weak_slot == NULL) plain[plain_slot] = cls;
     for (struct ReflectionClass *c = cls; c != NULL; c = c->superclass) {
         if (c->fields == NULL) continue;
         for (struct ReflectionField **fp = c->fields; *fp != NULL; fp++) {

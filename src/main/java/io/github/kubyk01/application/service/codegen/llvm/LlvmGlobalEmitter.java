@@ -273,6 +273,8 @@ public class LlvmGlobalEmitter {
 
     private final Map<String, Integer> interfaceIds = new ConcurrentHashMap<>();
     private int nextInterfaceId = 0;
+    private final Map<String, Integer> interfaceColumns = new HashMap<>();
+    private int interfaceColumnCount;
     private volatile boolean layoutsBuilt = false;
 
     private final Map<String, String> vtableNames = new ConcurrentHashMap<>();
@@ -815,12 +817,134 @@ public class LlvmGlobalEmitter {
         return id != null ? id : -1;
     }
 
+    public int getInterfaceColumn(String iface) {
+        return interfaceColumns.getOrDefault(iface, -1);
+    }
+
+    private void assignInterfaceColumns(List<ClassVtableResolution> resolutions) {
+        Set<Set<String>> closures = new LinkedHashSet<>();
+        for (ClassVtableResolution r : resolutions) {
+            Set<String> names = new TreeSet<>();
+            for (ItableResolution itable : r.itables()) names.add(itable.iface());
+            closures.add(names);
+        }
+        for (LambdaInfo info : lambdaRegistry.values()) closures.add(new TreeSet<>(info.superInterfaces));
+        Map<String, List<BitSet>> users = new TreeMap<>();
+        Map<String, Integer> widest = new HashMap<>();
+        for (Set<String> names : closures) {
+            BitSet taken = new BitSet();
+            for (String name : names) {
+                users.computeIfAbsent(name, k -> new ArrayList<>()).add(taken);
+                widest.merge(name, names.size(), Math::max);
+            }
+        }
+        List<String> order = new ArrayList<>(users.keySet());
+        order.sort(Comparator.comparing((String name) -> widest.get(name))
+                .thenComparing(name -> users.get(name).size()).reversed());
+        for (String name : order) {
+            BitSet used = new BitSet();
+            for (BitSet taken : users.get(name)) used.or(taken);
+            int column = used.nextClearBit(0);
+            for (BitSet taken : users.get(name)) taken.set(column);
+            interfaceColumns.put(name, column);
+            interfaceColumnCount = Math.max(interfaceColumnCount, column + 1);
+        }
+    }
+
+    private String emitInterfaceColumns(StringBuilder sb, String className, List<String> ifaces,
+                                        List<String> tables, List<Integer> lengths) {
+        if (ifaces.isEmpty()) return "null";
+        String[] row = new String[interfaceColumnCount];
+        Arrays.fill(row, "i8** null");
+        for (int i = 0; i < ifaces.size(); i++) {
+            row[interfaceColumns.get(ifaces.get(i))] = "i8** bitcast ([" + lengths.get(i) + " x i8*]* "
+                    + tables.get(i) + " to i8**)";
+        }
+        String name = "@itables_" + LlvmTypeMapper.sanitizeIdentifier(className), type = "[" + row.length + " x i8**]";
+        sb.append(name).append(" = constant ").append(type).append(" [").append(String.join(", ", row)).append("]\n");
+        return "bitcast (" + type + "* " + name + " to i8***)";
+    }
+
     public String getVtableName(String className) {
         return vtableNames.get(className);
     }
 
     public String getStructName(String className) {
         return structNames.getOrDefault(className, LlvmTypeMapper.toLlvmStruct(className));
+    }
+
+    record TypeTest(int[] ranges, String bits, String only) {
+    }
+
+    private static final Set<String> ARRAY_SUPERTYPES = Set.of("java/lang/Object", "java/lang/Cloneable", "java/io/Serializable");
+    private final Map<String, TypeTest> typeTests = new ConcurrentHashMap<>();
+    private Map<String, Integer> typeIds;
+
+    TypeTest getTypeTest(String className) {
+        return typeTests.get(className);
+    }
+
+    private synchronized Map<String, Integer> typeIds() {
+        if (typeIds != null) return typeIds;
+        Map<String, ClassNode> classes = new TreeMap<>();
+        for (ClassNode cls : resolver.getClassMap().values()) {
+            if (!cls.isExternal() && !cls.isInterface() && !cls.getName().startsWith("[")) classes.put(cls.getName(), cls);
+        }
+        Map<String, List<ClassNode>> children = new HashMap<>();
+        for (ClassNode cls : classes.values()) {
+            String parent = cls.getSuperName();
+            children.computeIfAbsent(parent != null && classes.containsKey(parent) ? parent : "", k -> new ArrayList<>()).add(cls);
+        }
+        Comparator<ClassNode> order = Comparator.comparing((ClassNode cls) -> String.join(",", new TreeSet<>(cls.getInterfaces())))
+                .thenComparing(ClassNode::getName);
+        children.values().forEach(list -> list.sort(order.reversed()));
+        Map<String, Integer> ids = new HashMap<>();
+        Deque<ClassNode> pending = new ArrayDeque<>(children.getOrDefault("", List.of()));
+        while (!pending.isEmpty()) {
+            ClassNode cls = pending.pop();
+            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.put(cls.getName(), ids.size() + 1);
+            children.getOrDefault(cls.getName(), List.of()).forEach(pending::push);
+        }
+        lambdaRegistry.values().stream()
+                .filter(info -> info.lambdaClassName != null)
+                .sorted(Comparator.comparing((LambdaInfo info) -> info.superInterfaces == null ? "" : String.join(",", new TreeSet<>(info.superInterfaces)))
+                        .thenComparing(info -> info.lambdaClassName))
+                .forEach(info -> ids.putIfAbsent(info.lambdaClassName, ids.size() + 1));
+        return typeIds = ids;
+    }
+
+    private String buildTypeTest(String className, List<String> vtables, Map<String, Integer> idOfVtable) {
+        int[] ids = new int[vtables.size()];
+        for (int i = 0; i < ids.length; i++) {
+            Integer id = idOfVtable.get(vtables.get(i));
+            if (id == null) return "";
+            ids[i] = id;
+        }
+        if (ids.length == 0) return "";
+        if (ids.length == 1) {
+            typeTests.put(className, new TypeTest(null, null, vtables.getFirst()));
+            return "";
+        }
+        Arrays.sort(ids);
+        List<Integer> bounds = new ArrayList<>(List.of(ids[0]));
+        for (int i = 1; i < ids.length; i++) {
+            if (ids[i] == ids[i - 1] + 1) continue;
+            bounds.add(ids[i - 1]);
+            bounds.add(ids[i]);
+        }
+        int high = ids[ids.length - 1];
+        bounds.add(high);
+        if (bounds.size() <= 4) {
+            typeTests.put(className, new TypeTest(bounds.stream().mapToInt(Integer::intValue).toArray(), null, null));
+            return "";
+        }
+        byte[] bits = new byte[(high - ids[0]) / 8 + 1];
+        for (int id : ids) bits[(high - id) >> 3] |= (byte) (1 << ((high - id) & 7));
+        String name = "@__jnative_type_bits_" + LlvmTypeMapper.sanitizeIdentifier(className);
+        typeTests.put(className, new TypeTest(new int[]{ids[0], high}, name, null));
+        StringBuilder sb = new StringBuilder(name).append(" = constant [").append(bits.length).append(" x i8] c\"");
+        for (byte b : bits) sb.append(String.format("\\%02X", b & 0xff));
+        return sb.append("\"\n").toString();
     }
 
     public String getTypeInfoName(String className) {
@@ -1570,42 +1694,114 @@ public class LlvmGlobalEmitter {
     private final Map<Instruction, ResolvedFn> guardedTargets = new java.util.IdentityHashMap<>();
 
     String guardedTarget(Instruction inst, String signature) {
-        ResolvedFn fn = guardedTargets.get(inst);
+        return directTarget(guardedTargets.get(inst), signature);
+    }
+
+    private String directTarget(ResolvedFn fn, String signature) {
         if (fn == null || !fn.type().equals(signature)) return null;
         Function body = module.getFunction(fn.name());
         return body != null && body.getEntryBlock() != null && fn.name().equals(body.getName())
                 ? "@" + fn.name() : null;
     }
 
+    private record PolymorphicTarget(String receiver, ResolvedFn fn) {}
+    private final Map<Instruction, List<PolymorphicTarget>> polymorphicTargets = new java.util.IdentityHashMap<>();
+
+    List<LambdaTarget> polymorphicTargets(Instruction inst, String signature) {
+        List<LambdaTarget> out = new ArrayList<>();
+        for (PolymorphicTarget target : polymorphicTargets.getOrDefault(inst, List.of())) {
+            String fn = directTarget(target.fn(), signature);
+            String table = getVtableName(target.receiver());
+            if (fn != null && table != null) out.add(new LambdaTarget(table, fn));
+        }
+        return out;
+    }
+
+    private ResolvedFn resolveReceiverSlot(Instruction inst, String owner, String sig, ClassVtableResolution actual) {
+        if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
+            for (var table : actual.itables()) {
+                if (!table.iface().equals(owner)) continue;
+                Integer slot = table.layout().slotBySignature.get(sig);
+                return slot == null ? null : table.fns()[slot];
+            }
+        } else if (inst.getOpcode() == Opcode.VIRTUAL_CALL) {
+            VtableLayout declared = classLayouts.get(owner);
+            Integer slot = declared == null ? null : declared.slotBySignature.get(sig);
+            if (slot != null && slot.equals(actual.layout().slotBySignature.get(sig))) return actual.vtable()[slot];
+        }
+        return null;
+    }
+
+    private List<String> fewImplementers(String owner, Set<String> concrete, Set<String> lambdaInterfaces) {
+        if (lambdaInterfaces.contains(owner)) return List.of();
+        List<String> found = new ArrayList<>();
+        for (String sub : resolver.getSubclasses(owner)) {
+            ClassNode node = resolver.getClassNode(sub);
+            if (node == null || !concrete.contains(sub)
+                    || java.lang.reflect.Modifier.isAbstract(node.getAccess())) continue;
+            if (found.size() == Instruction.MAX_RECEIVER_HINTS) return List.of();
+            found.add(sub);
+        }
+        Collections.sort(found);
+        return found;
+    }
+
     private void indexGuardedTargets(List<ClassNode> classes, List<ClassVtableResolution> resolutions) {
         Map<String, ClassVtableResolution> byClass = new HashMap<>();
         for (int i = 0; i < classes.size(); i++) byClass.put(classes.get(i).getName(), resolutions.get(i));
+        Set<String> lambdaInterfaces = new HashSet<>();
+        for (LambdaInfo info : lambdaRegistry.values()) {
+            lambdaInterfaces.add(info.samInterface);
+            if (info.superInterfaces != null) lambdaInterfaces.addAll(info.superInterfaces);
+        }
+        Map<String, List<String>> implementers = new HashMap<>();
         for (Function function : module.getFunctions()) {
             for (var block : function.getBlocks()) {
                 for (Instruction inst : block.getInstructions()) {
                     String receiver = inst.getReceiverHint();
                     String exact = inst.getExactCallee();
                     if (exact != null) receiver = exact.substring(0, exact.lastIndexOf('.'));
-                    if (receiver == null) continue;
-                    var actual = byClass.get(receiver);
+                    if (receiver == null && inst.getReceiverHints().isEmpty()
+                            && (inst.getOpcode() != Opcode.INTERFACE_CALL || inst.isPolymorphicSignature())) continue;
                     String callee = LlvmUtil.extractCalleeName(inst);
-                    if (actual == null || callee == null) continue;
+                    if (callee == null) continue;
                     int dot = callee.lastIndexOf('.');
                     if (dot < 1) continue;
                     String owner = callee.substring(0, dot), sig = callee.substring(dot + 1);
-                    if (inst.getOpcode() == Opcode.INTERFACE_CALL) {
-                        for (var table : actual.itables()) {
-                            if (!table.iface().equals(owner)) continue;
-                            Integer slot = table.layout().slotBySignature.get(sig);
-                            if (slot != null) guardedTargets.put(inst, table.fns()[slot]);
-                            break;
+                    if (receiver == null) {
+                        List<String> receivers = inst.getReceiverHints();
+                        if (receivers.isEmpty()) receivers = implementers.computeIfAbsent(owner,
+                                o -> fewImplementers(o, byClass.keySet(), lambdaInterfaces));
+                        List<PolymorphicTarget> targets = new ArrayList<>();
+                        for (String candidate : receivers) {
+                            var table = byClass.get(candidate);
+                            ResolvedFn fn = table == null ? null : resolveReceiverSlot(inst, owner, sig, table);
+                            if (fn != null) targets.add(new PolymorphicTarget(candidate, fn));
                         }
-                    } else if (inst.getOpcode() == Opcode.VIRTUAL_CALL) {
-                        VtableLayout declared = classLayouts.get(owner);
-                        Integer slot = declared == null ? null : declared.slotBySignature.get(sig);
-                        if (slot != null && slot.equals(actual.layout().slotBySignature.get(sig)))
-                            guardedTargets.put(inst, actual.vtable()[slot]);
+                        if (!targets.isEmpty()) {
+                            polymorphicTargets.put(inst, targets);
+                            continue;
+                        }
+                        if (inst.getOpcode() != Opcode.INTERFACE_CALL) continue;
                     }
+                    // A prediction only selects a guard. The original interface lookup handles misses.
+                    if (receiver == null) {
+                        receiver = switch (owner) {
+                            case "java/util/List", "java/util/Collection", "java/lang/Iterable" -> "java/util/ArrayList";
+                            case "java/util/Iterator" -> "java/util/ArrayList$Itr";
+                            case "java/util/Map" -> "java/util/HashMap";
+                            case "java/util/Set" -> "java/util/HashSet";
+                            case "java/util/concurrent/ConcurrentMap" -> "java/util/concurrent/ConcurrentHashMap";
+                            case "java/lang/CharSequence" -> "java/lang/String";
+                            default -> null;
+                        };
+                        if (receiver == null || !byClass.containsKey(receiver)) continue;
+                        inst.setReceiverHint(receiver);
+                    }
+                    var actual = byClass.get(receiver);
+                    if (actual == null) continue;
+                    ResolvedFn fn = resolveReceiverSlot(inst, owner, sig, actual);
+                    if (fn != null) guardedTargets.put(inst, fn);
                 }
             }
         }
@@ -1626,7 +1822,7 @@ public class LlvmGlobalEmitter {
             String ifaceNameRef = ensureStringConstantPtr(sb, iface);
             sb.append(vtableName)
                 .append(" = global %JNativeVTable { i8** null, %JNativeIfaceMap* null, i8* ")
-                .append(ifaceNameRef).append(", i8* null }, align 16\n");
+                .append(ifaceNameRef).append(", i8* null, i64 0, i8*** null }, align 16\n");
         }
 
         List<ClassNode> concreteClasses = new ArrayList<>();
@@ -1644,6 +1840,7 @@ public class LlvmGlobalEmitter {
         for (ClassVtableResolution r : resolutions) {
             for (Function nf : r.itableNatives()) module.addFunction(nf);
         }
+        assignInterfaceColumns(resolutions);
 
         for (int ci = 0; ci < concreteClasses.size(); ci++) {
             ClassNode cls = concreteClasses.get(ci);
@@ -1747,12 +1944,17 @@ public class LlvmGlobalEmitter {
 
             String vtableName = "@vtable_" + LlvmTypeMapper.sanitizeIdentifier(className);
             String classNameRef = ensureStringConstantPtr(sb, className);
+            String columns = emitInterfaceColumns(sb, className, sortedIfaces,
+                    sortedIfaces.stream().map(itableNames::get).toList(),
+                    sortedIfaces.stream().map(itableLens::get).toList());
             sb.append(vtableName).append(" = global %JNativeVTable {\n")
                 .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                 .append(methodsName).append(" to i8**),\n")
                 .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                 .append("  i8* ").append(classNameRef).append(",\n")
-                .append("  i8* null\n")
+                .append("  i8* null,\n")
+                .append("  i64 ").append(-typeIds().getOrDefault(className, 0)).append(",\n")
+                .append("  i8*** ").append(columns).append("\n")
                 .append("}, align 16\n");
 
             vtableNames.put(className, vtableName);
@@ -2183,12 +2385,15 @@ public class LlvmGlobalEmitter {
 
             String vtableName = vtableNames.get(lambdaClassName);
             String lambdaNameRef = ensureStringConstantPtr(sb, lambdaClassName);
+            String columns = emitInterfaceColumns(sb, lambdaClassName, ifaceNames, itableNames, itableLens);
             sb.append(vtableName).append(" = global %JNativeVTable {\n")
                     .append("  i8** bitcast ([").append(methodLen).append(" x i8*]* ")
                     .append(methodsName).append(" to i8**),\n")
                     .append("  %JNativeIfaceMap* ").append(ifacemapName).append(",\n")
                     .append("  i8* ").append(lambdaNameRef).append(",\n")
-                    .append("  i8* null\n")
+                    .append("  i8* null,\n")
+                    .append("  i64 ").append(-typeIds().getOrDefault(lambdaClassName, 0)).append(",\n")
+                    .append("  i8*** ").append(columns).append("\n")
                     .append("}, align 16\n");
 
             vtableLengths.put(lambdaClassName, methodLen);
@@ -3291,6 +3496,7 @@ public class LlvmGlobalEmitter {
         allClasses.sort(Comparator.comparing(ClassNode::getName));
 
         Map<String, Set<String>> instancesOf = new HashMap<>();
+        Set<String> abstractVtables = new HashSet<>();
 
         // First pass: for every non-external class C (interfaces included), add C's
         // own vtable to instancesOf[S] for every S in C's supertype closure. This
@@ -3301,6 +3507,7 @@ public class LlvmGlobalEmitter {
             if (cls.isExternal()) continue;
             if (vtableNames.get(cls.getName()) == null) continue;
             typedClasses.add(cls);
+            if ((cls.getAccess() & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0) abstractVtables.add(vtableNames.get(cls.getName()));
         }
         List<Set<String>> supertypeSets = LlvmUtil.parallelMapOrdered(typedClasses, scheduler, cls -> {
             Set<String> supertypes = new LinkedHashSet<>();
@@ -3361,6 +3568,11 @@ public class LlvmGlobalEmitter {
         // Previously the generator put the alphabetically-first subtype vtable
         // there, which caused find_class_by_vtable() to mis-identify an object
         // of class MemberName as an instance of the interface java.lang.reflect.Member.
+        Map<String, Integer> idOfVtable = new HashMap<>();
+        typeIds().forEach((name, id) -> {
+            String vtable = vtableNames.get(name);
+            if (vtable != null) idOfVtable.put(vtable, id);
+        });
         for (ClassNode cls : allClasses) {
             if (cls.isExternal()) continue;
             if (cls.getName().startsWith("[")) continue;
@@ -3378,6 +3590,9 @@ public class LlvmGlobalEmitter {
                 sorted.remove(ownVtable);
                 sorted.addFirst(ownVtable);
             }
+
+            List<String> exact = sorted.stream().filter(v -> !abstractVtables.contains(v)).toList();
+            if (!ARRAY_SUPERTYPES.contains(className)) sb.append(buildTypeTest(className, exact, idOfVtable));
 
             sb.append(typeInfoName).append(" = constant [")
                 .append(sorted.size() + 1).append(" x i8*] [");
@@ -5478,7 +5693,7 @@ public class LlvmGlobalEmitter {
         }
         sb.append("  call void @").append(origFuncName)
             .append("(").append(argsCsv).append(")\n");
-        if (counted) sb.append("  call void @__jnative_rc_return_born(i8** %root, i8* %obj)\n");
+        if (counted) sb.append("  call void @__jnative_rc_return_born(i8** %root, i32 1, i8* %obj)\n");
         sb.append("  ret i8* %obj\n");
         sb.append("}\n\n");
         return sb.toString();

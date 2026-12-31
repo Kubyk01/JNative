@@ -8,6 +8,8 @@ import java.util.List;
 
 @Getter
 public class Instruction {
+    public static final int MAX_RECEIVER_HINTS = 3;
+
     @Setter
     private Opcode opcode;
     private final List<Value> operands = new ArrayList<>();
@@ -24,6 +26,8 @@ public class Instruction {
     // Speculative only. Generated code must check the actual dispatch target.
     @Setter
     private String receiverHint;
+    @Setter
+    private List<String> receiverHints = List.of();
     // Proven from SSA allocation origins before alias and escape analysis.
     @Setter
     private String exactCallee;
@@ -41,6 +45,8 @@ public class Instruction {
     private boolean rcWeak;
     @Setter
     private boolean rcManagedArray;
+    @Setter
+    private boolean rcAnchor;
     @Setter
     private boolean containerOwnedArray;
     @Setter

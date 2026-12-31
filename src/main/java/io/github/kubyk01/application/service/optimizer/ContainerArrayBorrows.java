@@ -79,8 +79,6 @@ final class ContainerArrayBorrows {
     private final Map<String, String> retireOnly = new HashMap<>();
     private final Set<String> heldParams = new HashSet<>();
     private final Map<String, Borrow> paramBorrows = new HashMap<>();
-    private final Map<Instruction, Value> enters = new IdentityHashMap<>();
-    private final Set<Function> exitFunctions = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Instruction, Value> deaths = new IdentityHashMap<>();
     private final Map<Instruction, BitSet> deathWrites = new IdentityHashMap<>();
     private final Map<String, String> transferFailures = new HashMap<>();
@@ -142,14 +140,6 @@ final class ContainerArrayBorrows {
 
     boolean immediate(String key) {
         return !retireOnly.containsKey(key);
-    }
-
-    Value enterOwner(Instruction origin) {
-        return enters.get(origin);
-    }
-
-    boolean needsExit(Function f) {
-        return exitFunctions.contains(f);
     }
 
     Map<String, List<String>> ownedArrayFields() {
@@ -216,13 +206,8 @@ final class ContainerArrayBorrows {
         boolean[] rootHeld = heldRoots();
         for (int r = 0; r < roots.size(); r++) {
             Borrow b = roots.get(r);
-            if (rootHeld[r]) {
-                if (b.owner() == null) {
-                    retireOnly.putIfAbsent(b.key(), "borrowed array returned by a static call in " + b.fn().getName());
-                    continue;
-                }
-                enters.put(b.origin(), b.owner());
-                exitFunctions.add(b.fn());
+            if (rootHeld[r] && b.owner() == null) {
+                retireOnly.putIfAbsent(b.key(), "borrowed array returned by a static call in " + b.fn().getName());
             }
         }
         for (String key : puts.keySet()) {
@@ -247,7 +232,7 @@ final class ContainerArrayBorrows {
             System.out.println("ContainerArrayBorrows: " + key + " -> " + mode);
         }
         System.out.println("ContainerArrayBorrows: " + freed + " of " + puts.size() + " array field(s) free old arrays on overwrite, "
-            + enters.size() + " borrow scope(s) in " + exitFunctions.size() + " function(s), scan "
+            + "scan "
             + (scanned - started) / 1_000_000 + " ms, escape " + (heldStart - escapeStart) / 1_000_000 + " ms, params "
             + (rootsStart - heldStart) / 1_000_000 + " ms, total " + (System.nanoTime() - started) / 1_000_000 + " ms");
         int shown = 0;

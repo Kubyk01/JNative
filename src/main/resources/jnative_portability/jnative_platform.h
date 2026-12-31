@@ -10,6 +10,7 @@
 
 void* __jnative_block_begin(void);
 void  __jnative_block_end(void* token);
+void  __jnative_wait_prepare(void);
 #define JN_BLOCKING(expr) __extension__ ({ void* jn_bt__ = __jnative_block_begin(); __typeof__(expr) jn_br__ = (expr); __jnative_block_end(jn_bt__); jn_br__; })
 
 #ifdef _WIN32
@@ -334,10 +335,7 @@ static inline long jn_readlink(const char* path, char* buf, size_t len) {
     return (long)readlink(path, buf, len);
 }
 
-static inline int jn_cpu_count(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-}
+int jn_cpu_count(void);
 
 static inline void jn_recmutex_init(jn_mutex_t* m) {
     pthread_mutexattr_t attr;

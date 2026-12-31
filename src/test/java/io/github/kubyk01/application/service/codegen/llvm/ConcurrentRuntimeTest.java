@@ -4,6 +4,11 @@ import io.github.kubyk01.application.service.analyzer.dependencyresolver.Depende
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.ir.Function;
+import io.github.kubyk01.domain.ir.BasicBlock;
+import io.github.kubyk01.domain.ir.Instruction;
+import io.github.kubyk01.domain.ir.Opcode;
+import io.github.kubyk01.domain.ir.ReturnTerminator;
+import io.github.kubyk01.domain.ir.Temporary;
 import io.github.kubyk01.domain.ir.Parameter;
 import io.github.kubyk01.domain.ir.Type;
 import org.junit.jupiter.api.Test;
@@ -17,6 +22,33 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConcurrentRuntimeTest {
+    @Test
+    void forwardOnlyCastsOfCallerRootedArguments() {
+        var type = Type.reference("java/lang/Object");
+        var f = new Function("bridge", type);
+        var arg = new Parameter(type, 0);
+        f.addParameter(arg);
+        var block = new BasicBlock("entry");
+        f.addBlock(block);
+        f.setEntryBlock(block);
+        var cast = new Instruction(Opcode.CHECKCAST);
+        cast.addOperand(arg);
+        cast.setResult(new Temporary(type));
+        block.addInstruction(cast);
+        var call = new Instruction(Opcode.VIRTUAL_CALL);
+        call.addOperand(cast.getResult());
+        call.setResult(new Temporary(type));
+        call.setRcHold(0);
+        f.setRcHolds(1);
+        block.addInstruction(call);
+        block.addInstruction(new Instruction(Opcode.NOP));
+        block.setTerminator(new ReturnTerminator(call.getResult()));
+        assertTrue(LlvmFunctionEmitter.canForwardReturn(f));
+        cast.setRcHold(1);
+        f.setRcHolds(2);
+        assertFalse(LlvmFunctionEmitter.canForwardReturn(f));
+    }
+
     // Recent JDKs use SharedSecrets instead of Striped64.THREAD_PROBE.
     @SuppressWarnings("removal")
     private static class ProbeHolder {

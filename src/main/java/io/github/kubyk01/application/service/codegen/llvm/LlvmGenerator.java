@@ -9,6 +9,7 @@ import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldReference;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
+import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.Constant;
 import io.github.kubyk01.domain.ir.Function;
@@ -265,6 +266,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     for (int i = group.start(); i < group.end(); i++) {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
+                        emitter.setUnwinding(!targetPlatform.isWindows());
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -1076,6 +1078,24 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         "__jnative_fn_java_lang_Double_doubleToRawLongBits__D_J",
         "__jnative_fn_java_lang_Double_longBitsToDouble__J_D");
 
+    // Natives that only touch memory, their return root or immortal class metadata. They keep the
+    // safepoint of a native call, so spin loops still acknowledge, but need no frame.
+    private static final java.util.regex.Pattern FRAMELESS_NATIVES = java.util.regex.Pattern.compile(
+        "__jnative_fn_(?:jdk_internal_misc_Unsafe_(?:"
+            + "(?:get|put|compareAndSet|compareAndExchange|weakCompareAndSet|getAndSet|getAndAdd)"
+            + "(?:Int|Long|Byte|Short|Char|Float|Double|Boolean|Reference)(?:Volatile|Acquire|Release|Opaque|Plain)?"
+            + "|putOrdered(?:Int|Long))__.*"
+            + "|java_lang_Thread_currentThread___Ljava_lang_Thread_"
+            + "|java_lang_ref_Reference_get0___Ljava_lang_Object_"
+            + "|java_lang_ref_Reference_refersTo0__Ljava_lang_Object__Z"
+            + "|java_lang_Class_(?:isInterface|isArray|isPrimitive|isHidden)___Z"
+            + "|java_lang_Class_getSuperclass___Ljava_lang_Class_"
+            + "|java_lang_Class_isInstance__Ljava_lang_Object__Z"
+            + "|java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z"
+            + "|java_lang_Object_getClass___Ljava_lang_Class_"
+            + "|java_lang_Object_hashCode___I"
+            + "|java_lang_System_identityHashCode__Ljava_lang_Object__I)");
+
     private static String[] wrapNativeCalls(String body, String externs) {
         Map<String, String[]> sigs = new HashMap<>();
         for (String line : externs.split("\n")) {
@@ -1138,12 +1158,13 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             String wrapped = NATIVE_WRAP_PREFIX + name.substring(NATIVE_PREFIX.length());
             wrappers.append("define linkonce_odr hidden ").append(ret).append(" @").append(wrapped)
                 .append("(").append(formals).append(") {\n");
-            wrappers.append("  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
+            boolean light = FRAMELESS_NATIVES.matcher(name).matches();
+            wrappers.append(light ? "  call void @__jnative_rc_poll()\n" : "  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
             boolean isVoid = "void".equals(ret);
             wrappers.append("  ").append(isVoid ? "" : "%jn_r = ").append("call ").append(ret).append(" @").append(name)
                 .append("(").append(actuals).append(")\n");
             String retRef = "null";
-            if (!isVoid && ret.endsWith("*")) {
+            if (!light && !isVoid && ret.endsWith("*")) {
                 if ("i8*".equals(ret)) {
                     retRef = "%jn_r";
                 } else {
@@ -1151,7 +1172,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     retRef = "%jn_rp";
                 }
             }
-            wrappers.append("  call void @__jnative_rc_native_exit(i32 %jn_nf, i8* ").append(retRef).append(")\n");
+            if (!light) wrappers.append("  call void @__jnative_rc_native_exit(i32 %jn_nf, i8* ").append(retRef).append(")\n");
             wrappers.append(isVoid ? "  ret void\n" : "  ret " + ret + " %jn_r\n").append("}\n");
         }
         return new String[]{out.toString(), wrappers.toString()};
@@ -1566,6 +1587,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (epollWait) sb.append("  %blocked = call i8* @__jnative_block_begin()\n");
             sb.append("  %r = call ").append(nativeRet).append(" %fn(").append(args).append(")\n");
             if (epollWait) sb.append("  call void @__jnative_block_end(i8* %blocked)\n");
+            if ("i8*".equals(ret)) sb.append("  call void @__jnative_rc_temp_dead(i8* %r)\n");
             if (boolRet) {
                 sb.append("  %b = icmp ne i8 %r, 0\n");
                 sb.append("  ret i1 %b\n");
@@ -2476,6 +2498,10 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Instruction newInst = builder.addInstruction(
             Opcode.NEW,
             new Constant(Type.reference(implOwner), implOwner));
+        // Reference counting was planned before this function existed.
+        newInst.setRcHold(0);
+        RefCountPlan plan = module.getRefCountPlan();
+        newInst.setRcCyclic(plan != null && plan.getCyclicClasses().contains(implOwner));
         Value obj = newInst.getResult();
 
         // Invoke <init> on the freshly allocated object. Operand layout

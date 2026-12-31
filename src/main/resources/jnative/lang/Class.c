@@ -110,6 +110,9 @@ static struct ReflectionClass* find_registered_class_dotted(const char* name) {
     return find_registered_class(buf);
 }
 
+extern int __jnative_type_pair(void* from, void* to);
+extern int __jnative_type_pair_set(void* from, void* to, int result);
+
 static int class_implements_interface(struct ReflectionClass* cls,
                                       struct ReflectionClass* target) {
     if (!cls || !target) return 0;
@@ -125,19 +128,29 @@ static int class_implements_interface(struct ReflectionClass* cls,
 static void** lookup_type_info(struct ReflectionClass* cls) {
     if (!cls || !cls->cname) return NULL;
     // Class mirrors and the generated type tables live for the process lifetime.
-    static __thread struct ReflectionClass* keys[256];
-    static __thread void** values[256];
-    uintptr_t key = (uintptr_t)cls;
-    size_t i = ((key >> 4) ^ (key >> 12)) & 255;
-    if (keys[i] == cls) return values[i];
+    enum { SLOTS = 16384, PROBES = 16 };
+    static struct { struct ReflectionClass* key; void** value; } table[SLOTS];
+    static void* absent[1];
+    size_t start = (size_t)((((uintptr_t)cls >> 4) * 0x9E3779B97F4A7C15ull) >> 50);
+    for (size_t p = 0, i = start; p < PROBES; p++, i = (i + 1) & (SLOTS - 1)) {
+        struct ReflectionClass* key = __atomic_load_n(&table[i].key, __ATOMIC_ACQUIRE);
+        if (key == NULL) break;
+        if (key != cls) continue;
+        void** value = __atomic_load_n(&table[i].value, __ATOMIC_ACQUIRE);
+        if (value == NULL) break;
+        return value == absent ? NULL : value;
+    }
     char symbol[512];
     jnative_type_info_name(cls->cname, symbol, sizeof(symbol));
     void* handle = jn_dlsym_default;
     if (!handle) return NULL;
     void** type_info = (void**)jn_dlsym_default(symbol);
-    if (type_info != NULL) {
-        values[i] = type_info;
-        keys[i] = cls;
+    for (size_t p = 0, i = start; p < PROBES; p++, i = (i + 1) & (SLOTS - 1)) {
+        struct ReflectionClass* key = NULL;
+        if (!__atomic_compare_exchange_n(&table[i].key, &key, cls, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+            && key != cls) continue;
+        __atomic_store_n(&table[i].value, type_info != NULL ? type_info : absent, __ATOMIC_RELEASE);
+        break;
     }
     return type_info;
 }
@@ -588,10 +601,7 @@ static int class_descriptor(const struct ReflectionClass* cls, char* buf, size_t
     return snprintf(buf, cap, "L%s;", name) < (int)cap;
 }
 
-int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls) {
-    if (this_cls == NULL || other_cls == NULL) return 0;
-    if (this_cls == other_cls) return 1;
-
+static int class_assignable_test(void* this_cls, void* other_cls) {
     struct ReflectionClass* target = (struct ReflectionClass*)this_cls;
     struct ReflectionClass* cur    = (struct ReflectionClass*)other_cls;
 
@@ -607,6 +617,18 @@ int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* thi
         cur = cur->superclass;
     }
     return 0;
+}
+
+static __attribute__((noinline)) int class_assignable(void* this_cls, void* other_cls) {
+    return __jnative_type_pair_set(other_cls, this_cls, class_assignable_test(this_cls, other_cls));
+}
+
+int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls) {
+    if (this_cls == NULL || other_cls == NULL) return 0;
+    if (this_cls == other_cls) return 1;
+    int known = __jnative_type_pair(other_cls, this_cls);
+    if (known >= 0) return known;
+    return class_assignable(this_cls, other_cls);
 }
 
 static int array_descriptor_assignable(const char* src, const char* dst) {
@@ -762,10 +784,7 @@ int __jnative_fn_java_lang_Class_isHidden___Z(void* this_cls) {
     return 0;
 }
 
-int __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj) {
-    if (this_cls == NULL || obj == NULL) return 0;
-    struct ReflectionClass* cls = (struct ReflectionClass*)this_cls;
-    void* header = jn_obj_class(obj);
+static int class_instance_test(struct ReflectionClass* cls, void* header, void* obj) {
     if (header != NULL && __jnative_is_class_mirror(header)) {
         const char* src = ((struct ReflectionClass*)header)->cname;
         char dst[1024];
@@ -776,6 +795,19 @@ int __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls
     void** type_info = lookup_type_info(cls);
     if (!type_info) return 0;
     return __jnative_instanceof(obj, type_info);
+}
+
+static __attribute__((noinline)) int class_is_instance(void* this_cls, void* header, void* obj) {
+    return __jnative_type_pair_set(header, this_cls,
+        class_instance_test((struct ReflectionClass*)this_cls, header, obj));
+}
+
+int __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj) {
+    if (this_cls == NULL || obj == NULL) return 0;
+    void* header = jn_obj_class(obj);
+    int known = __jnative_type_pair(header, this_cls);
+    if (known >= 0) return known;
+    return class_is_instance(this_cls, header, obj);
 }
 
 void* __jnative_fn_java_lang_Class_getPrimitiveClass__Ljava_lang_String__Ljava_lang_Class_(

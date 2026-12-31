@@ -157,11 +157,7 @@ static inline void barray_check(void* arr, int32_t index, int32_t elem_size) {
 }
 
 static inline int32_t cas_ref(void* obj, void* slot, void* expected, void* newValue) {
-    if (newValue != obj) __jnative_rc_inc(newValue);
-    int32_t swapped = jn_ref_cas(slot, expected, newValue) ? 1 : 0;
-    void* gone = swapped ? expected : newValue;
-    if (gone != obj) __jnative_rc_dec(gone);
-    return swapped;
+    return __jnative_rc_cas_in_ref(slot, expected, newValue, obj);
 }
 
 static inline int32_t cas_static_ref(void** slot, void* expected, void* newValue) {
@@ -174,9 +170,7 @@ static inline int32_t cas_static_ref(void** slot, void* expected, void* newValue
 }
 
 static inline void store_ref(void* obj, void* slot, void* newValue) {
-    if (newValue != obj) __jnative_rc_inc(newValue);
-    void* old = jn_ref_xchg(slot, newValue);
-    if (old != obj) __jnative_rc_dec(old);
+    __jnative_rc_store_ref(slot, newValue, obj);
 }
 
 static inline int32_t cas_int(int32_t* slot, int32_t expected, int32_t newValue) {
@@ -193,21 +187,7 @@ static inline int32_t cas_bool(uint8_t* slot, int32_t expected, int32_t newValue
 }
 
 static inline void* cax_ref(void* obj, void* slot, void* expected, void* newValue) {
-    void** hold = __jnative_rc_ret_slot();
-    if (newValue != obj) __jnative_rc_inc(newValue);
-    void* witness;
-    int swapped;
-    for (;;) {
-        jn_ref_t w = jn_encode(expected);
-        swapped = __atomic_compare_exchange_n((jn_ref_t*)slot, &w, jn_encode(newValue), 0,
-                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        witness = swapped ? expected : jn_decode(w);
-        __jnative_rc_hold(hold, witness);
-        if (swapped || witness == NULL || jn_ref_get_acq(slot) == witness) break;
-    }
-    void* gone = swapped ? expected : newValue;
-    if (gone != obj) __jnative_rc_dec(gone);
-    return witness;
+    return __jnative_rc_cae_in_ref(slot, expected, newValue, __jnative_rc_ret_slot(), obj);
 }
 
 static inline int32_t cax_int(int32_t* slot, int32_t expected, int32_t newValue) {
@@ -1441,11 +1421,8 @@ void* __jnative_fn_java_lang_invoke_VarHandle_getAndSet__Ljava_util_stream_ForEa
     if (obj == NULL) {
         __jnative_throw_null_pointer_exception();
     }
-    if (newValue != obj) __jnative_rc_inc(newValue);
-    void* old = jn_ref_xchg((char*)obj + JN_OFF(ForEachOrderedTask_leftPredecessor), newValue);
-    __jnative_rc_hold(__jnative_rc_ret_slot(), old);
-    if (old != obj) __jnative_rc_dec(old);
-    return old;
+    return __jnative_rc_swap_in_ref((char*)obj + JN_OFF(ForEachOrderedTask_leftPredecessor), newValue,
+                                    __jnative_rc_ret_slot(), obj);
 }
 
 /* ===========================================================================

@@ -595,19 +595,22 @@ public class DestructorInserter {
         return out;
     }
 
+    private boolean ownerMustOutlive(Instruction inst) {
+        return switch (inst.getOpcode()) {
+            case GET_FIELD -> containerBorrows.instrumentedKey(inst) != null || refCounts.ownedObjectField(inst) != null;
+            case CALL, VIRTUAL_CALL, INTERFACE_CALL, STATIC_CALL, SPECIAL_CALL ->
+                inst.getResult() != null && inst.getResult().getType() != null && inst.getResult().getType().isArray();
+            default -> false;
+        };
+    }
+
     private void instrumentContainerArrays() {
         LlvmUtil.parallelMapOrdered(instrumentableFunctions(), scheduler, f -> {
-            boolean exits = containerBorrows.needsExit(f);
             for (BasicBlock block : f.getBlocks()) {
                 List<Instruction> insts = block.getInstructions();
                 for (int i = 0; i < insts.size(); i++) {
                     Instruction inst = insts.get(i);
-                    Value owner = containerBorrows.enterOwner(inst);
-                    if (owner != null) {
-                        insts.add(i + 1, runtimeCall(block, "__jnative_borrow_enter", owner));
-                        i++;
-                        continue;
-                    }
+                    if (ownerMustOutlive(inst)) inst.setRcAnchor(true);
                     if (inst.getOpcode() != Opcode.PUT_FIELD || inst.getOperands().size() < 3 || deathStores.contains(inst)) continue;
                     String key = containerBorrows.instrumentedKey(inst);
                     if (key == null || firstConstructorStore(f, block, i, key)) continue;
@@ -631,10 +634,6 @@ public class DestructorInserter {
                     Constant mode = new Constant(Type.INT, containerBorrows.immediate(key) ? 1 : 0);
                     insts.add(i + 1, runtimeCall(block, "__jnative_replace_array", base, oldValue, rhs, mode));
                     i++;
-                }
-                Terminator term = block.getTerminator();
-                if (exits && (term instanceof ReturnTerminator || term instanceof ThrowTerminator)) {
-                    insts.add(runtimeCall(block, "__jnative_borrow_exit"));
                 }
             }
             return null;

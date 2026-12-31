@@ -114,6 +114,47 @@ public class ReachabilityAnalysis {
      */
     private final Set<String> enumMethodsProcessed = new HashSet<>();
 
+    private final Map<String, Set<String>> pendingNamedSubclasses = new HashMap<>();
+    private final Set<String> materialisedNamedSubclasses = new HashSet<>();
+
+    public synchronized void addNamedSubclass(String className, List<String> superclasses) {
+        for (String sup : superclasses) {
+            pendingNamedSubclasses.computeIfAbsent(sup, k -> new LinkedHashSet<>()).add(className);
+        }
+    }
+
+    private boolean materialiseNamedSubclassesOfReachable() {
+        Set<String> dispatchOwners = new HashSet<>();
+        for (String site : virtualDispatchSites) {
+            int dot = site.indexOf('.');
+            if (dot > 0) dispatchOwners.add(site.substring(0, dot));
+        }
+        List<String> ready = new ArrayList<>();
+        synchronized (this) {
+            for (var it = pendingNamedSubclasses.entrySet().iterator(); it.hasNext(); ) {
+                var e = it.next();
+                if (!dispatchOwners.contains(e.getKey())) continue;
+                for (String cls : e.getValue()) {
+                    if (materialisedNamedSubclasses.add(cls)) ready.add(cls);
+                }
+                it.remove();
+            }
+        }
+        for (String cls : ready) {
+            ClassNode cn = resolver.getClassNode(cls);
+            if (cn == null || cn.isExternal() || cn.isInterface()
+                    || (cn.getAccess() & Opcodes.ACC_ABSTRACT) != 0) continue;
+            addInstantiatedClass(cls, true);
+            for (MethodNode mn : cn.getMethods()) {
+                if (!mn.getName().equals("<init>")) continue;
+                MethodReference ref = new MethodReference(cls, "<init>", mn.getDescriptor());
+                reflectInfo.addConstructor(cls, ref);
+                addMethod(ref, true);
+            }
+        }
+        return !ready.isEmpty();
+    }
+
     public void addInstantiatedClass(String className, boolean fromUser) {
         if (className == null || className.isEmpty()) return;
         instantiatedClasses.add(className);
@@ -899,7 +940,7 @@ public class ReachabilityAnalysis {
             // class map and instantiation set. Any concrete override that
             // has become visible since the previous pass is added to the
             // worklist.
-            boolean addedAny = false;
+            boolean addedAny = materialiseNamedSubclassesOfReachable();
             for (String site : virtualDispatchSites) {
                 if (resolveVirtualDispatchSite(site)) {
                     addedAny = true;

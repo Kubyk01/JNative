@@ -2,6 +2,7 @@ package io.github.kubyk01.application.service.analyzer.reachabilityanalysis;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
+import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldReference;
@@ -59,6 +60,9 @@ public class MethodBytecodeVisitor extends ClassVisitor {
         this.reachableFromUser = reachableFromUser;
         this.caller = caller;
     }
+
+    private static final java.util.regex.Pattern CLASS_NAME_LITERAL =
+        java.util.regex.Pattern.compile("(?:[a-z_][a-z0-9_]*\\.)+[A-Z][A-Za-z0-9_$]*");
 
     private static final class ReflectiveMember {
         private final String ownerClass;
@@ -346,6 +350,10 @@ public class MethodBytecodeVisitor extends ClassVisitor {
                 // Always add the method for the owner.
                 MethodReference ownerRef = new MethodReference(owner, mName, mDesc);
                 addMethodWithContext(ownerRef, reachableFromUser);
+                MethodReference byteView = VarHandleTargetResolver.byteArrayViewAccessor(owner, mName, mDesc);
+                if (byteView != null) {
+                    addMethodWithContext(byteView, reachableFromUser);
+                }
 
                 // invokestatic triggers class initialization of the
                 // class that *declares* the target method, not of the
@@ -477,10 +485,8 @@ public class MethodBytecodeVisitor extends ClassVisitor {
 
         @Override
         public void visitLdcInsn(Object value) {
-            if (value instanceof String) {
-                // String literals are tracked by
-                // LlvmGlobalEmitter.generateStringLiterals; nothing to
-                // register in the reachability walk.
+            if (value instanceof String s) {
+                registerClassNameLiterals(s);
             } else if (value instanceof org.objectweb.asm.Type asmType) {
                 int sort = asmType.getSort();
                 if (sort == org.objectweb.asm.Type.OBJECT) {
@@ -541,6 +547,22 @@ public class MethodBytecodeVisitor extends ClassVisitor {
         public AnnotationVisitor visitTypeAnnotation(int typeRef, TypePath typePath, String descriptor, boolean visible) {
             addTypeFromDescriptor(descriptor);
             return super.visitTypeAnnotation(typeRef, typePath, descriptor, visible);
+        }
+
+        private void registerClassNameLiterals(String literal) {
+            for (String part : literal.split("\n")) {
+                if (!CLASS_NAME_LITERAL.matcher(part).matches()) continue;
+                String cls = part.replace('.', '/');
+                if (resolver.systemModuleOfPackage(cls.substring(0, cls.lastIndexOf('/'))) == null) continue;
+                Set<String> supers = new LinkedHashSet<>();
+                Deque<String> work = new ArrayDeque<>(resolver.peekSupertypes(cls));
+                while (!work.isEmpty()) {
+                    String sup = work.poll();
+                    if (sup.equals("java/lang/Object") || !supers.add(sup)) continue;
+                    work.addAll(resolver.peekSupertypes(sup));
+                }
+                if (!supers.isEmpty()) analysis.addNamedSubclass(cls, new ArrayList<>(supers));
+            }
         }
 
         private boolean isReflectiveCall(String owner, String name, String desc) {
@@ -1345,8 +1367,7 @@ public class MethodBytecodeVisitor extends ClassVisitor {
 
             if ("<init>".equals(methodName)) {
                 List<? extends MethodNode> jnLoop8 = cn.getMethods();
-                for (int jnIdx8 = 0; jnIdx8 < jnLoop8.size(); jnIdx8++) {
-                    MethodNode mn = jnLoop8.get(jnIdx8);
+                for (MethodNode mn : jnLoop8) {
                     if (!mn.getName().equals("<init>")) continue;
                     MethodReference ref = new MethodReference(
                         targetClass, mn.getName(), mn.getDescriptor());
@@ -1888,24 +1909,20 @@ public class MethodBytecodeVisitor extends ClassVisitor {
         void visitLdcInsn(Object value) {
             // Keep as instanceof chain: javac emits an invokedynamic type switch
             // for pattern switches, which JNative cannot translate yet.
-            if (value instanceof Integer) {
-                push(TypedValue.fromConstant(INT, value));
-            } else if (value instanceof Long) {
-                push(TypedValue.fromConstant(LONG, value));
-            } else if (value instanceof Float) {
-                push(TypedValue.fromConstant(FLOAT, value));
-            } else if (value instanceof Double) {
-                push(TypedValue.fromConstant(DOUBLE, value));
-            } else if (value instanceof String) {
-                push(TypedValue.fromConstant(reference("java/lang/String"), value));
-            } else if (value instanceof org.objectweb.asm.Type asmType) {
-                if (asmType.getSort() == org.objectweb.asm.Type.OBJECT) {
-                    push(TypedValue.fromConstant(reference(asmType.getInternalName()), asmType.getInternalName()));
-                } else {
-                    push(TypedValue.fromConstant(fromDescriptor(asmType.getDescriptor()), asmType.getDescriptor()));
+            switch (value) {
+                case Integer i -> push(TypedValue.fromConstant(INT, value));
+                case Long l -> push(TypedValue.fromConstant(LONG, value));
+                case Float v -> push(TypedValue.fromConstant(FLOAT, value));
+                case Double v -> push(TypedValue.fromConstant(DOUBLE, value));
+                case String s -> push(TypedValue.fromConstant(reference("java/lang/String"), value));
+                case org.objectweb.asm.Type asmType -> {
+                    if (asmType.getSort() == org.objectweb.asm.Type.OBJECT) {
+                        push(TypedValue.fromConstant(reference(asmType.getInternalName()), asmType.getInternalName()));
+                    } else {
+                        push(TypedValue.fromConstant(fromDescriptor(asmType.getDescriptor()), asmType.getDescriptor()));
+                    }
                 }
-            } else {
-                push(TypedValue.UNKNOWN);
+                case null, default -> push(TypedValue.UNKNOWN);
             }
         }
 

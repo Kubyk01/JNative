@@ -1713,19 +1713,21 @@ final class RefCountPlanner {
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() != null) functions.add(f);
         }
+        // Resolve weak loads before inferring which parameter owns a returned value.
+        List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         Map<String, List<Function>> waiting = new HashMap<>();
         ArrayDeque<Function> pending = new ArrayDeque<>(functions);
         while (!pending.isEmpty()) {
             Function f = pending.removeFirst();
-            if (f.getBlocks().size() != 1 || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)
-                    || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())) continue;
-            int parameter = returnedParameter(f, ret.getValue(), waiting);
+            if (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty()) continue;
+            int parameter = f.getBlocks().size() == 1
+                    && f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret
+                    ? returnedParameter(f, ret.getValue(), waiting) : commonReturnedParameter(f);
             if (parameter < 0) continue;
             returnedParameters.put(f.getName(), parameter);
             List<Function> callers = waiting.remove(f.getName());
             if (callers != null) pending.addAll(callers);
         }
-        List<int[]> stores = LlvmUtil.parallelMapOrdered(functions, scheduler, this::markFunctionStoreFlags);
         collectStaticRoots(functions);
         collectFinalStatics(functions);
         writeSummary = FieldWriteSummary.build(module, resolver, inst -> fieldKey(extractFieldName(inst)), scheduler);
@@ -1820,6 +1822,42 @@ final class RefCountPlanner {
         return new int[]{marked, weak[0]};
     }
 
+    // Fluent methods can branch or throw, but every normal exit must return the same argument.
+    static int commonReturnedParameter(Function f) {
+        Set<Integer> overwritten = new HashSet<>();
+        for (BasicBlock block : f.getBlocks()) {
+            for (Instruction inst : block.getInstructions()) {
+                if (inst.getOpcode() != Opcode.LOAD && inst.getLocalIndex() >= 0)
+                    overwritten.add(inst.getLocalIndex());
+            }
+        }
+        int ordinal = -1;
+        for (BasicBlock block : f.getBlocks()) {
+            if (!(block.getTerminator() instanceof ReturnTerminator ret)) continue;
+            Value value = ret.getValue();
+            if (!isReference(value)) return -1;
+            int slot = -1;
+            if (value instanceof Temporary tmp) {
+                Instruction load = tmp.getDefiningInstruction();
+                if (load == null || load.getResult() != tmp || load.getOpcode() != Opcode.LOAD
+                        || load.isRcWeak() || load.isRcManagedArray() || load.getLocalIndex() < 0
+                        || overwritten.contains(load.getLocalIndex())) return -1;
+                slot = load.getLocalIndex();
+            }
+            int index = -1;
+            for (int i = 0; i < f.getParameters().size(); i++) {
+                Parameter param = f.getParameters().get(i);
+                if (param == value || (slot >= 0 && param.getIndex() == slot && param.getType().equals(value.getType()))) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index < 0 || (ordinal >= 0 && ordinal != index)) return -1;
+            ordinal = index;
+        }
+        return ordinal;
+    }
+
     // Trace backwards through one straight-line method. A LOAD sees the
     // most recent STORE, or the entry parameter if the slot was untouched.
     // Slot numbers and call argument ordinals differ after long/double.
@@ -1850,6 +1888,13 @@ final class RefCountPlanner {
                 returned = argument;
                 continue;
             }
+            // A strong final field is rooted for the lifetime of its owner.
+            // This summary describes lifetime only, never pointer equality.
+            if (inst.getOpcode() == Opcode.GET_FIELD && isBorrowCandidate(inst) && isFinalFieldLoad(inst)) {
+                returned = inst.getOperands().getFirst();
+                if (!isReference(returned)) return -1;
+                continue;
+            }
             if (inst.getOpcode() == Opcode.LOAD) {
                 slot = inst.getLocalIndex();
                 if (slot < 0) return -1;
@@ -1869,7 +1914,7 @@ final class RefCountPlanner {
     }
 
     // Only direct calls may use this summary. A points-to hint cannot prove
-    // that an overriding method returns the same argument.
+    // that an overriding method borrows from the same argument.
     private Value borrowedArgument(Instruction call) {
         boolean stat = call.getOpcode() == Opcode.STATIC_CALL;
         if (returnedParameters.isEmpty() || call.isPolymorphicSignature()
@@ -1932,17 +1977,21 @@ final class RefCountPlanner {
         // Dedicated SSA roots survive to exit if their definition cannot run twice.
         Set<Value> rooted = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Integer> rootedLocals = new HashSet<>();
+        BasicBlock previous = null;
         for (BasicBlock block : f.getBlocks()) {
             boolean singleVisit = noHandlers && !repeating.contains(block);
-            if (singleVisit) {
+            // Dedicated holds dominate the next block only along a unique incoming edge.
+            if (!singleVisit || previous == null || block == f.getEntryBlock()
+                    || block.getPredecessors().size() != 1 || block.getPredecessors().getFirst() != previous) {
                 rooted.clear();
                 rootedLocals.clear();
             }
+            previous = singleVisit ? block : null;
             for (Instruction inst : block.getInstructions()) {
                 Value res = inst.getResult();
                 if (inst.getOpcode() == Opcode.LOAD && arguments.contains(inst.getLocalIndex())
                         && isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
-                    if (singleVisit) rooted.add(res);
+                    rooted.add(res);
                     borrowed.add(inst);
                     continue;
                 }
@@ -1962,13 +2011,14 @@ final class RefCountPlanner {
                     }
                     continue;
                 }
-                if (singleVisit && isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
+                // In a repeating block only caller roots and their exact aliases survive backedges.
+                if (isReference(res) && !inst.isRcWeak() && !inst.isRcManagedArray()) {
                     Value argument = borrowedArgument(inst);
                     if (argument != null && (argument instanceof Parameter || rooted.contains(argument))) {
                         rooted.add(res);
                         continue;
                     }
-                    if (inst.getOpcode() == Opcode.LOAD && rootedLocals.contains(inst.getLocalIndex())) {
+                    if (singleVisit && inst.getOpcode() == Opcode.LOAD && rootedLocals.contains(inst.getLocalIndex())) {
                         rooted.add(res);
                         continue;
                     }
@@ -2459,6 +2509,29 @@ final class RefCountPlanner {
         return goals;
     }
 
+    boolean closedCapture(Value capture) {
+        PointsToSet origins = alias.getPointsTo(capture);
+        if (origins == null || origins.size() != 1 || origins.containsUnknown()) return false;
+        int id = origins.id(origins.cursor());
+        AllocationSite site = AllocationSite.byId(id);
+        if (site == null || !(alias.getAllocationSiteToValue().get(site) instanceof Temporary allocation)) return false;
+        // A singleton estimate alone cannot rule out unmodelled native or reflective writes.
+        while (capture != allocation) {
+            if (!(capture instanceof Temporary tmp)) return false;
+            Instruction cast = tmp.getDefiningInstruction();
+            if (cast == null || cast.getResult() != tmp || cast.getOpcode() != Opcode.CHECKCAST
+                    || cast.getOperands().isEmpty()) return false;
+            capture = cast.getOperands().getFirst();
+        }
+        Instruction def = allocation.getDefiningInstruction();
+        if (def == null || def.getResult() != allocation) return false;
+        if (def.getOpcode() == Opcode.NEW_ARRAY)
+            return zeroLengthArray(id) || acyclicArrays.contains(siteArrayDescriptor(site.getType()));
+        return def.getOpcode() == Opcode.NEW && !def.getOperands().isEmpty()
+                && def.getOperands().getFirst() instanceof Constant owner
+                && owner.getValue() instanceof String name && Boolean.TRUE.equals(acyclicLayouts.get(name));
+    }
+
     private boolean closureNeedsCycleTracking(Instruction inst, PointsToSet sites) {
         // A closure's only outgoing edges are the immutable captures.
         // Even a published closure cannot close a cycle through primitives.
@@ -2470,6 +2543,8 @@ final class RefCountPlanner {
                 if (type.isNull() || (type.isArray() && type.getElementType() != null
                         && type.getElementType().isPrimitive())) continue;
                 if (type.isReference() && acyclicCaptures.contains(type.getClassName())) continue;
+                // An erased capture can still have exclusively closed allocation layouts.
+                if ((type.isReference() || type.isArray()) && closedCapture(capture)) continue;
             }
             if (capture == null || capture.getType() == null || isReference(capture)) {
                 hasReferences = true;
