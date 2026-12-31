@@ -133,7 +133,7 @@ public class ScalarReplacer {
             if (block.getInstructions().stream().noneMatch(i -> i.getOpcode() == Opcode.NEW_ARRAY)) continue;
             for (Instruction alloc : new ArrayList<>(block.getInstructions())) {
                 if (alloc.getOpcode() != Opcode.NEW_ARRAY || alloc.getResult() == null
-                        || alloc.isRcWeak() || alloc.isContainerOwnedArray()
+                        || alloc.isRcWeak()
                         || alloc.getOperands().size() != 2
                         || !(alloc.getOperands().getFirst() instanceof Constant size)
                         || !(size.getValue() instanceof Integer length) || length < 0 || length > 64) continue;
@@ -374,7 +374,7 @@ public class ScalarReplacer {
                 for (Instruction inst : block.getInstructions()) {
                     if ((inst.getRcHold() < 0 && !inst.isStackAllocated()) || inst.getResult() == null) continue;
                     boolean array = inst.getOpcode() == Opcode.NEW_ARRAY && inst.isRcManagedArray()
-                            && !inst.isContainerOwnedArray() && inst.getOperands().size() == 2
+                            && inst.getOperands().size() == 2
                             && inst.getOperands().get(1) instanceof Constant;
                     boolean frameArray = array && "java/lang/Object".equals(
                             ((Constant) inst.getOperands().get(1)).getValue());
@@ -552,7 +552,7 @@ public class ScalarReplacer {
                                           Set<BasicBlock> loops) {
         for (Instruction parent : parents) {
             if (parent.isRcWeak() || parent.getParent() == null || parent.getParent().getFunction() != f
-                    || loops.contains(parent.getParent()) || parent.isContainerOwnedArray()) return false;
+                    || loops.contains(parent.getParent())) return false;
             boolean array = parent.getOpcode() == Opcode.NEW_ARRAY;
             if (array) {
                 if (!parent.isRcManagedArray()) return false;
@@ -603,8 +603,7 @@ public class ScalarReplacer {
                 if (use.getOpcode() == Opcode.STATIC_CALL && use.getOperands().size() == 2
                         && aliases.contains(use.getOperands().get(1))) {
                     String helper = extractCalleeName(use);
-                    if ("__jnative_free_container".equals(helper)
-                            || "__jnative_rc_drop".equals(helper) || "__jnative_rc_temp_dead".equals(helper)) continue;
+                    if ("__jnative_free_container".equals(helper)) continue;
                 }
                 List<Value> args = use.getOperands();
                 if (parents != null && (use.getOpcode() == Opcode.ASTORE || use.getOpcode() == Opcode.PUT_FIELD)

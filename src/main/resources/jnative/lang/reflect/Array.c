@@ -277,8 +277,8 @@ int32_t __jnative_fn_java_lang_reflect_Array_getLength__Ljava_lang_Object__I(
  * ===================================================================== */
 
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
-extern int   __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj);
-extern int   __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
+extern _Bool __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* this_cls, void* obj);
+extern _Bool __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
 
 /* ========================================================================
  *  Helper routines used by Array.set.
@@ -300,7 +300,7 @@ static void array_throw_iae(const char* msg) {
 
 static ReflectionClass* array_class_of(void* array) {
     if (array == NULL) {
-        __jnative_throw_null_pointer_exception();
+        __jnative_throw_exception(__jnative_construct_exception("vtable_java_lang_NullPointerException", NULL));
     }
     ReflectionClass* cls = jnative_array_klass(array);
     if (cls == NULL || !__jnative_is_class_mirror(cls)
@@ -313,11 +313,8 @@ static ReflectionClass* array_class_of(void* array) {
 static void* array_element_address(void* array, int32_t index, int32_t elem_size) {
     int32_t length = jnative_array_length(array);
     if (index < 0 || index >= length) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Index %d out of bounds for length %d",
-                 (int)index, (int)length);
         __jnative_throw_exception(__jnative_construct_exception(
-            "vtable_java_lang_ArrayIndexOutOfBoundsException", msg));
+            "vtable_java_lang_ArrayIndexOutOfBoundsException", NULL));
     }
     return (char*)jnative_array_data(array) + (size_t)index * (size_t)elem_size;
 }
@@ -341,6 +338,19 @@ static int32_t wrapper_value_offset(ReflectionClass* cls) {
         }
     }
     return OBJECT_HEADER_SIZE;
+}
+
+static void read_primitive(char code, const char* p, int64_t* ival, double* dval) {
+    switch (code) {
+        case 'Z': *ival = (*(const uint8_t*)p) != 0; break;
+        case 'B': *ival = *(const int8_t*)p; break;
+        case 'C': *ival = *(const uint16_t*)p; break;
+        case 'S': *ival = *(const int16_t*)p; break;
+        case 'I': *ival = *(const int32_t*)p; break;
+        case 'J': *ival = *(const int64_t*)p; break;
+        case 'F': *dval = *(const float*)p; break;
+        case 'D': *dval = *(const double*)p; break;
+    }
 }
 
 /*
@@ -368,17 +378,7 @@ static char unbox_primitive(void* value, int64_t* ival, double* dval) {
         }
     }
     if (code == 0) return 0;
-    const char* p = (const char*)value + wrapper_value_offset(vcls);
-    switch (code) {
-        case 'Z': *ival = (*(const uint8_t*)p) != 0; break;
-        case 'B': *ival = *(const int8_t*)p; break;
-        case 'C': *ival = *(const uint16_t*)p; break;
-        case 'S': *ival = *(const int16_t*)p; break;
-        case 'I': *ival = *(const int32_t*)p; break;
-        case 'J': *ival = *(const int64_t*)p; break;
-        case 'F': *dval = *(const float*)p; break;
-        case 'D': *dval = *(const double*)p; break;
-    }
+    read_primitive(code, (const char*)value + wrapper_value_offset(vcls), ival, dval);
     return code;
 }
 
@@ -431,6 +431,45 @@ static int reference_store_allowed(const char* array_name, void* value) {
     if (__jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(comp, value)) return 1;
     void* vcls = __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(value);
     return __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(comp, vcls);
+}
+
+/* Stores a primitive value of type `src` as the element type `dst`. */
+static void store_primitive(void* array, int32_t index, char src, char dst, int64_t ival, double dval) {
+    if (!primitive_widens_to(src, dst)) {
+        array_throw_iae("argument type mismatch");
+    }
+    int src_is_fp = (src == 'F' || src == 'D');
+
+    switch (dst) {
+        case 'Z':
+            *(uint8_t*)array_element_address(array, index, 1) = (uint8_t)(ival != 0);
+            break;
+        case 'B':
+            *(int8_t*)array_element_address(array, index, 1) = (int8_t)ival;
+            break;
+        case 'C':
+            *(uint16_t*)array_element_address(array, index, 2) = (uint16_t)ival;
+            break;
+        case 'S':
+            *(int16_t*)array_element_address(array, index, 2) = (int16_t)ival;
+            break;
+        case 'I':
+            *(int32_t*)array_element_address(array, index, 4) = (int32_t)ival;
+            break;
+        case 'J':
+            *(int64_t*)array_element_address(array, index, 8) = ival;
+            break;
+        case 'F':
+            *(float*)array_element_address(array, index, 4) =
+                src_is_fp ? (float)dval : (float)ival;
+            break;
+        case 'D':
+            *(double*)array_element_address(array, index, 8) =
+                src_is_fp ? dval : (double)ival;
+            break;
+        default:
+            array_throw_iae("argument type mismatch");
+    }
 }
 
 /* ========================================================================
@@ -557,39 +596,46 @@ void __jnative_fn_java_lang_reflect_Array_set__Ljava_lang_Object_ILjava_lang_Obj
     int64_t ival = 0;
     double dval = 0.0;
     char src = unbox_primitive(value, &ival, &dval);
-    if (src == 0 || !primitive_widens_to(src, dst)) {
-        array_throw_iae("argument type mismatch");
-    }
-    int src_is_fp = (src == 'F' || src == 'D');
-
-    switch (dst) {
-        case 'Z':
-            *(uint8_t*)array_element_address(array, index, 1) = (uint8_t)(ival != 0);
-            break;
-        case 'B':
-            *(int8_t*)array_element_address(array, index, 1) = (int8_t)ival;
-            break;
-        case 'C':
-            *(uint16_t*)array_element_address(array, index, 2) = (uint16_t)ival;
-            break;
-        case 'S':
-            *(int16_t*)array_element_address(array, index, 2) = (int16_t)ival;
-            break;
-        case 'I':
-            *(int32_t*)array_element_address(array, index, 4) = (int32_t)ival;
-            break;
-        case 'J':
-            *(int64_t*)array_element_address(array, index, 8) = ival;
-            break;
-        case 'F':
-            *(float*)array_element_address(array, index, 4) =
-                src_is_fp ? (float)dval : (float)ival;
-            break;
-        case 'D':
-            *(double*)array_element_address(array, index, 8) =
-                src_is_fp ? dval : (double)ival;
-            break;
-        default:
-            array_throw_iae("argument type mismatch");
-    }
+    store_primitive(array, index, src, dst, ival, dval);
 }
+
+/* ========================================================================
+ *  Array.getInt, setInt and the like: the element type itself or, by a
+ *  widening conversion, a larger one.
+ * ===================================================================== */
+
+static char primitive_element_type(void* array) {
+    char type = array_class_of(array)->cname[1];
+    if (type == 'L' || type == '[') array_throw_iae("Argument is not an array of primitive type");
+    return type;
+}
+
+static void load_primitive(void* array, int32_t index, char wanted, int64_t* ival, double* dval) {
+    char type = primitive_element_type(array);
+    const char* element = array_element_address(array, index, jnative_array_elem_size(array));
+    if (!primitive_widens_to(type, wanted)) array_throw_iae("argument type mismatch");
+    read_primitive(type, element, ival, dval);
+    if (type != 'F' && type != 'D') *dval = wanted == 'F' ? (float)*ival : (double)*ival;
+}
+
+/* Generated code leaves the upper bits of a small argument undefined, so it comes as an int here. */
+#define JN_ARRAY_ACCESS(name, code, ctype, argument, value, source)                                                 \
+    ctype __jnative_fn_java_lang_reflect_Array_get##name##__Ljava_lang_Object_I_##code(void* array, int32_t index) { \
+        int64_t ival = 0;                                                                                           \
+        double dval = 0;                                                                                            \
+        load_primitive(array, index, #code[0], &ival, &dval);                                                       \
+        return (ctype)source;                                                                                       \
+    }                                                                                                               \
+    void __jnative_fn_java_lang_reflect_Array_set##name##__Ljava_lang_Object_I##code##_V(                           \
+            void* array, int32_t index, argument given) {                                                           \
+        store_primitive(array, index, #code[0], primitive_element_type(array), (int64_t)(value), (double)(value));  \
+    }
+
+JN_ARRAY_ACCESS(Boolean, Z, _Bool, int32_t, given & 1, ival)
+JN_ARRAY_ACCESS(Byte, B, int8_t, int32_t, (int8_t)given, ival)
+JN_ARRAY_ACCESS(Char, C, uint16_t, int32_t, (uint16_t)given, ival)
+JN_ARRAY_ACCESS(Short, S, int16_t, int32_t, (int16_t)given, ival)
+JN_ARRAY_ACCESS(Int, I, int32_t, int32_t, given, ival)
+JN_ARRAY_ACCESS(Long, J, int64_t, int64_t, given, ival)
+JN_ARRAY_ACCESS(Float, F, float, float, given, dval)
+JN_ARRAY_ACCESS(Double, D, double, double, given, dval)

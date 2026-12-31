@@ -109,8 +109,8 @@ int jn_once(jn_once_t* o, void (*fn)(void)) {
  *  TLS with destructor (FlsAlloc provides this; TlsAlloc does not)
  * ================================================================== */
 
-int jn_tls_key_create(jn_tls_key_t* k, void (*destructor)(void*)) {
-    DWORD idx = FlsAlloc((PFLS_CALLBACK_FUNCTION)destructor);
+int jn_tls_key_create(jn_tls_key_t* k, void (JN_TLS_DESTRUCTOR *destructor)(void*)) {
+    DWORD idx = FlsAlloc(destructor);
     if (idx == FLS_OUT_OF_INDEXES) return -1;
     *k = idx;
     return 0;
@@ -251,10 +251,48 @@ void jn_dl_info_free(jn_dl_info* info) {
     memset(info, 0, sizeof(*info));
 }
 
+__attribute__((noinline))
+void jn_walk_stack(int (*visit)(void* pc, void* data), void* data) {
+#if defined(_M_X64) || defined(_M_ARM64)
+    /* RtlCaptureStackBackTrace stops at code that was added at run time. */
+    CONTEXT context;
+    RtlCaptureContext(&context);
+    for (int own = 1;; own = 0) {
+#ifdef _M_X64
+        DWORD64 pc = context.Rip;
+#else
+        DWORD64 pc = context.Pc;
+#endif
+        if (pc == 0 || (!own && !visit((void*)(uintptr_t)pc, data))) return;
+        DWORD64 base = 0, frame = 0;
+        void* handler = NULL;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &base, NULL);
+        if (function == NULL) return;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, function, &context, &handler, &frame, NULL);
+    }
+#else
+    /* Everything here keeps frame pointers: the caller's one at 0, the return address at 1. */
+    NT_TIB* stack = (NT_TIB*)NtCurrentTeb();
+    for (void** frame = __builtin_frame_address(0);
+         (uintptr_t)frame % sizeof(void*) == 0 && (void*)(frame + 1) < stack->StackBase && frame[1] != NULL;) {
+        if (!visit(frame[1], data) || frame[0] <= (void*)frame) return;
+        frame = frame[0];
+    }
+#endif
+}
+
+typedef struct { void** buffer; int size, count; } _jn_frames_t;
+
+static int _jn_keep_frame(void* pc, void* data) {
+    _jn_frames_t* frames = data;
+    frames->buffer[frames->count++] = pc;
+    return frames->count < frames->size;
+}
+
 int jn_backtrace(void** buffer, int size) {
-    if (size <= 0) return 0;
-    USHORT n = RtlCaptureStackBackTrace(0, (ULONG)size, buffer, NULL);
-    return (int)n;
+    _jn_frames_t frames = {buffer, size, 0};
+    if (size > 0) jn_walk_stack(_jn_keep_frame, &frames);
+    return frames.count;
 }
 
 /* ==================================================================
@@ -355,6 +393,10 @@ void jn_get_context_regs(void* ucontext, uint64_t* rip, uint64_t* rsp, uint64_t*
     *rip = (uint64_t)ctx->Pc;
     *rsp = (uint64_t)ctx->Sp;
     *rbp = (uint64_t)ctx->Fp;
+#elif defined(_M_IX86)
+    *rip = ctx->Eip;
+    *rsp = ctx->Esp;
+    *rbp = ctx->Ebp;
 #endif
 }
 

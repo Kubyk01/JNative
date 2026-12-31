@@ -23,9 +23,11 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 public final class FieldLoadHoister {
 
@@ -130,7 +132,7 @@ public final class FieldLoadHoister {
             for (BasicBlock s : blocks.get(b).getSuccessors()) {
                 Integer h = index.get(s);
                 if (h == null || !dom[b].get(h)) continue;
-                Set<Integer> body = bodies.computeIfAbsent(h, k -> new HashSet<>(Set.of(k)));
+                Set<Integer> body = bodies.computeIfAbsent(h, k -> new TreeSet<>(Set.of(k)));
                 ArrayDeque<Integer> work = new ArrayDeque<>();
                 if (body.add(b)) work.add(b);
                 while (!work.isEmpty()) {
@@ -153,7 +155,7 @@ public final class FieldLoadHoister {
             if (!single || pre < 0) continue;
             BasicBlock preheader = blocks.get(pre);
             if (preheader.getSuccessors().size() != 1 || preheader.getSuccessors().getFirst() != blocks.get(h)) continue;
-            Set<BasicBlock> loopBlocks = new HashSet<>();
+            Set<BasicBlock> loopBlocks = new LinkedHashSet<>();
             for (int x : body) loopBlocks.add(blocks.get(x));
             out.add(new Loop(blocks.get(h), preheader, loopBlocks));
         }

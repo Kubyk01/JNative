@@ -120,8 +120,7 @@ void* __jnative_fn_java_net_Inet6AddressImpl_lookupAllHostAddr__Ljava_lang_Strin
         } else {
             continue;
         }
-        jn_arr_put(array, i, make_inet_address(bytes, java_family, host));
-        __jnative_ref_acquire(array, jn_arr_get(array, i));
+        __jnative_rc_store_fresh(&jn_arr_slots(array)[i], make_inet_address(bytes, java_family, host), array);
         i++;
     }
 

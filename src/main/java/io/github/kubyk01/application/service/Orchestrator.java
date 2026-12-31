@@ -1,5 +1,7 @@
 package io.github.kubyk01.application.service;
 
+import io.github.kubyk01.application.service.reload.ReloadRefusedException;
+import io.github.kubyk01.application.service.reload.Snapshot;
 import io.github.kubyk01.application.service.analyzer.Analyzer;
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.classanalysis.ClassAnalysis;
@@ -11,6 +13,8 @@ import io.github.kubyk01.application.service.codegen.NativeOverride;
 import io.github.kubyk01.application.service.codegen.NativeOverrideScanner;
 import io.github.kubyk01.application.service.codegen.ResourceEmbedder;
 import io.github.kubyk01.application.service.codegen.llvm.LlvmGenerator;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmGlobalEmitter;
+import io.github.kubyk01.application.service.codegen.llvm.ReceiverProfile;
 import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.cglib.CglibPregenerator;
 import io.github.kubyk01.application.service.compiler.Compiler;
 import io.github.kubyk01.application.service.compiler.RuntimeClasspath;
@@ -43,7 +47,8 @@ import io.github.kubyk01.domain.ir.Value;
 import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.port.primary.OrchestratorPort;
 import io.github.kubyk01.port.secondary.CompilerPort;
-import io.github.kubyk01.port.secondary.LlvmGeneratorPort;
+import io.github.kubyk01.application.service.codegen.llvm.HotCode;
+import io.github.kubyk01.application.service.compiler.ApplicationHotCode;
 import io.github.kubyk01.util.LlvmUtil;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Flux;
@@ -52,6 +57,7 @@ import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,7 +103,8 @@ public class Orchestrator implements OrchestratorPort {
                         int cores,
                         int optimizationLevel,
                         String ltoMode,
-                        TargetPlatform targetPlatform) {
+                        TargetPlatform targetPlatform,
+                        boolean snapshot) {
 
         final int effectiveCores = (cores <= 0)
                 ? Runtime.getRuntime().availableProcessors()
@@ -119,13 +126,33 @@ public class Orchestrator implements OrchestratorPort {
                     showClasses, showAlias, showEscape, showLifetime, showDestructor,
                     enableReachability, showReachability,
                     outputFile, noCompile, includeSystem, debugName,
-                    effectiveCores, optimizationLevel, ltoMode, scheduler, targetPlatform);
+                    effectiveCores, optimizationLevel, ltoMode, scheduler, targetPlatform,
+                    snapshot && !noCompile, null, Set.of(), null);
         } finally {
             scheduler.dispose();
         }
     }
 
-    private void runAnalysis(Path path,
+    @Override
+    public ReloadBuild rebuild(Snapshot snapshot, Path input, Set<String> newMethods, Path generated, int cores) {
+        int workers = cores <= 0 ? Runtime.getRuntime().availableProcessors() : cores;
+        Scheduler scheduler = Schedulers.newParallel("jnative-analysis", workers);
+        try {
+            ReloadBuild build = runAnalysis(input, snapshot.get("entry-class"), snapshot.get("entry-method"),
+                    snapshot.get("entry-descriptor"), false, false, false, false, false,
+                    Boolean.parseBoolean(snapshot.get("reachability")), false, null, false, false, null,
+                    workers, Integer.parseInt(snapshot.get("optimization")), "thin", scheduler,
+                    TargetPlatform.resolve(snapshot.get("target"), snapshot.get("data-layout")),
+                    false, snapshot, newMethods, generated);
+            if (build == null) throw new ReloadRefusedException("the analysis of the changed program failed, see above");
+            return build;
+        } finally {
+            scheduler.dispose();
+        }
+    }
+
+    /** Returns how to compile the result when it is a changed version of the program of {@code running}, otherwise null. */
+    private ReloadBuild runAnalysis(Path path,
                              String entryClass,
                              String entryMethod,
                              String entryDescriptor,
@@ -144,7 +171,25 @@ public class Orchestrator implements OrchestratorPort {
                              int optimizationLevel,
                              String ltoMode,
                              Scheduler scheduler,
-                             TargetPlatform targetPlatform) {
+                             TargetPlatform targetPlatform,
+                             boolean makeSnapshot,
+                             Snapshot running,
+                             Set<String> newMethods,
+                             Path reloadDir) {
+
+        ReceiverProfile receivers;
+        Set<String> applicationClasses;
+        try {
+            applicationClasses = HotCode.application(targetPlatform) && !noCompile
+                && (ltoMode == null || ltoMode.isBlank() || ltoMode.endsWith("thin"))
+                ? ApplicationHotCode.classes(path) : Set.of();
+            receivers = noCompile ? ReceiverProfile.none() : compiler.receivers(targetPlatform, ltoMode);
+        } catch (IOException | InterruptedException e) {
+            log.error("Failed to read the recorded profile", e);
+            System.err.println("Build failed: " + e.getMessage());
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return null;
+        }
 
         // --- 1. Dependency resolution -------------------------------------
         DependencyResolver resolver = new DependencyResolver();
@@ -156,7 +201,7 @@ public class Orchestrator implements OrchestratorPort {
         } catch (IOException e) {
             log.error("Failed to scan path: {}", path, e);
             System.out.println("Crash!!" + e.getMessage());
-            return;
+            return null;
         }
         System.out.println("Parsed classes: " + resolver.getAllClasses().size());
 
@@ -166,6 +211,10 @@ public class Orchestrator implements OrchestratorPort {
             reachabilityObj = reachability;
             reachability.setScheduler(scheduler);
             reachability.analyzeFromEntry(entryClass, entryMethod, entryDescriptor);
+            // WindowsNativeDispatcher.c constructs this exception directly, outside Java's call graph.
+            if (targetPlatform.isWindows()) {
+                reachability.addExtraReachableMethod(new MethodReference("sun/nio/fs/WindowsException", "<init>", "(I)V"));
+            }
             reachability.applyMetadata(resolver.getReachabilityMetadata());
             reachability.expandClassMapToDescriptorClosure();
             reachability.ensureSuperclassClinitsReachable();
@@ -179,24 +228,24 @@ public class Orchestrator implements OrchestratorPort {
         ClassAnalysis analysis = new ClassAnalysis(resolver, reachabilityObj);
         analysis.setScheduler(scheduler);
         analysis.analyze();
+        Map<String, byte[]> cglibClasses = Map.of();
         if (!noCompile) {
-            try (RuntimeClasspath runtimeClasspath = RuntimeClasspath.create(path, resolver.getScannedJars(),
+            try (RuntimeClasspath runtimeClasspath = running != null ? null : RuntimeClasspath.create(path, resolver.getScannedJars(),
                     Paths.get("target", "generated-jnative", ".jnative-spool"))) {
-                Map<String, byte[]> cglibClasses =
-                    CglibPregenerator.generate(runtimeClasspath.entries(), analysis.annotatedApplicationClasses());
+                cglibClasses = running != null ? running.proxies()
+                    : CglibPregenerator.generate(runtimeClasspath.entries(), analysis.annotatedApplicationClasses());
                 if (!cglibClasses.isEmpty()) {
                     System.out.println("Pre-generated " + cglibClasses.size() + " CGLIB class(es)");
                     cglibClasses.forEach(analysis::define);
                 }
             } catch (IOException e) {
                 log.error("Failed to prepare runtime classpath", e);
-                return;
+                return null;
             }
         }
-        Set<String> lazyOnlyClasses = analysis.lazyOnlyClasses(
-                entryClass.replace('.', '/'), "java/lang/System", "java/lang/String");
-
         Set<String> allClasses = analysis.getClasses();
+        Set<String> lazyOnlyClasses = running != null ? running.lazyClasses(allClasses)
+                : analysis.lazyOnlyClasses(entryClass.replace('.', '/'), "java/lang/System", "java/lang/String");
         Set<MethodReference> allMethods = analysis.getMethods();
 
         Set<String> usedSystemClasses = ConcurrentHashMap.newKeySet();
@@ -320,6 +369,7 @@ public class Orchestrator implements OrchestratorPort {
         BytecodeToIr translator = new BytecodeToIr(resolver, analysis, nativeOverrides);
         translator.setScheduler(scheduler);
         Module module = translator.translate();
+        module.sortFunctions();
 
         transformSsa(module, effectiveCores, scheduler);
         BoxedFieldUnboxer.apply(module, resolver, analysis.getReflectInfo());
@@ -333,6 +383,7 @@ public class Orchestrator implements OrchestratorPort {
         analyzer.setTranslator(translator);
         analyzer.setReflectInfo(analysis.getReflectInfo());
         analyzer.setLazyOnlyClasses(lazyOnlyClasses);
+        analyzer.setReloadableClasses(applicationClasses);
         AnalyzerResult analysisResult = analyzer.analyze(
                 module, resolver,
                 entryClass, entryMethod, entryDescriptor,
@@ -418,7 +469,7 @@ public class Orchestrator implements OrchestratorPort {
         System.out.println("Embedding " + embedded.size()
             + " built-in resource(s) from java.base and JDK runtime data.");
 
-        LlvmGeneratorPort llvmGen = new LlvmGenerator(module, resolver, pointsToStaticFields,
+        LlvmGenerator llvmGen = new LlvmGenerator(module, resolver, pointsToStaticFields,
                 entryClass, entryMethod, entryDescriptor, analysis.getReflectInfo(),
                 polymorphicResolver);
         llvmGen.setScheduler(scheduler);
@@ -426,8 +477,15 @@ public class Orchestrator implements OrchestratorPort {
         llvmGen.setClinitWrappers(clinitWrappers);
         llvmGen.setEmbeddedResources(embedded);
         llvmGen.setTargetPlatform(targetPlatform);
+        llvmGen.setApplicationClasses(applicationClasses);
+        llvmGen.setLoopEntries(makeSnapshot || running != null);
+        llvmGen.setReceivers(receivers);
+        if (running != null) {
+            llvmGen.setKnownIds(running.ids(), running.get("generated"));
+            llvmGen.setNewMethods(newMethods);
+        }
 
-        Path genDir = Paths.get("target", "generated-jnative")
+        Path genDir = (running != null ? reloadDir : Paths.get("target", "generated-jnative"))
                 .toAbsolutePath().normalize();
         Path thinLtoCacheRoot = Compiler.thinLtoCacheRoot();
         Path compilerTempDir = genDir.resolve(".temp");
@@ -482,7 +540,7 @@ public class Orchestrator implements OrchestratorPort {
             llvmGen.generate(genDir);
         } catch (IOException e) {
             log.error("Failed to write generated IR", e);
-            return;
+            return null;
         }
 
         List<Path> llPaths = new ArrayList<>();
@@ -511,20 +569,53 @@ public class Orchestrator implements OrchestratorPort {
             llPaths.sort(Comparator.naturalOrder());
         } catch (IOException e) {
             log.error("Failed to enumerate generated IR files under {}", genDir, e);
-            return;
+            return null;
         }
         System.out.println("Generated " + llPaths.size() + " compilation unit(s) in " + genDir);
+        LlvmGlobalEmitter.Ids ids = makeSnapshot ? llvmGen.ids() : null;
         llvmGen = null;
         embedded = null;
+
+        if (running != null) {
+            try {
+                running.checkFacts(module, llPaths);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return (work, everything) -> compiler.relink(genDir, llPaths, usedSystemClasses, module, resolver,
+                    effectiveCores, running, work, everything);
+        }
 
         // --- 11. Native compilation ---------------------------------------
         if (!noCompile) {
             Path exePath = outputFile != null
                 ? Paths.get(outputFile)
                 : defaultOutputPath(path, targetPlatform);
+            Snapshot snapshot = null;
+            boolean complete = false;
             try {
+                if (makeSnapshot) {
+                    snapshot = Snapshot.create(exePath);
+                    snapshot.set("entry-class", entryClass);
+                    snapshot.set("entry-method", entryMethod);
+                    snapshot.set("entry-descriptor", entryDescriptor);
+                    snapshot.set("reachability", String.valueOf(enableReachability || showReachability));
+                    snapshot.set("optimization", String.valueOf(optimizationLevel));
+                    snapshot.set("target", targetPlatform.triple());
+                    snapshot.set("data-layout", targetPlatform.dataLayout());
+                    snapshot.set("generated", genDir.toString().replace('\\', '/'));
+                    snapshot.recordProperties();
+                    snapshot.recordIds(ids);
+                    snapshot.recordProxies(cglibClasses);
+                    Set<String> eager = new HashSet<>(allClasses);
+                    eager.removeAll(lazyOnlyClasses);
+                    snapshot.recordClasses(allClasses, eager);
+                    snapshot.recordFacts(module, llPaths);
+                }
                 compiler.compileAndLink(llPaths, exePath, usedSystemClasses, module,
-                        resolver, effectiveCores, optimizationLevel, ltoMode, targetPlatform);
+                        resolver, effectiveCores, optimizationLevel, ltoMode, targetPlatform, snapshot);
+                if (snapshot != null) snapshot.finish(path, exePath);
+                complete = true;
                 System.out.println("Native executable built successfully: "
                         + exePath.toAbsolutePath());
                 System.out.println("  target triple: " + targetPlatform.triple());
@@ -535,10 +626,13 @@ public class Orchestrator implements OrchestratorPort {
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
+            } finally {
+                if (snapshot != null && !complete) snapshot.discard();
             }
         } else {
             System.out.println("Skipping native compilation (--no-compile specified)");
         }
+        return null;
     }
 
     private static void transformSsa(Module module, int cores, Scheduler scheduler) {

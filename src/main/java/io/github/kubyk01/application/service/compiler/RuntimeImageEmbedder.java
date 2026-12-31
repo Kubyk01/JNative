@@ -189,6 +189,8 @@ public final class RuntimeImageEmbedder {
         String source = section + ".balign 16\n.globl " + symbol + "\n" + symbol + ":\n.incbin "
                 + quote(data.toAbsolutePath().toString().replace('\\', '/')) + "\n";
         if (!target.isWindows() && !target.isDarwin()) source += ".section .note.GNU-stack,\"\"\n";
+        // The marker of an object without exception handlers; 32-bit Windows links no file without it.
+        if (target.isWindows() && target.is32Bit()) source += ".globl \"@feat.00\"\n.set \"@feat.00\", 1\n";
         Files.writeString(assembly, source, StandardCharsets.UTF_8);
         System.out.println("Embedding " + files.size() + " runtime file(s), " + classpathNames.size()
                 + " classpath archive(s), " + libraryNames.size() + " native library/libraries, " + offset + " bytes");

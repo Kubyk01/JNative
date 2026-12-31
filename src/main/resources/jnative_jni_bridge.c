@@ -209,7 +209,7 @@ static GlobalRefEntry*  global_ref_table[GLOBAL_REF_BUCKETS];
 static jn_mutex_t       global_ref_lock = JN_MUTEX_INITIALIZER;
 
 static uint32_t ref_hash(const void* p) {
-    uintptr_t h = (uintptr_t)p;
+    uint64_t h = (uintptr_t)p;
     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
     h ^= h >> 33;
@@ -252,10 +252,7 @@ static jstring string_from_utf16(const jchar* chars, jsize len) {
         void* value = jnative_array_alloc_with_class(ba, len * 2 + 2, 1);
         if (value == NULL) { __jnative_throw_out_of_memory_error_ctx("NewString"); }
         *(int32_t*)((char*)value + JAVA_ARR_LENGTH_OFFSET) = len * 2;
-        for (jsize i = 0; i < len; i++) {
-            ((uint8_t*)value)[JAVA_ARR_HDR + i * 2]     = (uint8_t)(chars[i] & 0xFF);
-            ((uint8_t*)value)[JAVA_ARR_HDR + i * 2 + 1] = (uint8_t)(chars[i] >> 8);
-        }
+        memcpy((char*)value + JAVA_ARR_HDR, chars, (size_t)len * sizeof(jchar));
         ((uint8_t*)value)[JAVA_ARR_HDR + len * 2]     = 0;
         ((uint8_t*)value)[JAVA_ARR_HDR + len * 2 + 1] = 0;
         return __jnative_make_string_from_value(value, 1);
@@ -282,10 +279,7 @@ static jchar* string_to_utf16(jstring s, jsize* out_len) {
         int32_t char_len = byte_len / 2;
         jchar* buf = (jchar*)malloc((size_t)char_len * sizeof(jchar));
         if (buf == NULL) { __jnative_throw_out_of_memory_error_ctx("GetStringChars"); }
-        for (int32_t i = 0; i < char_len; i++) {
-            buf[i] = ((uint16_t)((uint8_t*)v)[JAVA_ARR_HDR + i * 2])
-                   | ((uint16_t)((uint8_t*)v)[JAVA_ARR_HDR + i * 2 + 1] << 8);
-        }
+        memcpy(buf, (char*)v + JAVA_ARR_HDR, (size_t)char_len * sizeof(jchar));
         *out_len = char_len;
         return buf;
     }
@@ -1180,8 +1174,7 @@ static jarray jn_NewObjectArray(void* env, jsize len, jclass cls, jobject init) 
     void* arr = jnative_array_alloc(buf, len, JNATIVE_ELEM_SIZE_REFERENCE);
     if (arr != NULL && init != NULL) {
         for (jsize i = 0; i < len; i++) {
-            __jnative_ref_acquire(arr, init);
-            jn_arr_put(arr, i, init);
+            __jnative_rc_store_fresh(&jn_arr_slots(arr)[i], init, arr);
         }
     }
     return (jarray)arr;

@@ -14,7 +14,9 @@
 #  include <sys/stat.h>
 #else
 #  include <dirent.h>
+#  include <fcntl.h>
 #  include <sys/stat.h>
+#  include <sys/statvfs.h>
 #  include <unistd.h>
 #endif
 
@@ -317,6 +319,56 @@ static int extract_file_path(void* file_obj, char* out, size_t out_cap) {
     return (n < 0) ? -1 : 0;
 }
 
+/* Removes the names "." and ".." from an absolute path. */
+static void collapse_path(char* path) {
+    char* out = path;
+    for (char* name = path; ; ) {
+        while (*name == '/') name++;
+        size_t length = strcspn(name, "/");
+        if (length == 0) break;
+        if (length == 2 && name[0] == '.' && name[1] == '.') {
+            while (out > path && *--out != '/') { }
+        } else if (length != 1 || name[0] != '.') {
+            *out++ = '/';
+            memmove(out, name, length);
+            out += length;
+        }
+        name += length;
+    }
+    if (out == path) *out++ = '/';
+    *out = '\0';
+}
+
+/* Resolves the part of an absolute path that exists; the names after it need not exist. */
+static int canonical_path(char* path, char* resolved) {
+    if (realpath(path, resolved) != NULL) return 1;
+    for (char* rest = path + strlen(path); ; ) {
+        do rest--; while (rest > path && *rest != '/');
+        if (rest <= path) break;
+        *rest = '\0';
+        int found = realpath(path, resolved) != NULL;
+        int error = errno;
+        *rest = '/';
+        if (found) {
+            size_t length = strlen(resolved);
+            if (length + strlen(rest) >= PATH_MAX) {
+                errno = ENAMETOOLONG;
+                return 0;
+            }
+            strcpy(resolved + length, rest);
+            collapse_path(resolved);
+            return 1;
+        }
+        if (error != ENOENT && error != ENOTDIR && error != EACCES) {
+            errno = error;
+            return 0;
+        }
+    }
+    strcpy(resolved, path);
+    collapse_path(resolved);
+    return 1;
+}
+
 void __jnative_fn_java_io_UnixFileSystem_initIDs___V(void) {}
 
 int32_t __jnative_fn_java_io_UnixFileSystem_getBooleanAttributes0__Ljava_io_File__I(
@@ -375,7 +427,12 @@ int64_t __jnative_fn_java_io_UnixFileSystem_getLastModifiedTime0__Ljava_io_File_
     if (extract_file_path(file_obj, path, sizeof(path)) < 0) return 0;
     struct stat st;
     if (stat(path, &st) < 0) return 0;
-    return (int64_t)st.st_mtime * 1000LL;
+#ifdef __APPLE__
+    struct timespec modified = st.st_mtimespec;
+#else
+    struct timespec modified = st.st_mtim;
+#endif
+    return (int64_t)modified.tv_sec * 1000 + modified.tv_nsec / 1000000;
 }
 
 int32_t __jnative_fn_java_io_UnixFileSystem_delete0__Ljava_io_File__Z(
@@ -455,10 +512,102 @@ void* __jnative_fn_java_io_UnixFileSystem_canonicalize0__Ljava_lang_String__Ljav
     if (n == 0) return path_str;
 
     char resolved[PATH_MAX];
-    if (realpath(path_buf, resolved) == NULL) {
-        ufs_throw_io("realpath failed");
+    if (!canonical_path(path_buf, resolved)) {
+        __jnative_throw_exception(__jnative_construct_exception("vtable_java_io_IOException", strerror(errno)));
     }
     return __jnative_make_string_obj(resolved, (int32_t)strlen(resolved));
+}
+
+/* The path of a File, or 0 when it has none that fits. */
+static int file_path(void* file_obj, char* path) {
+    if (file_obj == NULL) __jnative_throw_null_pointer_exception();
+    return extract_file_path(file_obj, path, PATH_MAX) == 0;
+}
+
+int32_t __jnative_fn_java_io_UnixFileSystem_createDirectory0__Ljava_io_File__Z(void* this_fs, void* file_obj)
+{
+    (void)this_fs;
+    char path[PATH_MAX];
+    return file_path(file_obj, path) && mkdir(path, 0777) == 0;
+}
+
+int32_t __jnative_fn_java_io_UnixFileSystem_createFileExclusively0__Ljava_lang_String__Z(void* this_fs, void* path_str)
+{
+    (void)this_fs;
+    if (path_str == NULL) __jnative_throw_null_pointer_exception();
+    char path[PATH_MAX];
+    if (__jnative_read_string_into(path_str, path, (int32_t)sizeof(path)) < 0) ufs_throw_io("File name too long");
+    if (strcmp(path, "/") == 0) return 0;
+    int fd;
+    do fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666); while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == EEXIST) return 0;
+        __jnative_throw_exception(__jnative_construct_exception("vtable_java_io_IOException", strerror(errno)));
+    }
+    if (close(fd) < 0) ufs_throw_io("Could not close file");
+    return 1;
+}
+
+int32_t __jnative_fn_java_io_UnixFileSystem_rename0__Ljava_io_File_Ljava_io_File__Z(void* this_fs, void* from_obj, void* to_obj)
+{
+    (void)this_fs;
+    char from[PATH_MAX], to[PATH_MAX];
+    return file_path(from_obj, from) && file_path(to_obj, to) && rename(from, to) == 0;
+}
+
+int32_t __jnative_fn_java_io_UnixFileSystem_setLastModifiedTime0__Ljava_io_File_J_Z(void* this_fs, void* file_obj, int64_t time)
+{
+    (void)this_fs;
+    char path[PATH_MAX];
+    struct timespec times[2] = {{0, UTIME_OMIT}, {(time_t)(time / 1000), (long)(time % 1000) * 1000000}};
+    return file_path(file_obj, path) && utimensat(AT_FDCWD, path, times, 0) == 0;
+}
+
+static int change_mode(const char* path, mode_t set, mode_t clear) {
+    struct stat st;
+    if (stat(path, &st) < 0) return 0;
+    int result;
+    do result = chmod(path, ((st.st_mode & 07777) | set) & ~clear); while (result < 0 && errno == EINTR);
+    return result == 0;
+}
+
+/* `access` is 4, 2 or 1 for read, write and execute, as in the mode of a file. */
+int32_t __jnative_fn_java_io_UnixFileSystem_setPermission0__Ljava_io_File_IZZ_Z(
+        void* this_fs, void* file_obj, int32_t access, int32_t enable, int32_t owner_only)
+{
+    (void)this_fs;
+    char path[PATH_MAX];
+    if (!file_path(file_obj, path)) return 0;
+    mode_t mode = (mode_t)access << 6;
+    if (!(owner_only & 1)) mode |= (mode_t)access << 3 | (mode_t)access;
+    return (enable & 1) ? change_mode(path, mode, 0) : change_mode(path, 0, mode);
+}
+
+int32_t __jnative_fn_java_io_UnixFileSystem_setReadOnly0__Ljava_io_File__Z(void* this_fs, void* file_obj)
+{
+    (void)this_fs;
+    char path[PATH_MAX];
+    return file_path(file_obj, path) && change_mode(path, 0, S_IWUSR | S_IWGRP | S_IWOTH);
+}
+
+/* `kind`: 0 = all, 1 = free, 2 = free for this user. */
+int64_t __jnative_fn_java_io_UnixFileSystem_getSpace0__Ljava_io_File_I_J(void* this_fs, void* file_obj, int32_t kind)
+{
+    (void)this_fs;
+    char path[PATH_MAX];
+    struct statvfs fs;
+    if (!file_path(file_obj, path) || statvfs(path, &fs) < 0) return 0;
+    uint64_t blocks = kind == 0 ? fs.f_blocks : kind == 1 ? fs.f_bfree : fs.f_bavail;
+    return (int64_t)(blocks * fs.f_frsize);
+}
+
+int64_t __jnative_fn_java_io_UnixFileSystem_getNameMax0__Ljava_lang_String__J(void* this_fs, void* path_str)
+{
+    (void)this_fs;
+    if (path_str == NULL) __jnative_throw_null_pointer_exception();
+    char path[PATH_MAX];
+    long length = __jnative_read_string_into(path_str, path, (int32_t)sizeof(path)) < 0 ? -1 : pathconf(path, _PC_NAME_MAX);
+    return length != -1 ? length : NAME_MAX;
 }
 
 #endif /* _WIN32 */

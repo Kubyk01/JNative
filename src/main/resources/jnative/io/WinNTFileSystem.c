@@ -91,15 +91,7 @@ static void* wchars_to_jstr(const wchar_t* wstr, int32_t char_count) {
     }
     (void)payload_bytes;
 
-    ReflectionClass* str_cls = jnative_class_by_name("java/lang/String");
-    if (str_cls == NULL) return NULL;
-    void* s = __jnative_obj_alloc((size_t)str_cls->object_size);
-    if (s == NULL) return NULL;
-    jn_obj_set_class(s, &vtable_java_lang_String);
-    __jnative_rc_inc(value);
-    JN_SET_FIELD_REF(s, JN_OFF(String_value), value);
-    *(uint8_t*)((char*)s + JN_OFF(String_coder)) = coder;
-    return s;
+    return __jnative_make_string_from_value(value, coder);
 }
 
 static wchar_t* file_to_wchars(void* file, int32_t* out_len) {

@@ -81,6 +81,9 @@ public class Analyzer {
     @Setter
     private Set<String> lazyOnlyClasses = Set.of();
 
+    @Setter
+    private Set<String> reloadableClasses = Set.of();
+
     public AnalyzerResult analyze(Module module,
                                   DependencyResolver resolver,
                                   String entryClass,
@@ -116,6 +119,7 @@ public class Analyzer {
         if (translator != null) {
             translator.closeOverIrCalleesWithSsa();
         }
+        module.sortFunctions();
 
         List<Function> clinitFunctions = new ArrayList<>();
         List<Function> lazyClinits = new ArrayList<>();
@@ -166,6 +170,8 @@ public class Analyzer {
         inlineAllocationFactories(module, resolver);
         deferFailureSuppliers(module);
         resolveAllocationCalls(module, resolver);
+        module.sortFunctions();
+        numberAllocationSites(module);
         AliasAnalysisResult aliasResult = new AliasAnalyzer(module, resolver, scheduler, parallelism).analyze();
         if (showAlias) {
             System.out.println("\n--- Alias Analysis ---");
@@ -2162,6 +2168,20 @@ public class Analyzer {
         return broken;
     }
 
+    /** Points-to sets are ordered by site number, so the numbers may not depend on the scheduling of the analysis. */
+    private static void numberAllocationSites(Module module) {
+        for (Function f : module.getFunctions()) {
+            if (f.getEntryBlock() == null) continue;
+            int index = 0;
+            for (BasicBlock block : f.getBlocks()) {
+                for (Instruction inst : block.getInstructions()) {
+                    if (LlvmUtil.isPointsToAllocation(inst)) AllocationSite.fromInstruction(inst, f.getName(), index);
+                    index++;
+                }
+            }
+        }
+    }
+
     private static void deferFailureSuppliers(Module module) {
         Set<String> guards = new HashSet<>();
         for (String name : List.of(
@@ -2185,8 +2205,9 @@ public class Analyzer {
                     && success.getInstructions().stream().allMatch(i -> i.getOpcode() == Opcode.NOP)) guards.add(name);
         }
         if (guards.isEmpty()) return;
-        int deferred = 0;
+        int suppliers = 0;
         for (Function f : module.getFunctions()) {
+            int deferred = 0;
             if (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty()) continue;
             for (int b = 0; b < f.getBlocks().size(); b++) {
                 BasicBlock block = f.getBlocks().get(b);
@@ -2207,6 +2228,7 @@ public class Analyzer {
                     if (checked == lambda.getResult()) continue;
                     BasicBlock failure = new BasicBlock("supplier_null_" + deferred);
                     BasicBlock join = new BasicBlock("supplier_join_" + deferred++);
+                    suppliers++;
                     failure.setFunction(f);
                     join.setFunction(f);
                     f.getBlocks().add(b + 1, failure);
@@ -2241,7 +2263,7 @@ public class Analyzer {
                 }
             }
         }
-        System.out.println("Deferred " + deferred + " single-use suppliers to null branches");
+        System.out.println("Deferred " + suppliers + " single-use suppliers to null branches");
     }
 
     private static boolean onlySupplierUse(Function f, Instruction call, Value value) {
@@ -2352,12 +2374,12 @@ public class Analyzer {
     }
 
     // Give each caller its own allocation and field sites before points-to and escape analysis.
-    private static void inlineAllocationFactories(Module module, DependencyResolver resolver) {
+    private void inlineAllocationFactories(Module module, DependencyResolver resolver) {
         Map<String, Function> factories = new HashMap<>();
         Set<String> signatures = new HashSet<>();
         for (Function f : module.getFunctions()) {
             if (f.getEntryBlock() == null || f.getBlocks().size() != 1 || f.isJniNative()
-                    || f.getOwnerClass() == null
+                    || f.getOwnerClass() == null || reloadableClasses.contains(f.getOwnerClass())
                     || (f.getTryCatchRanges() != null && !f.getTryCatchRanges().isEmpty())
                     || !(f.getEntryBlock().getTerminator() instanceof ReturnTerminator ret)) continue;
             List<Instruction> body = f.getEntryBlock().getInstructions();

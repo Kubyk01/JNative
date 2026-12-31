@@ -165,6 +165,9 @@ int32_t __jnative_fn_java_lang_Runtime_availableProcessors___I(void) {
 
 #include <unistd.h>
 #include <limits.h>
+#if defined(__APPLE__)
+#  include <mach/mach.h>
+#endif
 
 /*
  * POSIX: _SC_AVPHYS_PAGES * _SC_PAGESIZE is the amount of physical
@@ -177,7 +180,14 @@ int32_t __jnative_fn_java_lang_Runtime_availableProcessors___I(void) {
  * (impossible in practice, but cheap to guard) to INT64_MAX.
  */
 static int64_t posix_available_physical_memory(void) {
+#if defined(__APPLE__)
+    vm_statistics64_data_t memory;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&memory, &count) != KERN_SUCCESS) return 0;
+    long pages = (long)memory.free_count + (long)memory.inactive_count;
+#else
     long pages = sysconf(_SC_AVPHYS_PAGES);
+#endif
     long page_size = sysconf(_SC_PAGESIZE);
     if (pages <= 0 || page_size <= 0) return 0;
     int64_t bytes = (int64_t)pages * (int64_t)page_size;

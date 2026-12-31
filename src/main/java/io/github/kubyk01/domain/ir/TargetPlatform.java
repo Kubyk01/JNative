@@ -10,6 +10,17 @@ public final class TargetPlatform {
     public static final String FALLBACK_DATALAYOUT =
         "e-m:e-p270:32:32-p271:64:64-i64:64-f80:128-n8:16:32:64-S128";
 
+    private static final String I686_ELF =
+        "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128";
+    private static final String I686_MINGW =
+        "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:32-n8:16:32-a:0:32-S32";
+    private static final String ARMV7 = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
+    private static final String PPC64LE =
+        "e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512";
+    private static final String PPC64 =
+        "E-m:e-Fi64-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512";
+    private static final String S390X = "E-S64-m:e-i1:8:16-i8:8:16-i64:64-f128:64-v128:64-a:8:16-n32:64";
+
     private static final Map<String, String> KNOWN_DATALAYOUTS = buildKnownDataLayouts();
 
     private static Map<String, String> buildKnownDataLayouts() {
@@ -45,21 +56,17 @@ public final class TargetPlatform {
         m.put("arm64-apple-darwin",
             "e-m:o-i64:64-i128:128-n32:64-S128");
 
-        m.put("i686-pc-windows-msvc",
-            "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128");
-        m.put("i686-w64-windows-gnu",
-            "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128");
-        m.put("i686-w64-mingw32",
-            "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128");
-        m.put("i686-pc-linux-gnu", FALLBACK_DATALAYOUT);
+        m.put("i686-pc-windows-msvc", "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32-a:0:32-S32");
+        m.put("i686-w64-windows-gnu", I686_MINGW);
+        m.put("i686-w64-mingw32", I686_MINGW);
+        m.put("i686-pc-linux-gnu", I686_ELF);
 
         m.put("riscv64-unknown-linux-gnu",
             "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
-        m.put("powerpc64le-unknown-linux-gnu", "e-m:e-i64:64-n32:64-S128");
-        m.put("powerpc64-unknown-linux-gnu", "E-m:e-i64:64-n32:64-S128");
-        m.put("s390x-ibm-linux-gnu", "E-m:e-i64:64-f80:128-n8:16:32:64-S128");
-        m.put("armv7-unknown-linux-gnueabihf",
-            "e-m:e-p:32:32-i64:64-v128:64:128-a:0:32-n32-S64");
+        m.put("powerpc64le-unknown-linux-gnu", PPC64LE);
+        m.put("powerpc64-unknown-linux-gnu", PPC64);
+        m.put("s390x-ibm-linux-gnu", S390X);
+        m.put("armv7-unknown-linux-gnueabihf", ARMV7);
 
         return Collections.unmodifiableMap(m);
     }
@@ -170,7 +177,7 @@ public final class TargetPlatform {
             case "amd64", "x86_64", "x64", "x86-64" -> "x86_64";
             case "x86", "i386", "i486", "i586", "i686", "x86-32" -> "i686";
             case "aarch64", "arm64" -> "aarch64";
-            case "arm", "armv7", "armv7l", "armhf" -> "armv7";
+            case "arm", "armv7", "armv7a", "armv7l", "armhf" -> "armv7";
             case "ppc64le", "powerpc64le" -> "powerpc64le";
             case "ppc64", "powerpc64" -> "powerpc64";
             case "s390x" -> "s390x";
@@ -229,17 +236,15 @@ public final class TargetPlatform {
         return switch (arch) {
             case "x86_64", "amd64" ->
                 "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
-            case "i686", "i586", "i486", "i386", "x86" ->
-                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
+            case "i686", "i586", "i486", "i386", "x86" -> I686_ELF;
             case "aarch64", "arm64" ->
                 "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
-            case "armv7", "arm" ->
-                "e-m:e-p:32:32-i64:64-v128:64:128-a:0:32-n32-S64";
+            case "armv7", "armv7l", "armv7a", "arm" -> ARMV7;
             case "riscv64" ->
                 "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128";
-            case "powerpc64le" -> "e-m:e-i64:64-n32:64-S128";
-            case "powerpc64" -> "E-m:e-i64:64-n32:64-S128";
-            case "s390x" -> "E-m:e-i64:64-f80:128-n8:16:32:64-S128";
+            case "powerpc64le", "ppc64le" -> PPC64LE;
+            case "powerpc64", "ppc64" -> PPC64;
+            case "s390x" -> S390X;
             default -> FALLBACK_DATALAYOUT;
         };
     }
@@ -261,6 +266,26 @@ public final class TargetPlatform {
     public boolean isCrossOs() {
         TargetPlatform host = detectFromBuildHost();
         return host.isWindows() != isWindows() || host.isDarwin() != isDarwin();
+    }
+
+    /** Another system or another processor than this one, so it needs its own headers, libraries and JDK. */
+    public boolean isCross() {
+        return isCrossOs() || !detectFromBuildHost().arch().equals(arch());
+    }
+
+    /** The processor, with one name for all of its spellings. */
+    public String arch() {
+        String t = triple.toLowerCase(Locale.ROOT);
+        int dash = t.indexOf('-');
+        return normalizeArch(dash < 0 ? t : t.substring(0, dash));
+    }
+
+    public boolean is32Bit() {
+        return dataLayout.contains("-p:32:32");
+    }
+
+    public boolean isBigEndian() {
+        return dataLayout.startsWith("E");
     }
 
     public String nativeLibrarySuffix() {

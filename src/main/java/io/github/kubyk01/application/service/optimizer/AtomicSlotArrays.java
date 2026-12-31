@@ -205,7 +205,7 @@ final class AtomicSlotArrays {
     private void scan() {
         List<Function> fns = new ArrayList<>();
         for (Function f : module.getFunctions()) {
-            if (f.getEntryBlock() != null && !ContainerArrayBorrows.isDestructor(f)) fns.add(f);
+            if (f.getEntryBlock() != null && !DestructorInserter.isDestructor(f)) fns.add(f);
         }
         List<ScannedFunction> scanned = LlvmUtil.parallelMapOrdered(fns, scheduler, this::scanFunction);
         List<Instruction> plain = new ArrayList<>();

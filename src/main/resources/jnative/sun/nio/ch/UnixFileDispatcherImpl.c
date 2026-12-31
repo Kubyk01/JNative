@@ -172,6 +172,23 @@ static inline int32_t ufdi_fdval(void* fdo) {
     return fd;
 }
 
+#ifndef _WIN32
+#define UFDI_NO_LOCK         (-1)
+#define UFDI_LOCKED          0
+#define UFDI_INTERRUPTED     2
+#define UFDI_IOS_INTERRUPTED (-3)
+
+/* Java says "up to the end of the file" with the largest long, fcntl with 0. */
+static struct flock ufdi_range(short type, int64_t pos, int64_t size) {
+    struct flock lock = {0};
+    lock.l_type = type;
+    lock.l_whence = SEEK_SET;
+    lock.l_start = (off_t)pos;
+    lock.l_len = size == INT64_MAX ? 0 : (off_t)size;
+    return lock;
+}
+#endif
+
 /* ============================================================================
  *  Standalone implementations for the two natives whose JDK 21 signatures
  *  differ between the two classes.
@@ -311,21 +328,60 @@ int32_t __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_unmap0__JJ_I(
 }
 
 /*
- * void release0(FileDescriptor fd, long address, long length)
- *     throws IOException;
+ * void release0(FileDescriptor fd, long pos, long size) throws IOException;
  */
 void __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_release0__Ljava_io_FileDescriptor_JJ_V(
-        void* fdo, int64_t address, int64_t length)
+        void* fdo, int64_t pos, int64_t size)
 {
 #if defined(_WIN32)
-    (void)fdo; (void)address; (void)length;
+    (void)fdo; (void)pos; (void)size;
 #else
-    (void)fdo;
-    if (munmap((void*)(uintptr_t)address, (size_t)length) < 0) {
-        ufdi_throw_io("munmap (release) failed");
-    }
+    struct flock lock = ufdi_range(F_UNLCK, pos, size);
+    if (fcntl(ufdi_fdval(fdo), F_SETLK, &lock) < 0) ufdi_throw_io("Release failed");
 #endif
 }
+
+#ifndef _WIN32
+/*
+ * int lock0(FileDescriptor fd, boolean blocking, long pos, long size, boolean shared) throws IOException;
+ */
+int32_t __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_lock0__Ljava_io_FileDescriptor_ZJJZ_I(
+        void* fdo, int32_t blocking, int64_t pos, int64_t size, int32_t shared)
+{
+    int fd = ufdi_fdval(fdo);
+    struct flock lock = ufdi_range((shared & 1) ? F_RDLCK : F_WRLCK, pos, size);
+    int wait = blocking & 1;
+    if ((wait ? JN_BLOCKING(fcntl(fd, F_SETLKW, &lock)) : fcntl(fd, F_SETLK, &lock)) == 0) return UFDI_LOCKED;
+    if (!wait && (errno == EAGAIN || errno == EACCES)) return UFDI_NO_LOCK;
+    if (errno == EINTR) return UFDI_INTERRUPTED;
+    ufdi_throw_io("Lock failed");
+}
+
+/*
+ * int force0(FileDescriptor fd, boolean metaData) throws IOException;
+ */
+int32_t __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_force0__Ljava_io_FileDescriptor_Z_I(
+        void* fdo, int32_t metadata)
+{
+    int fd = ufdi_fdval(fdo);
+#ifdef __APPLE__
+    (void)metadata;
+    /* fsync does not reach the disk itself there. Not every file system knows the other call. */
+    int result = JN_BLOCKING(fcntl(fd, F_FULLFSYNC));
+    if (result < 0 && errno == ENOTSUP) result = JN_BLOCKING(fsync(fd));
+#else
+    int result = (metadata & 1) ? JN_BLOCKING(fsync(fd)) : JN_BLOCKING(fdatasync(fd));
+#endif
+    if (result >= 0) return 0;
+    if (errno == EINTR) return UFDI_IOS_INTERRUPTED;
+    ufdi_throw_io("Force failed");
+}
+
+void __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_closeIntFD__I_V(int32_t fd)
+{
+    if (fd >= 0 && close(fd) < 0) ufdi_throw_io("Close failed");
+}
+#endif
 
 int32_t __jnative_fn_sun_nio_ch_UnixFileDispatcherImpl_isOther0__Ljava_io_FileDescriptor__Z(void* fdo)
 {

@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.classanalysis.annotation.C
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.reload.ReloadRefusedException;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
 import io.github.kubyk01.domain.analyzer.lifetime.RefCountPlan;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.FieldNode;
@@ -14,6 +15,7 @@ import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodNode;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.domain.analyzer.reflection.ReflectClassInfo;
 import io.github.kubyk01.domain.analyzer.reflection.ReflectInfo;
+import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.CondBranchTerminator;
 import io.github.kubyk01.domain.ir.Constant;
@@ -42,6 +44,7 @@ import java.util.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.UnaryOperator;
 
 import static io.github.kubyk01.util.LlvmUtil.getElementSizeOfType;
 import static io.github.kubyk01.util.LlvmUtil.extractFieldName;
@@ -247,6 +250,7 @@ public class LlvmGlobalEmitter {
      * {@link #generateGlobalDefinitions()}.
      */
     private Map<String, String> lazyClinitWrappers = new HashMap<>();
+    private final Map<String, String> finalFields = new HashMap<>();
 
     /**
      * Supplies the lazy-{@code <clinit>} wrapper map to the emitter. Called
@@ -274,6 +278,49 @@ public class LlvmGlobalEmitter {
     private final Map<String, Integer> interfaceIds = new ConcurrentHashMap<>();
     private int nextInterfaceId = 0;
     private final Map<String, Integer> interfaceColumns = new HashMap<>();
+
+    /**
+     * Numbers that generated code and data contain, the unit of each class, and what was decided by looking at the
+     * whole program. A reload has to keep those of the running program, or it would replace nearly every method.
+     */
+    public record Ids(Map<String, Integer> types, Map<String, Integer> interfaces, Map<String, Integer> columns,
+                      int columnCount, Map<String, String> units, Plan plan) {
+        public static final Ids NONE = new Ids(Map.of(), Map.of(), Map.of(), 0, Map.of(), Plan.NONE);
+    }
+
+    /** The initializers that run before all others, in this order, and the methods that {@link SafepointPolls} chose. */
+    public record Plan(List<String> initializedFirst, Set<String> polling, Set<String> pollingRecorded) {
+        public static final Plan NONE = new Plan(List.of(), Set.of(), Set.of());
+    }
+
+    private Ids known = Ids.NONE;
+
+    /** Reflection does not show them: the tables of the running program stay in use as they are. */
+    private Set<String> newMethods = Set.of();
+    private String adaptorAttributes = "";
+
+    void setNewMethods(Set<String> methods) { newMethods = methods; }
+
+    private ReceiverProfile receivers = ReceiverProfile.none();
+
+    void setReceivers(ReceiverProfile receivers) { this.receivers = receivers; }
+
+    ReceiverProfile receivers() { return receivers; }
+
+    /** An adaptor may contain a copy of its method, so a new version of the method needs a new adaptor. */
+    void setPatchable(boolean patchable) { adaptorAttributes = patchable ? HotCode.PATCHABLE : ""; }
+
+    private boolean isNew(MethodReference m) {
+        return !newMethods.isEmpty() && newMethods.contains(m.toString());
+    }
+
+    void setKnownIds(Ids ids) {
+        known = ids;
+    }
+
+    Ids ids(Map<String, String> units, Plan plan) {
+        return new Ids(typeIds(), interfaceIds, interfaceColumns, interfaceColumnCount, units, plan);
+    }
     private int interfaceColumnCount;
     private volatile boolean layoutsBuilt = false;
 
@@ -642,11 +689,12 @@ public class LlvmGlobalEmitter {
             List<String> ifaceNames = new ArrayList<>(needed);
             Collections.sort(ifaceNames);
             interfaceIds.clear();
-            nextInterfaceId = 0;
+            interfaceIds.putAll(known.interfaces());
+            nextInterfaceId = known.interfaces().values().stream().mapToInt(id -> id + 1).max().orElse(0);
             for (String name : ifaceNames) {
                 ClassNode cn = resolver.getClassNode(name);
                 if (cn == null || !cn.isInterface()) continue;
-                interfaceIds.put(name, nextInterfaceId++);
+                if (!interfaceIds.containsKey(name)) interfaceIds.put(name, nextInterfaceId++);
                 getOrBuildInterfaceLayout(name);
             }
             layoutsBuilt = true;
@@ -831,8 +879,18 @@ public class LlvmGlobalEmitter {
         for (LambdaInfo info : lambdaRegistry.values()) closures.add(new TreeSet<>(info.superInterfaces));
         Map<String, List<BitSet>> users = new TreeMap<>();
         Map<String, Integer> widest = new HashMap<>();
+        interfaceColumns.putAll(known.columns());
+        interfaceColumnCount = known.columnCount();
         for (Set<String> names : closures) {
             BitSet taken = new BitSet();
+            for (String name : names) {
+                Integer column = known.columns().get(name);
+                if (column != null && taken.get(column)) {
+                    throw new ReloadRefusedException("a new class implements " + name
+                        + " together with interfaces that no class of the running program combines with it");
+                }
+                if (column != null) taken.set(column);
+            }
             for (String name : names) {
                 users.computeIfAbsent(name, k -> new ArrayList<>()).add(taken);
                 widest.merge(name, names.size(), Math::max);
@@ -842,6 +900,7 @@ public class LlvmGlobalEmitter {
         order.sort(Comparator.comparing((String name) -> widest.get(name))
                 .thenComparing(name -> users.get(name).size()).reversed());
         for (String name : order) {
+            if (known.columns().containsKey(name)) continue;
             BitSet used = new BitSet();
             for (BitSet taken : users.get(name)) used.or(taken);
             int column = used.nextClearBit(0);
@@ -854,7 +913,8 @@ public class LlvmGlobalEmitter {
     private String emitInterfaceColumns(StringBuilder sb, String className, List<String> ifaces,
                                         List<String> tables, List<Integer> lengths) {
         if (ifaces.isEmpty()) return "null";
-        String[] row = new String[interfaceColumnCount];
+        int width = ifaces.stream().mapToInt(name -> interfaceColumns.get(name) + 1).max().orElse(0);
+        String[] row = new String[Math.max(width, known == Ids.NONE ? interfaceColumnCount : known.columnCount())];
         Arrays.fill(row, "i8** null");
         for (int i = 0; i < ifaces.size(); i++) {
             row[interfaceColumns.get(ifaces.get(i))] = "i8** bitcast ([" + lengths.get(i) + " x i8*]* "
@@ -873,7 +933,46 @@ public class LlvmGlobalEmitter {
         return structNames.getOrDefault(className, LlvmTypeMapper.toLlvmStruct(className));
     }
 
+    /** How the number of a class tells its types. */
     record TypeTest(int[] ranges, String bits, String only) {
+
+        /** Compares with all ranges. Returns the result and how far the class is from the end of the last range. */
+        String[] inRanges(StringBuilder sb, UnaryOperator<String> names, String vtable) {
+            String field = names.apply("iof_field"), id = names.apply("iof_id"), match = null, offset = null;
+            sb.append("  ").append(field).append(" = getelementptr %JNativeVTable, %JNativeVTable* ").append(vtable)
+                    .append(", i32 0, i32 4\n")
+                    .append("  ").append(id).append(" = load i64, i64* ").append(field).append("\n");
+            for (int i = 0; i < ranges.length; i += 2) {
+                int low = ranges[i], high = ranges[i + 1];
+                offset = names.apply("iof_off");
+                String same = names.apply("iof_in");
+                sb.append("  ").append(offset).append(" = add i64 ").append(id).append(", ").append(high).append("\n")
+                        .append("  ").append(same).append(" = icmp ule i64 ").append(offset).append(", ").append(high - low).append("\n");
+                if (match != null) {
+                    String either = names.apply("iof_either");
+                    sb.append("  ").append(either).append(" = or i1 ").append(match).append(", ").append(same).append("\n");
+                    same = either;
+                }
+                match = same;
+            }
+            return new String[]{match, offset};
+        }
+
+        /** Looks up a class within the range. */
+        String inBits(StringBuilder sb, UnaryOperator<String> names, String offset) {
+            String type = "[" + ((ranges[1] - ranges[0]) / 8 + 1) + " x i8]";
+            String index = names.apply("iof_idx"), cell = names.apply("iof_cell"), byteOfClass = names.apply("iof_bits");
+            String narrow = names.apply("iof_narrow"), shift = names.apply("iof_shift"), moved = names.apply("iof_moved"), bit = names.apply("iof_bit");
+            sb.append("  ").append(index).append(" = lshr i64 ").append(offset).append(", 3\n")
+                    .append("  ").append(cell).append(" = getelementptr ").append(type).append(", ").append(type).append("* ")
+                    .append(bits).append(", i64 0, i64 ").append(index).append("\n")
+                    .append("  ").append(byteOfClass).append(" = load i8, i8* ").append(cell).append("\n")
+                    .append("  ").append(narrow).append(" = trunc i64 ").append(offset).append(" to i8\n")
+                    .append("  ").append(shift).append(" = and i8 ").append(narrow).append(", 7\n")
+                    .append("  ").append(moved).append(" = lshr i8 ").append(byteOfClass).append(", ").append(shift).append("\n")
+                    .append("  ").append(bit).append(" = trunc i8 ").append(moved).append(" to i1\n");
+            return bit;
+        }
     }
 
     private static final Set<String> ARRAY_SUPERTYPES = Set.of("java/lang/Object", "java/lang/Cloneable", "java/io/Serializable");
@@ -898,18 +997,19 @@ public class LlvmGlobalEmitter {
         Comparator<ClassNode> order = Comparator.comparing((ClassNode cls) -> String.join(",", new TreeSet<>(cls.getInterfaces())))
                 .thenComparing(ClassNode::getName);
         children.values().forEach(list -> list.sort(order.reversed()));
-        Map<String, Integer> ids = new HashMap<>();
+        Map<String, Integer> ids = new HashMap<>(known.types());
+        int[] next = {known.types().values().stream().mapToInt(id -> id + 1).max().orElse(1)};
         Deque<ClassNode> pending = new ArrayDeque<>(children.getOrDefault("", List.of()));
         while (!pending.isEmpty()) {
             ClassNode cls = pending.pop();
-            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.put(cls.getName(), ids.size() + 1);
+            if ((cls.getAccess() & Opcodes.ACC_ABSTRACT) == 0) ids.computeIfAbsent(cls.getName(), k -> next[0]++);
             children.getOrDefault(cls.getName(), List.of()).forEach(pending::push);
         }
         lambdaRegistry.values().stream()
                 .filter(info -> info.lambdaClassName != null)
                 .sorted(Comparator.comparing((LambdaInfo info) -> info.superInterfaces == null ? "" : String.join(",", new TreeSet<>(info.superInterfaces)))
                         .thenComparing(info -> info.lambdaClassName))
-                .forEach(info -> ids.putIfAbsent(info.lambdaClassName, ids.size() + 1));
+                .forEach(info -> ids.computeIfAbsent(info.lambdaClassName, k -> next[0]++));
         return typeIds = ids;
     }
 
@@ -985,8 +1085,11 @@ public class LlvmGlobalEmitter {
             "%ReflectionMethod = type { i8*, i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
             "%ReflectionField = type { i8*, i8*, i32, i32 }\n" +
             "%ReflectionConstructor = type { i8*, i8*, i32, %ReflectionParameter*, i32, i32 }\n" +
-            "%ReflectionClass = type { i32, i32, i32, i32, %ReflectionClass*, %ReflectionClass**, "
-            + "%ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, i32, i32, i8*, i8*, i8*, "
+            // Its offsets are the same everywhere, so a 32-bit pointer takes 8 bytes as well.
+            "%ReflectionClass = type { i32, i32, i32, i32, "
+            + "%ReflectionClass*, %ReflectionClass**, %ReflectionMethod**, %ReflectionField**, %ReflectionConstructor**, "
+                .replace(",", narrow ? ", i32," : ",")
+            + "i32, i32, " + "i8*, i8*, i8*, ".replace(",", narrow ? ", i32," : ",")
             + "i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, [" + JNativeLayout.JN_CLASS_RESERVED_SLOTS + " x i32] }\n" +
             "%JNativeRefFixup = type { i8*, i8* }\n" +
             "%JNativeSymbolClassEntry = type { i8*, %ReflectionClass* }\n" +
@@ -1045,6 +1148,14 @@ public class LlvmGlobalEmitter {
     private java.nio.file.Path rvaOutput;
 
     void setRvaOutput(java.nio.file.Path output) { rvaOutput = output; }
+
+    private boolean bigEndian;
+    private boolean narrow;     // pointers of 32 bits
+
+    void setTarget(TargetPlatform target) {
+        bigEndian = target.isBigEndian();
+        narrow = target.is32Bit();
+    }
 
     void addRefFixup(String globalName, String globalType, int offset, String targetI8) {
         refFixups.add(new RefFixup(globalName, globalType, offset, targetI8));
@@ -1858,6 +1969,7 @@ public class LlvmGlobalEmitter {
                 ResolvedFn fn = resolution.vtable()[i];
                 entries.set(i, vtableSlotEntry(className, null, sig, fn, sb, emittedThunks));
             }
+            receivers.table(className, null, entries);
 
             String methodsName = "@vtable_methods_" + LlvmTypeMapper.sanitizeIdentifier(className);
             sb.append(methodsName).append(" = constant [")
@@ -1894,6 +2006,7 @@ public class LlvmGlobalEmitter {
                     ResolvedFn fn = itable.fns()[i];
                     entries.set(i, vtableSlotEntry(className, iface, sig, fn, sb, emittedThunks));
                 }
+                receivers.table(className, iface, entries);
 
                 String itableName = "@itable_"
                     + LlvmTypeMapper.sanitizeIdentifier(className) + "_"
@@ -1961,6 +2074,7 @@ public class LlvmGlobalEmitter {
         }
 
         indexGuardedTargets(concreteClasses, resolutions);
+        receivers.index(module);
         // Lambda vtables can refer to the same unresolved Object slots as class vtables.
         emitLambdaVtables(sb, emittedThunks);
         return sb.toString();
@@ -2206,6 +2320,7 @@ public class LlvmGlobalEmitter {
                 ResolvedFn fn = resolveVtableEntry("java/lang/Object", sig);
                 methodEntries.set(i, vtableSlotEntry("java/lang/Object", null, sig, fn, sb, emittedThunks));
             }
+            receivers.table(lambdaClassName, null, methodEntries);
 
             String methodsName = "@vtable_methods_"
                     + LlvmTypeMapper.sanitizeIdentifier(lambdaClassName);
@@ -2342,6 +2457,7 @@ public class LlvmGlobalEmitter {
                             "i8* bitcast (i8* (i8*, ...)* @" + info.adaptorName
                                     + " to i8*)");
                 }
+                receivers.table(lambdaClassName, iface, entries);
 
                 String itableName = "@itable_"
                         + LlvmTypeMapper.sanitizeIdentifier(lambdaClassName) + "_"
@@ -2931,7 +3047,7 @@ public class LlvmGlobalEmitter {
         // alignment of the emitted symbol's slot in _module.o's data segment,
         // which is not what the C side allocates.
         // ------------------------------------------------------------------
-        sb.append("@gv_jnative_in_shutdown = external global i32, align 4\n");
+        sb.append("@gv_jnative_in_shutdown = external dso_local global i32, align 4\n");
 
         for (String fullName : allFields) {
             // --------------------------------------------------------------
@@ -2980,6 +3096,11 @@ public class LlvmGlobalEmitter {
             String globalName = "gv_" + LlvmTypeMapper.sanitizeIdentifier(fullName);
             sb.append("@").append(globalName).append(" = global ").append(llvmType)
               .append(" ").append(init).append(", align 8\n");
+            if (isFinalStaticField(owner, fieldName) && !owner.equals("java/lang/System")) {
+                String holder = resolver.getField(owner, fieldName).getOwner();
+                boolean checked = lazyClinitWrappers.containsKey(LlvmRuntime.mangleMethod(holder, "<clinit>", "()V"));
+                finalFields.put(globalName, " \"jn-final\"=\"" + (checked ? LlvmTypeMapper.lazyClinitFlagGlobal(holder) : "") + "\"");
+            }
         }
         sb.append("\n");
         return sb.toString();
@@ -3320,9 +3441,9 @@ public class LlvmGlobalEmitter {
          * same representation java.lang.String uses internally when
          * String.COMPACT_STRINGS is true.
          *
-         * Every other string is encoded as UTF-16LE: two bytes per
-         * character code unit, low byte first, matching
-         * StringUTF16.isBigEndian() on every supported target. This is the same
+         * Every other string is encoded as UTF-16: two bytes per
+         * character code unit in the target's byte order, matching
+         * StringUTF16.isBigEndian(). This is the same
          * representation java.lang.String uses internally when the
          * compact-string optimisation is not in effect.
          */
@@ -3353,8 +3474,8 @@ public class LlvmGlobalEmitter {
             lengthField = charCount;
         } else {
             /*
-             * UTF-16LE form. Two bytes per character code unit, low
-             * byte first. Surrogate pairs are emitted as two
+             * UTF-16 form. Two bytes per character code unit in the
+             * target's byte order. Surrogate pairs are emitted as two
              * consecutive code units, exactly as they appear in the
              * Java String.
              *
@@ -3367,8 +3488,8 @@ public class LlvmGlobalEmitter {
             bytes = new byte[charCount * 2];
             for (int i = 0; i < charCount; i++) {
                 char ch = s.charAt(i);
-                bytes[i * 2]     = (byte) (ch & 0xFF);
-                bytes[i * 2 + 1] = (byte) (ch >>> 8);
+                bytes[i * 2]     = (byte) (bigEndian ? ch >>> 8 : ch);
+                bytes[i * 2 + 1] = (byte) (bigEndian ? ch : ch >>> 8);
             }
             coder = 1;
             lengthField = charCount * 2;
@@ -3593,6 +3714,7 @@ public class LlvmGlobalEmitter {
 
             List<String> exact = sorted.stream().filter(v -> !abstractVtables.contains(v)).toList();
             if (!ARRAY_SUPERTYPES.contains(className)) sb.append(buildTypeTest(className, exact, idOfVtable));
+            receivers.instances(className, exact);
 
             sb.append(typeInfoName).append(" = constant [")
                 .append(sorted.size() + 1).append(" x i8*] [");
@@ -3723,6 +3845,9 @@ public class LlvmGlobalEmitter {
         if ("java/lang/Class".equals(className)) {
             Integer mapped = JAVA_LANG_CLASS_FIELD_OFFSETS.get(fieldName);
             if (mapped != null) {
+                // C keeps an int there, Java 25 reads a char: its half is the second one on big-endian processors.
+                FieldNode declared = resolver.getField(className, fieldName);
+                if (bigEndian && fieldName.equals("modifiers") && declared != null && "C".equals(declared.getDescriptor())) mapped += 2;
                 fieldOffsets.put(key, mapped);
                 return mapped;
             }
@@ -3835,6 +3960,11 @@ public class LlvmGlobalEmitter {
         return fn != null && (fn.getAccess() & flags) == flags;
     }
 
+    /** Tells the JIT that a variable keeps its value once a class is initialized (JN_FINAL_FIELD in jit/llvm.h). */
+    String finalFieldAttribute(String globalName) {
+        return finalFields.getOrDefault(globalName, "");
+    }
+
     public boolean isVolatileField(String className, String fieldName) {
         if (className == null || className.isEmpty() || fieldName == null || fieldName.isEmpty()) return false;
         FieldNode fn = resolver.getField(className, fieldName);
@@ -3880,7 +4010,10 @@ public class LlvmGlobalEmitter {
         int offset = OBJECT_HEADER_SIZE;
         for (Type t : fieldTypes) {
             int align = fieldAlignment(t);
+            int from = offset;
             offset = (offset + align - 1) & -align;
+            // 32-bit x86 aligns these to 4 only.
+            if (align == 8 && offset > from) sb.append(", [").append(offset - from).append(" x i8]");
             offset += fieldSize(t);
             sb.append(", ").append(LlvmTypeMapper.toHeapType(t));
         }
@@ -3928,9 +4061,8 @@ public class LlvmGlobalEmitter {
         for (MethodNode mn : jnLoop58) {
             if (mn.getName().equals("<init>") || mn.getName().equals("<clinit>")) continue;
             if (mn.getDescriptor() == null || mn.getDescriptor().isEmpty()) continue;
-            if (present.add(mn.getName() + mn.getDescriptor())) {
-                info.addMethod(new MethodReference(info.getClassName(), mn.getName(), mn.getDescriptor()));
-            }
+            MethodReference declared = new MethodReference(info.getClassName(), mn.getName(), mn.getDescriptor());
+            if (present.add(mn.getName() + mn.getDescriptor()) && !isNew(declared)) info.addMethod(declared);
         }
     }
 
@@ -4348,6 +4480,7 @@ public class LlvmGlobalEmitter {
 
             // ---- Methods ----
             List<MethodReference> sortedMethods = new ArrayList<>(info.getMethods());
+            sortedMethods.removeIf(this::isNew);
             sortedMethods.sort(Comparator.comparing(MethodReference::toString));
             List<String> methodPtrs = new ArrayList<>();
             int methodSlot = 0;
@@ -4480,7 +4613,13 @@ public class LlvmGlobalEmitter {
                 }
                 sortedFields = new ArrayList<>(byName.values());
             }
-            sortedFields.sort(Comparator.comparing(FieldReference::toString));
+            // As declared: the JVM does it like that, and Jackson writes JSON in this order.
+            Map<String, Integer> declared = new HashMap<>();
+            if (classNode != null && classNode.getFields() != null) {
+                for (FieldNode f : classNode.getFields()) declared.put(f.getName(), declared.size());
+            }
+            sortedFields.sort(Comparator.comparingInt((FieldReference f) -> declared.getOrDefault(f.getName(), Integer.MAX_VALUE))
+                .thenComparing(FieldReference::toString));
             List<String> fieldPtrs = new ArrayList<>();
             List<? extends FieldReference> jnLoop75 = sortedFields;
             for (FieldReference field : jnLoop75) {
@@ -4558,6 +4697,7 @@ public class LlvmGlobalEmitter {
 
             // ---- Constructors ----
             List<MethodReference> sortedCtors = new ArrayList<>(info.getConstructors());
+            sortedCtors.removeIf(this::isNew);
             sortedCtors.sort(Comparator.comparing(MethodReference::toString));
             List<String> ctorPtrs = new ArrayList<>();
             int constructorSlot = 0;
@@ -4692,18 +4832,20 @@ public class LlvmGlobalEmitter {
             // read-only metadata and stays `constant`. @strbytes_* / @jstr_* are
             // also immutable (String contents never change after construction).
             String instanceVtable = vtableNames.get(className);
+            String pad = narrow ? ", i32 0" : "";
             sb.append(classVarName).append(" = global %ReflectionClass { i32 0, i32 0, i32 0, i32 0")
-                .append(", %ReflectionClass* ").append(superClassPtr)
-                .append(", %ReflectionClass** ").append(ifacesArray)
-                .append(", %ReflectionMethod** ").append(methodsArray)
-                .append(", %ReflectionField** ").append(fieldsArray)
-                .append(", %ReflectionConstructor** ").append(ctorsArray)
+                .append(", %ReflectionClass* ").append(superClassPtr).append(pad)
+                .append(", %ReflectionClass** ").append(ifacesArray).append(pad)
+                .append(", %ReflectionMethod** ").append(methodsArray).append(pad)
+                .append(", %ReflectionField** ").append(fieldsArray).append(pad)
+                .append(", %ReflectionConstructor** ").append(ctorsArray).append(pad)
                 .append(", i32 ").append(accessFlags)
                 .append(", i32 ").append(objectSize)
-                .append(", i8* ").append(ensureStringConstantPtr(strConsts, className))
+                .append(", i8* ").append(ensureStringConstantPtr(strConsts, className)).append(pad)
                 .append(instanceVtable != null && !isPrimitive && !isArrayPseudoClass
-                    ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null")
-                .append(isPrimitive ? ", i8* inttoptr (i64 1 to i8*)" : ", i8* null")
+                    ? ", i8* bitcast (%JNativeVTable* " + instanceVtable + " to i8*)" : ", i8* null").append(pad)
+                // C reads the whole slot, Java only its first byte.
+                .append(isPrimitive ? ", i8* inttoptr (i64 " + (bigEndian ? 1L << 56 : 1) + " to i8*)" : ", i8* null").append(pad)
                 .append(", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0")
                 .append(", [").append(JNativeLayout.JN_CLASS_RESERVED_SLOTS).append(" x i32] zeroinitializer")
                 .append(" }, align 16\n");
@@ -5551,7 +5693,7 @@ public class LlvmGlobalEmitter {
         boolean isStatic = mn != null && mn.isStatic();
 
         StringBuilder sb = new StringBuilder();
-        sb.append("define i8* @").append(adaptorName).append("(i8* %obj, i8** %args) {\n");
+        sb.append("define i8* @").append(adaptorName).append("(i8* %obj, i8** %args)").append(adaptorAttributes).append(" {\n");
 
         List<String> argLoads = new ArrayList<>();
         for (int i = 0; i < paramTypes.size(); i++) {
@@ -5635,23 +5777,26 @@ public class LlvmGlobalEmitter {
         List<Type> paramTypes = TypeResolver.descToParamTypes(desc);
 
         StringBuilder sb = new StringBuilder();
-        sb.append("define i8* @").append(adaptorName).append("(i8** %args) {\n");
+        sb.append("define i8* @").append(adaptorName).append("(i8** %args)").append(adaptorAttributes).append(" {\n");
         String vtableName = getVtableName(className);
         boolean counted = vtableName != null && hasCountHeader(className);
         if (counted) sb.append("  %root = call i8** @__jnative_rc_frame_enter(i32 1)\n");
-        sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
+        if (counted) {
+            boolean cyclic = module.getRefCountPlan().getCyclicClasses().contains(className);
+            sb.append("  %vtable = bitcast %JNativeVTable* ").append(vtableName).append(" to i8*\n");
+            sb.append("  %obj = call i8* @__jnative_new(i64 ").append(objectSize).append(", i8* %vtable, i32 ")
+                .append(cyclic ? 1 : 0).append(")\n");
+            sb.append("  store i8* %obj, i8** %root\n");
+        } else {
+            sb.append("  %obj = call i8* @__jnative_obj_alloc(i64 ").append(objectSize).append(")\n");
+        }
 
-        if (vtableName != null) {
+        if (vtableName != null && !counted) {
             sb.append("  %vtable_int = ptrtoint %JNativeVTable* ").append(vtableName).append(" to i64\n");
             sb.append("  %vtable_shr = lshr i64 %vtable_int, ").append(JNativeLayout.JN_REF_SHIFT).append("\n");
             sb.append("  %vtable_ref = trunc i64 %vtable_shr to i32\n");
             sb.append("  %vtable_slot = bitcast i8* %obj to i32*\n");
             sb.append("  store i32 %vtable_ref, i32* %vtable_slot\n");
-        }
-        if (counted) {
-            boolean cyclic = module.getRefCountPlan().getCyclicClasses().contains(className);
-            sb.append("  call void @__jnative_rc_birth(i8** %root, i8* %obj, i32 ")
-                .append(cyclic ? 1 : 0).append(")\n");
         }
 
         List<String> argLoads = new ArrayList<>();

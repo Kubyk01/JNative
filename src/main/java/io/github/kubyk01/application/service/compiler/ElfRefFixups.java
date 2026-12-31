@@ -32,7 +32,8 @@ final class ElfRefFixups {
     static void prepatch(Path exe) throws IOException {
         try (FileChannel ch = FileChannel.open(exe, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
             ByteBuffer eh = read(ch, 0, 64);
-            if (eh.getInt(0) != ELF_MAGIC || eh.get(4) != 2 || eh.get(5) != 1 || eh.getShort(16) != ET_EXEC) return;
+            ByteOrder order = eh.get(5) == 2 ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+            if (eh.getInt(0) != ELF_MAGIC || eh.get(4) != 2 || eh.order(order).getShort(16) != ET_EXEC) return;
             long phoff = eh.getLong(32);
             long shoff = eh.getLong(40);
             int phentsize = eh.getShort(54) & 0xffff;
@@ -41,12 +42,12 @@ final class ElfRefFixups {
             int shnum = eh.getShort(60) & 0xffff;
             if (phnum == 0 || shnum == 0) return;
             List<Segment> loads = new ArrayList<>();
-            ByteBuffer ph = read(ch, phoff, phentsize * phnum);
+            ByteBuffer ph = read(ch, phoff, phentsize * phnum).order(order);
             for (int i = 0; i < phnum; i++) {
                 int b = i * phentsize;
                 if (ph.getInt(b) == PT_LOAD) loads.add(new Segment(ph.getLong(b + 16), ph.getLong(b + 8), ph.getLong(b + 32)));
             }
-            ByteBuffer sh = read(ch, shoff, shentsize * shnum);
+            ByteBuffer sh = read(ch, shoff, shentsize * shnum).order(order);
             long[] table = null;
             long[] count = null;
             for (int type : new int[]{SHT_DYNSYM, SHT_SYMTAB}) {
@@ -56,7 +57,7 @@ final class ElfRefFixups {
                     int link = sh.getInt(b + 40);
                     if (link <= 0 || link >= shnum) continue;
                     int lb = link * shentsize;
-                    long[][] found = findSymbols(ch, sh.getLong(b + 24), sh.getLong(b + 32),
+                    long[][] found = findSymbols(ch, order, sh.getLong(b + 24), sh.getLong(b + 32),
                         sh.getLong(lb + 24), sh.getLong(lb + 32));
                     if (table == null) table = found[0];
                     if (count == null) count = found[1];
@@ -67,9 +68,9 @@ final class ElfRefFixups {
             long tableOffset = fileOffset(loads, table[0], table[1]);
             long countOffset = fileOffset(loads, count[0], Long.BYTES);
             if (tableOffset < 0 || countOffset < 0) return;
-            long n = read(ch, countOffset, Long.BYTES).getLong(0);
+            long n = read(ch, countOffset, Long.BYTES).order(order).getLong(0);
             if (n <= 0 || n > table[1] / FIXUP_SIZE || n * FIXUP_SIZE > Integer.MAX_VALUE) return;
-            ByteBuffer fixups = read(ch, tableOffset, (int) (n * FIXUP_SIZE));
+            ByteBuffer fixups = read(ch, tableOffset, (int) (n * FIXUP_SIZE)).order(order);
             MappedByteBuffer[] mapped = new MappedByteBuffer[loads.size()];
             int shift = JNativeLayout.JN_REF_SHIFT;
             int kept = 0;
@@ -81,7 +82,7 @@ final class ElfRefFixups {
                     if (mapped[seg] == null) {
                         Segment s = loads.get(seg);
                         mapped[seg] = ch.map(FileChannel.MapMode.READ_WRITE, s.offset(), s.fileSize());
-                        mapped[seg].order(ByteOrder.LITTLE_ENDIAN);
+                        mapped[seg].order(order);
                     }
                     mapped[seg].putInt((int) (slot - loads.get(seg).vaddr()), (int) (target >>> shift));
                     continue;
@@ -94,7 +95,7 @@ final class ElfRefFixups {
                 if (m != null) m.force();
             }
             if (kept > 0) write(ch, tableOffset, fixups.position(0).limit(kept * FIXUP_SIZE));
-            ByteBuffer newCount = ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(0, kept);
+            ByteBuffer newCount = ByteBuffer.allocate(Long.BYTES).order(order).putLong(0, kept);
             write(ch, countOffset, newCount);
             ch.force(false);
             System.out.println("Prepatched " + (n - kept) + " compressed reference fixup(s), "
@@ -102,11 +103,12 @@ final class ElfRefFixups {
         }
     }
 
-    private static long[][] findSymbols(FileChannel ch, long symOffset, long symSize, long strOffset, long strSize)
+    private static long[][] findSymbols(FileChannel ch, ByteOrder order,
+                                        long symOffset, long symSize, long strOffset, long strSize)
             throws IOException {
         long[][] out = new long[2][];
         if (symSize <= 0 || symSize > Integer.MAX_VALUE || strSize <= 0 || strSize > Integer.MAX_VALUE) return out;
-        ByteBuffer syms = ch.map(FileChannel.MapMode.READ_ONLY, symOffset, symSize).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer syms = ch.map(FileChannel.MapMode.READ_ONLY, symOffset, symSize).order(order);
         ByteBuffer strs = ch.map(FileChannel.MapMode.READ_ONLY, strOffset, strSize);
         byte[] table = TABLE.getBytes(StandardCharsets.US_ASCII);
         byte[] count = COUNT.getBytes(StandardCharsets.US_ASCII);

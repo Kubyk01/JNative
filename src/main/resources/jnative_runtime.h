@@ -272,6 +272,13 @@
 #  include <dlfcn.h>
 #endif
 
+/* Linkage of a slow path: code that the JIT builds calls it in the program instead of copying it. */
+#ifdef JN_JIT
+#define JN_SLOW
+#else
+#define JN_SLOW static
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -537,21 +544,27 @@ struct ReflectionConstructor {
  * forcing an extension every time the JDK adds another transient
  * cache field.
  */
+/* The offsets are the same everywhere, so a 32-bit pointer takes 8 bytes as well. */
+#if UINTPTR_MAX > 0xffffffff
+#define JN_HALF(field)
+#else
+#define JN_HALF(field) uint32_t field##_half;
+#endif
 struct ReflectionClass {
     uint32_t                klass;
     uint32_t                rc;                         /* +4    RC word                        */
     jn_ref_t                name;                       /* +8    Java String | 0                */
     jn_ref_t                superclass_ref;             /* +12   Java view of superclass        */
-    ReflectionClass*        superclass;                 /* +16                                  */
-    ReflectionClass**       interfaces;                 /* +24                                  */
-    ReflectionMethod**      methods;                    /* +32                                  */
-    ReflectionField**       fields;                     /* +40                                  */
-    ReflectionConstructor** constructors;               /* +48                                  */
+    ReflectionClass*        superclass; JN_HALF(superclass) /* +16                                  */
+    ReflectionClass**       interfaces; JN_HALF(interfaces) /* +24                                  */
+    ReflectionMethod**      methods; JN_HALF(methods)       /* +32                                  */
+    ReflectionField**       fields; JN_HALF(fields)         /* +40                                  */
+    ReflectionConstructor** constructors; JN_HALF(constructors)/* +48                                  */
     int                     modifiers;                  /* +56                                  */
     int                     object_size;                /* +60                                  */
-    const char*             cname;                      /* +64   C string                       */
-    void*                   vtable;                     /* +72   %JNativeVTable* of instances   */
-    void*                   primitive;                  /* +80                                  */
+    const char*             cname; JN_HALF(cname)           /* +64   C string                       */
+    void*                   vtable; JN_HALF(vtable)         /* +72   %JNativeVTable* of instances   */
+    void*                   primitive; JN_HALF(primitive)   /* +80                                  */
     jn_ref_t                class_loader;               /* +88                                  */
     jn_ref_t                module;                     /* +92                                  */
     jn_ref_t                component_type;             /* +96                                  */
@@ -721,6 +734,11 @@ typedef struct {
 
 extern JNativeFunctionEntry jnative_function_index[]     JNATIVE_WEAK;
 extern const int64_t        jnative_function_index_size  JNATIVE_WEAK;
+
+/* The entry of a row from __jnative_function_row; hot reload adds rows after those of the image. */
+const JNativeFunctionEntry* __jnative_function_entry(int64_t row);
+/* Name, descriptor and access flags of a row that hot reload added; 0 for a row of the image. */
+int __jnative_function_added(int64_t row, const char** method, const char** descriptor, int32_t* access);
 
 /* ---- Lazy <clinit> map ---------------------------------------------- */
 
@@ -912,7 +930,39 @@ extern void* __jnative_string_intern(void* this_str);
 
 /* ---- Type identity and dispatch ------------------------------------ */
 
-extern int   __jnative_instanceof(void* obj, void** type_info);
+extern _Bool __jnative_instanceof(void* obj, void** type_info);
+
+/* The class object of what obj is an instance of. Object.c knows it for each vtable. */
+extern void* __jnative_class_of(void* obj);
+extern void* __jnative_class_of_vtable(void* vtable);
+
+/* What type checks found out: a table of pairs of a type (its __type_info_* list, or its class object for
+ * java.lang.Class) and a class word. Both are aligned, so a pair fits into 64 bits and the lowest one is
+ * free: it is set if the answer is no. */
+#define JN_PAIR_BITS 14
+extern uint64_t jn_type_pairs[(size_t)1 << JN_PAIR_BITS];
+
+static inline __attribute__((always_inline)) uint64_t jn_type_key(const void* type, jn_ref_t cls)
+{
+    return (uint64_t)(uintptr_t)type << (32 - JN_REF_SHIFT) | cls;
+}
+
+static inline __attribute__((always_inline)) uint64_t* jn_type_slot(uint64_t key)
+{
+    return &jn_type_pairs[key * 0x9E3779B97F4A7C15ull >> (64 - JN_PAIR_BITS)];
+}
+
+/* 0 is yes, 1 is no, and anything else means that nobody knows yet. */
+static inline __attribute__((always_inline)) uint64_t jn_type_look(uint64_t key)
+{
+    return __atomic_load_n(jn_type_slot(key), __ATOMIC_RELAXED) ^ key;
+}
+
+static inline int jn_type_keep(uint64_t key, int yes)
+{
+    __atomic_store_n(jn_type_slot(key), key | !yes, __ATOMIC_RELAXED);
+    return yes;
+}
 extern int   __jnative_catch_matches(void* exc, void* type_info);
 extern void* __jnative_get_exception_object(void);
 extern void** __jnative_lookup_itable(JNativeIfaceMap* ifacemap, int32_t iface_id);
@@ -1061,13 +1111,8 @@ extern void __jnative_dtor_unclaim(void* this_obj);
 extern void __jnative_free(void* p);
 extern void __jnative_free_fast(void* p);
 extern void __jnative_free_plain(void* p);
-extern void    __jnative_share(void* p);
 extern int32_t __jnative_release_owner(void* p);
 extern int32_t __jnative_release_owner_object(void* p);
-extern int64_t __jnative_region_enter(void);
-extern void    __jnative_region_leave(int64_t h);
-extern void    __jnative_region_free(int64_t h);
-extern void*   __jnative_region_alloc(size_t size);
 extern void    __jnative_main_exit(void);
 extern void    __jnative_rc_store_fresh(void* slot, void* value, void* self);
 extern void    __jnative_require_box_flag(int32_t flag);
@@ -1082,13 +1127,10 @@ extern void    __jnative_rc_inc(void* p);
 extern void    __jnative_rc_pin(void* p);
 extern void    __jnative_rc_capture(void* closure, void* value);
 extern void    __jnative_rc_dec(void* p);
-extern void    __jnative_rc_hold(void** hold, void* object);
 extern void**  __jnative_rc_forward_enter(void);
 extern void    __jnative_rc_forward(void** frame, void* ret);
 extern void    __jnative_rc_thread_attach(void);
 extern void    __jnative_rc_thread_exit(void);
-extern void    __jnative_rc_drop(void* p);
-extern void    __jnative_rc_temp_dead(void* p);
 extern void**  __jnative_rc_frame_enter(int32_t n);
 extern void    __jnative_rc_frame_exit(void** holds, int32_t n, void* ret);
 extern void    __jnative_rc_return_born(void** holds, int32_t n, void* ret);
@@ -1118,17 +1160,10 @@ extern void*   __jnative_rc_cae_ref(void* slot, void* expected, void* desired, v
 extern void*   __jnative_rc_cae_in_ref(void* slot, void* expected, void* desired, void** hold, void* self);
 extern int32_t __jnative_rc_cas_in_ref(void* slot, void* expected, void* desired, void* self);
 extern void*   __jnative_rc_swap_in_ref(void* slot, void* value, void** hold, void* self);
-extern void    __jnative_ref_acquire(void* self, void* v);
-extern void    __jnative_ref_release(void* self, void* v);
-extern void    __jnative_ref_acquire_at(void* self, void* slot, void* v);
-extern void    __jnative_ref_release_at(void* self, void* slot, void* v);
 extern int32_t __jnative_rc_cas_in(void** addr, void* expected, void* desired, void* self);
 extern void*   __jnative_rc_swap_in(void** addr, void* value, void** hold, void* self);
-extern void    __jnative_array_born(void* arr);
-extern void    __jnative_rc_cloned(void* copy);
+extern void    __jnative_rc_cloned(void* copy, void* original);
 extern int32_t __jnative_rc_array_copy(void* src, int32_t srcPos, void* dest, int32_t destPos, int32_t length);
-extern void    __jnative_replace_array(void* owner, void* old, void* replacement, int32_t mode);
-extern int32_t __jnative_container_detach_clone(void* clone);
 extern void    __jnative_ebr_pin(void);
 extern void    __jnative_ebr_unpin(void);
 extern void    __jnative_ebr_retire(void* old);
@@ -1360,8 +1395,6 @@ extern void* __jnative_concat_strings(int count, ...);
 
 extern void* __jnative_value_to_string_int(int32_t v);
 extern void* __jnative_value_to_string_long(int64_t v);
-extern void* __jnative_value_to_string_float(float v);
-extern void* __jnative_value_to_string_double(double v);
 extern void* __jnative_value_to_string_boolean(int32_t v);
 extern void* __jnative_value_to_string_char(int32_t v);
 extern void* __jnative_value_to_string_byte(int32_t v);
@@ -1514,10 +1547,11 @@ static inline void* jnative_lookup_class_vtable(ReflectionClass* cls)
 
 /* ---- Object allocation ---------------------------------------------- */
 
-extern void __jnative_native_born(void* obj);
-extern void __jnative_rc_conservative(void* obj);
-extern void* __jnative_obj_alloc(size_t size);
-extern void __jnative_obj_free(void* p);
+extern void* __jnative_obj_alloc(uint64_t size);
+// What native code creates is as young as any other object: it needs no counting and is never freed by hand.
+// References go in with __jnative_rc_store_fresh.
+extern void* __jnative_native_new(size_t size, void* vtable);
+extern void* __jnative_native_array(void* mirror, int32_t length, int32_t elem_size);
 
 static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
                                                   size_t min_size)
@@ -1528,18 +1562,8 @@ static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
     if (size < min_size) size = min_size;
     if (size < OBJECT_HEADER_SIZE) size = OBJECT_HEADER_SIZE;
 
-    void* obj = __jnative_obj_alloc(size);
-    if (obj == NULL) return NULL;
-
     void* vt = jnative_lookup_class_vtable(cls);
-    if (vt == NULL) {
-        __jnative_obj_free(obj);
-        return NULL;
-    }
-    jn_obj_set_class(obj, vt);
-    __jnative_rc_conservative(obj);
-    __jnative_native_born(obj);
-    return obj;
+    return vt == NULL ? NULL : __jnative_native_new(size, vt);
 }
 
 static inline void* jnative_alloc_object(ReflectionClass* cls)
@@ -1596,22 +1620,11 @@ static inline void* jnative_array_alloc_raw(ReflectionClass* cls,
     return arr;
 }
 
-static inline void* jnative_array_alloc_ex(ReflectionClass* cls, int32_t length,
-                                           int32_t elem_size, int prefixed) {
-    void* arr = jnative_array_alloc_raw(cls, length, elem_size, prefixed);
-    if (!arr) return NULL;
-    __jnative_array_born(arr);
-    __jnative_native_born(arr);
-    return arr;
-}
-
 static inline void* jnative_array_alloc_with_class(ReflectionClass* cls,
                                                    int32_t length,
                                                    int32_t elem_size)
 {
-    int prefixed = JN_ARR_PREFIXED && cls != NULL && cls->cname != NULL && cls->cname[0] == '['
-        && (cls->cname[1] == 'L' || cls->cname[1] == '[');
-    return jnative_array_alloc_ex(cls, length, elem_size, prefixed);
+    return __jnative_native_array(cls, length, elem_size);
 }
 
 static inline void* jnative_array_alloc(const char* klass_name,
@@ -1692,15 +1705,13 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
     void* holder = jnative_alloc_object(h_cls);
     if (holder == NULL) return NULL;
     void* host = jnative_string(hostname);
-    __jnative_rc_inc(host);
-    JN_SET_FIELD_REF(holder, o_orig, host);
-    __jnative_rc_inc(host);
-    JN_SET_FIELD_REF(holder, o_host, host);
+    __jnative_rc_store_fresh((char*)holder + o_orig, host, holder);
+    __jnative_rc_store_fresh((char*)holder + o_host, host, holder);
 
     void* ia;
     if (len == 4) {
         ia = jnative_alloc_object(cls);
-        if (ia == NULL) { __jnative_obj_free(holder); return NULL; }
+        if (ia == NULL) return NULL;
         *(int32_t*)((char*)holder + o_addr) = (int32_t)(((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
                                                        | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3]);
         *(int32_t*)((char*)holder + o_family) = 1;
@@ -1708,20 +1719,17 @@ static inline void* jnative_make_inet_address(const uint8_t* bytes, int len, con
         ReflectionClass* h6_cls = jnative_class_by_name("java/net/Inet6Address$Inet6AddressHolder");
         int o_holder6 = jnative_field_offset(cls, "holder6");
         int o_ip = jnative_field_offset(h6_cls, "ipaddress");
-        if (o_holder6 < 0 || o_ip < 0) { __jnative_obj_free(holder); return NULL; }
+        if (o_holder6 < 0 || o_ip < 0) return NULL;
         void* holder6 = jnative_alloc_object(h6_cls);
-        if (holder6 == NULL) { __jnative_obj_free(holder); return NULL; }
+        if (holder6 == NULL) return NULL;
         ia = jnative_alloc_object(cls);
-        if (ia == NULL) { __jnative_obj_free(holder); __jnative_obj_free(holder6); return NULL; }
+        if (ia == NULL) return NULL;
         void* ip = jnative_byte_array(bytes, 16);
-        __jnative_rc_inc(ip);
-        JN_SET_FIELD_REF(holder6, o_ip, ip);
+        __jnative_rc_store_fresh((char*)holder6 + o_ip, ip, holder6);
         *(int32_t*)((char*)holder + o_family) = 2;
-        __jnative_rc_inc(holder6);
-        JN_SET_FIELD_REF(ia, o_holder6, holder6);
+        __jnative_rc_store_fresh((char*)ia + o_holder6, holder6, ia);
     }
-    __jnative_rc_inc(holder);
-    JN_SET_FIELD_REF(ia, o_holder, holder);
+    __jnative_rc_store_fresh((char*)ia + o_holder, holder, ia);
     return ia;
 }
 
@@ -1734,8 +1742,7 @@ static inline void* jnative_ref_array_of_class(void** items, int32_t count,
     if (count > 0) {
         for (int32_t i = 0; i < count; i++) {
             void* item = (items != NULL) ? items[i] : NULL;
-            __jnative_rc_inc(item);
-            jn_arr_put(arr, i, item);
+            __jnative_rc_store_fresh(&jn_arr_slots(arr)[i], item, arr);
         }
     }
     return arr;

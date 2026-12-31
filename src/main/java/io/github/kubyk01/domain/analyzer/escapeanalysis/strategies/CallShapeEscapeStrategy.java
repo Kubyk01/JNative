@@ -42,6 +42,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -86,7 +87,12 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
     private static final int FULL = 1;
     private static final int DEEP = 2;
     private static final int READ = 4;
-    private static final int CONTEXT_BUDGET = 50_000;
+    /**
+     * Functions are specialised in groups by class. Each group has its own cache and budget and runs in one
+     * thread, because the result of a context depends on what was cached or in progress before it.
+     */
+    private static final int CONTEXT_GROUPS = 64;
+    private static final int CONTEXT_BUDGET = 4_000;
     private static final int CONTEXT_DEPTH = 12;
     private static final int CONTEXT_ROUNDS = 8;
     private static final Object[] NO_CONSTS = new Object[0];
@@ -533,8 +539,9 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
         private AtomicReferenceArray<long[]> into;
         private AtomicReferenceArray<long[]> fieldFacts;
         private AtomicReferenceArray<Sum[]> overrides;
-        private final Map<String, Sum> contexts = new ConcurrentHashMap<>();
-        private final AtomicInteger budget = new AtomicInteger(CONTEXT_BUDGET);
+        private final ThreadLocal<Map<String, Sum>> contexts = ThreadLocal.withInitial(HashMap::new);
+        private final ThreadLocal<int[]> budget = ThreadLocal.withInitial(() -> new int[1]);
+        private final AtomicInteger contextCount = new AtomicInteger();
         private int[][] callers;
 
         Solver(Module module, DependencyResolver resolver, Scheduler scheduler) {
@@ -587,7 +594,7 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
                 solveMasks(all);
             }
             System.out.println("Escape: " + specialised + " call site(s) specialised by constant arguments, "
-                + contexts.size() + " context(s)");
+                + contextCount + " context(s)");
 
             EscapeAnalysisResult result = new EscapeAnalysisResult();
             String dbgFilter = System.getenv("JN_OWN_DEBUG");
@@ -1827,7 +1834,19 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
             int[] dirty = all;
             while (dirty.length > 0) dirty = callersOf(parallel(dirty, this::updateSens));
             overrides = new AtomicReferenceArray<>(all.length);
-            parallel(all, this::computeOverrides);
+            List<List<Integer>> groups = new ArrayList<>();
+            for (int g = 0; g < CONTEXT_GROUPS; g++) groups.add(new ArrayList<>());
+            for (int i : all) {
+                groups.get(Math.floorMod(Objects.hashCode(bodies.get(i).getOwnerClass()), CONTEXT_GROUPS)).add(i);
+            }
+            parallel(java.util.stream.IntStream.range(0, CONTEXT_GROUPS).toArray(), g -> {
+                contexts.get().clear();
+                budget.get()[0] = CONTEXT_BUDGET;
+                for (int i : groups.get(g)) computeOverrides(i);
+                contextCount.addAndGet(contexts.get().size());
+                contexts.remove();
+                return false;
+            });
             int count = 0;
             for (int i = 0; i < all.length; i++) {
                 Sum[] ov = overrides.get(i);
@@ -1927,13 +1946,13 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
         }
 
         private Sum publish(String key, Sum value) {
-            Sum prev = contexts.putIfAbsent(key, value);
+            Sum prev = contexts.get().putIfAbsent(key, value);
             return prev == null ? value : prev;
         }
 
         private Sum specialize(int g, Object[] c, String[] reason) {
             String key = contextKey(g, c);
-            Sum known = contexts.get(key);
+            Sum known = contexts.get().get(key);
             if (known != null) {
                 if (reason != null) reason[0] = known == NO_GAIN ? "cached no-gain" : "cached context";
                 return known == NO_GAIN ? null : known;
@@ -1962,7 +1981,7 @@ public final class CallShapeEscapeStrategy implements EscapeAnalysisStrategies {
                 if (reason != null) reason[0] = "depth limit";
                 return null;
             }
-            if (budget.decrementAndGet() < 0) {
+            if (--budget.get()[0] < 0) {
                 if (reason != null) reason[0] = "budget exhausted";
                 return null;
             }

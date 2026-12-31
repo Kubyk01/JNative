@@ -1,5 +1,6 @@
 package io.github.kubyk01.application.service.codegen.llvm;
 
+import io.github.kubyk01.application.service.compiler.ApplicationHotCode;
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
@@ -52,6 +53,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 
 @Slf4j
@@ -113,6 +115,46 @@ public class LlvmGenerator implements LlvmGeneratorPort {
     @Override
     public void setClinitSchedule(List<ClinitScheduleEntry> schedule) {
         this.clinitSchedule = (schedule != null) ? schedule : new ArrayList<>();
+    }
+
+    private final Map<String, String> unitOfClass = new HashMap<>();
+    private Set<String> applicationClasses = Set.of();
+
+    public void setApplicationClasses(Set<String> classes) {
+        applicationClasses = classes;
+    }
+    private Map<String, String> knownUnits = Map.of();
+    private String sourceDir;
+    /** Of the running program when this is a reload, otherwise null. */
+    private LlvmGlobalEmitter.Plan runningPlan;
+    private LlvmGlobalEmitter.Plan plan = LlvmGlobalEmitter.Plan.NONE;
+    private List<String> initializedFirst = List.of();
+    private boolean loopEntries;
+
+    @Override
+    public void setReceivers(ReceiverProfile receivers) {
+        globalEmitter.setReceivers(receivers);
+    }
+
+    @Override
+    public void setLoopEntries(boolean loopEntries) {
+        this.loopEntries = loopEntries && HotCode.supports(targetPlatform);
+    }
+
+    @Override
+    public void setNewMethods(Set<String> methods) { globalEmitter.setNewMethods(methods); }
+
+    @Override
+    public void setKnownIds(LlvmGlobalEmitter.Ids ids, String sourceDir) {
+        globalEmitter.setKnownIds(ids);
+        knownUnits = ids.units();
+        this.sourceDir = sourceDir;
+        runningPlan = ids.plan();
+    }
+
+    @Override
+    public LlvmGlobalEmitter.Ids ids() {
+        return globalEmitter.ids(unitOfClass, plan);
     }
 
     @Override
@@ -178,12 +220,16 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             throw new IllegalArgumentException("jnative.llvmUnitBytes must be nonnegative");
         }
         Files.createDirectories(outputDir);
+        if (sourceDir == null) sourceDir = outputDir.toAbsolutePath().toString().replace('\\', '/');
         Path rvas = outputDir.resolve("_ref_fixups.s");
         Files.deleteIfExists(rvas);
         globalEmitter.setRvaOutput(targetPlatform.isWindows() && targetPlatform.triple().startsWith("x86_64-")
                 && !Boolean.getBoolean("jnative.absoluteFixups") ? rvas : null);
         ensureExternalDeclarations();
         generateLambdaAdaptors();
+        initializedFirst = InitializedClasses.apply(module, resolver, scheduler, runningPlan);
+        SafepointPolls.plan(module, resolver, scheduler, globalEmitter.receivers(), runningPlan);
+        if (loopEntries) plan = SafepointPolls.planOf(module, initializedFirst);
         globalEmitter.prepareLayouts();
 
         Path spoolDir = outputDir.resolve(".jnative-spool");
@@ -191,9 +237,14 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Files.createDirectories(spoolDir);
         Path moduleSpool = spoolDir.resolve(".module.body");
         Map<String, Path> classSpools = new LinkedHashMap<>();
+        Map<String, Long> classBytes = new HashMap<>();
+        globalEmitter.setPatchable(HotCode.linux(targetPlatform));
+        globalEmitter.setTarget(targetPlatform);
+        globalEmitter.receivers().setClassSymbols(!targetPlatform.isWindows() && !targetPlatform.isDarwin());
         globalEmitter.setAdaptorSink((className, text) -> {
             try (java.io.Writer w = openSpool(classSpools.computeIfAbsent(className, k -> spoolPath(spoolDir, k)))) {
                 w.write(text);
+                classBytes.merge(className, (long) text.length(), Long::sum);
             } catch (IOException e) {
                 throw new java.io.UncheckedIOException(e);
             }
@@ -223,6 +274,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         preludeDefs.putAll(parseSingleLineDefinitions(extraStructsText));
         preludeDefs.putAll(parseSingleLineDefinitions(structDefs));
         preludeDefs.putAll(parseSingleLineDefinitions(LlvmRuntime.getDeclarations()));
+        preludeDefs.putAll(parseSingleLineDefinitions(LoopEntries.DECLARATIONS));
         globalFunctionDecls.keySet().removeIf(name -> preludeDefs.containsKey("@" + name));
         RegionSet preludeKeys = new RegionSet(preludeDefs.size());
         for (String k : preludeDefs.keySet()) preludeKeys.add(k);
@@ -256,6 +308,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             Path spool = key.isEmpty()
                 ? moduleSpool
                 : classSpools.computeIfAbsent(key, k -> spoolPath(spoolDir, k));
+            for (int i = groupStart; i < groupEnd; i++) classBytes.merge(key, estimatedBytes(toEmit.get(i)), Long::sum);
             ownerGroups.add(new OwnerGroup(groupStart, groupEnd, spool));
             groupStart = groupEnd;
         }
@@ -266,7 +319,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                     for (int i = group.start(); i < group.end(); i++) {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
-                        emitter.setUnwinding(!targetPlatform.isWindows());
+                        emitter.setUnwinding(!NativeAbi.jumpsToHandlers(targetPlatform));
+                        emitter.setPatchable(HotCode.linux(targetPlatform));
+                        emitter.setLoopEntries(loopEntries && HotCode.linux(targetPlatform));
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -392,6 +447,9 @@ public class LlvmGenerator implements LlvmGeneratorPort {
 
         List<AssemblyUnit> assemblies = new ArrayList<>();
         assemblies.add(new AssemblyUnit("_module.ll", moduleTail, null));
+        String lookups = globalEmitter.receivers().unit(), classRefs = globalEmitter.receivers().linkerScript();
+        if (lookups != null) assemblies.add(new AssemblyUnit(ReceiverProfile.UNIT, lookups, null));
+        if (classRefs != null) Files.writeString(outputDir.resolve(ReceiverProfile.LINKER_SCRIPT), classRefs);
         assemblies.addAll(globalUnits);
         moduleTail = null;
 
@@ -423,12 +481,23 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         // generateGlobalDefinitions). Only C references these symbols.
         try (var w = Files.newBufferedWriter(outputDir.resolve("_resources.ll"),
                 StandardCharsets.UTF_8)) {
+            w.write(sourceName(outputDir, outputDir.resolve("_resources.ll")));
             w.write(targetPlatform.preamble());
             w.write("%JNativeResourceEntry = type { i8*, i8*, i32 }\n");
             globalEmitter.writeEmbeddedResources(w);
         }
 
-        List<ClassUnit> classUnits = partitionClassBodies(classSpools, maxUnitBytes);
+        // Keep the application together so the JIT can optimize it without loading the JDK.
+        List<Path> application = new ArrayList<>();
+        for (String name : applicationClasses) {
+            Path spool = classSpools.remove(name);
+            if (spool != null) {
+                application.add(spool);
+                unitOfClass.put(name, ApplicationHotCode.UNIT);
+            }
+        }
+        List<ClassUnit> classUnits = partitionClassBodies(classSpools, classBytes, maxUnitBytes, knownUnits, unitOfClass);
+        if (!application.isEmpty()) classUnits.add(new ClassUnit(ApplicationHotCode.UNIT, application));
         LlvmUtil.parallelMapOrdered(classUnits, scheduler, unit -> {
             try {
                 String body = readClassBodies(unit.bodies());
@@ -439,7 +508,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 String prelude = buildFilteredPrelude(body, externs, preludeDefs, preludeKeys);
                 Path out = outputDir.resolve(unit.name() + ".ll");
                 if (out.getParent() != null) Files.createDirectories(out.getParent());
-                writeLl(out, prelude, externs, body);
+                writeLl(out, sourceName(outputDir, out), prelude, externs, body);
                 List<? extends Path> jnLoop5 = unit.bodies();
                 for (Path source : jnLoop5) {
                     Files.deleteIfExists(source);
@@ -477,7 +546,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                 && !LlvmUtil.containsFunctionDefinition(wrapped[0])) {
             name = name.substring(0, name.length() - ".ll".length()) + LlvmUtil.DATA_IR_SUFFIX;
         }
-        writeLl(outputDir.resolve(name), prelude, wrapped[1], wrapped[0]);
+        writeLl(outputDir.resolve(name), sourceName(outputDir, outputDir.resolve(name)), prelude, wrapped[1], wrapped[0]);
         if (unit.spool() != null) Files.deleteIfExists(unit.spool());
     }
 
@@ -571,9 +640,31 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return null;
     }
 
-    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools,
-                                                       long maxUnitBytes) throws IOException {
+    /**
+     * About how long the text of a function is. The real length would not do: a build that records a profile writes a
+     * bit more than the one that uses it. If they put other classes together, small functions would be inlined at other
+     * places before Clang looks for the counters, and those functions would lose their profile.
+     */
+    private static long estimatedBytes(Function func) {
+        long instructions = 0;
+        for (var block : func.getBlocks()) instructions += block.getInstructions().size();
+        return 200 + 220 * instructions;
+    }
+
+    private static List<ClassUnit> partitionClassBodies(Map<String, Path> classSpools, Map<String, Long> classBytes,
+                                                       long maxUnitBytes, Map<String, String> known,
+                                                       Map<String, String> unitOfClass) {
         List<ClassUnit> units = new ArrayList<>();
+        if (!known.isEmpty()) {
+            // A class that grew must not push others into another unit; new classes get a unit of their own.
+            Map<String, List<Path>> bodiesOf = new TreeMap<>();
+            for (Map.Entry<String, Path> entry : new TreeMap<>(classSpools).entrySet()) {
+                String unit = known.getOrDefault(entry.getKey(), entry.getKey());
+                bodiesOf.computeIfAbsent(unit, k -> new ArrayList<>()).add(entry.getValue());
+            }
+            bodiesOf.forEach((name, paths) -> units.add(new ClassUnit(name, paths)));
+            return units;
+        }
         List<Path> bodies = new ArrayList<>();
         List<Map.Entry<String, Path>> classes = new ArrayList<>(classSpools.entrySet());
         classes.sort(Map.Entry.comparingByKey());
@@ -581,13 +672,14 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         String firstClass = null;
         {
             for (int jnIdx6 = 0; jnIdx6 < classes.size(); jnIdx6++) { Map.Entry<String, Path> entry = ((List<? extends Map.Entry<String, Path>>) classes).get(jnIdx6);
-            long size = Files.size(entry.getValue());
+            long size = classBytes.getOrDefault(entry.getKey(), 0L);
             if (!bodies.isEmpty() && (maxUnitBytes == 0 || size > maxUnitBytes - bytes)) {
                 units.add(new ClassUnit(firstClass, List.copyOf(bodies)));
                 bodies.clear();
                 bytes = 0;
             }
             if (bodies.isEmpty()) firstClass = entry.getKey();
+            unitOfClass.put(entry.getKey(), firstClass);
             bodies.add(entry.getValue());
             bytes += size;
         } }
@@ -1033,11 +1125,11 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             GlobalDecl d = knownGlobals.get(name);
             if (d != null) {
                 if (d.constant) {
-                    sb.append("@").append(name).append(" = external constant ")
+                    sb.append("@").append(name).append(" = external dso_local constant ")
                       .append(d.type).append("\n");
                 } else {
-                    sb.append("@").append(name).append(" = external global ")
-                      .append(d.type).append("\n");
+                    sb.append("@").append(name).append(" = external dso_local global ")
+                      .append(d.type).append(globalEmitter.finalFieldAttribute(name)).append("\n");
                 }
                 continue;
             }
@@ -1048,10 +1140,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             }
             Function func = module.getFunction(name);
             if (func != null) {
-                String stub = func.getEntryBlock() == null && name.startsWith("__jnative_fn_")
-                    ? weakNativeStub(name, bodyContent, adapters)
-                    : null;
-                sb.append(stub != null ? stub : emitDeclaration(func));
+                // _module.ll has the default of a native method. The linker imports nothing for a name that is defined here.
+                sb.append(emitDeclaration(func));
+                continue;
+            }
+            if (name.startsWith(ReceiverProfile.LOOKUP)) {
+                sb.append("declare i8* @").append(name).append("(%JNativeVTable*)\n");
+                continue;
+            }
+            if (name.startsWith(ReceiverProfile.CHECK)) {
+                sb.append("declare i1 @").append(name).append("(%JNativeVTable*, i64)\n");
+                continue;
+            }
+            if (name.equals(ReceiverProfile.NO_POLL)) {
+                sb.append("declare void @").append(name).append("() \"call-inline-cost\"=\"0\"\n");
                 continue;
             }
             if (name.startsWith("refclass_")) {
@@ -1078,8 +1180,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         "__jnative_fn_java_lang_Double_doubleToRawLongBits__D_J",
         "__jnative_fn_java_lang_Double_longBitsToDouble__J_D");
 
-    // Natives that only touch memory, their return root or immortal class metadata. They keep the
-    // safepoint of a native call, so spin loops still acknowledge, but need no frame.
+    // Natives that only touch memory, their return root or immortal class metadata. They need no frame,
+    // and no safepoint either: the loops around them have one.
     private static final java.util.regex.Pattern FRAMELESS_NATIVES = java.util.regex.Pattern.compile(
         "__jnative_fn_(?:jdk_internal_misc_Unsafe_(?:"
             + "(?:get|put|compareAndSet|compareAndExchange|weakCompareAndSet|getAndSet|getAndAdd)"
@@ -1159,7 +1261,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             wrappers.append("define linkonce_odr hidden ").append(ret).append(" @").append(wrapped)
                 .append("(").append(formals).append(") {\n");
             boolean light = FRAMELESS_NATIVES.matcher(name).matches();
-            wrappers.append(light ? "  call void @__jnative_rc_poll()\n" : "  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
+            if (!light) wrappers.append("  %jn_nf = call i32 @__jnative_rc_native_enter()\n");
             boolean isVoid = "void".equals(ret);
             wrappers.append("  ").append(isVoid ? "" : "%jn_r = ").append("call ").append(ret).append(" @").append(name)
                 .append("(").append(actuals).append(")\n");
@@ -1314,11 +1416,18 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         return stub != null || extra.isEmpty() ? stub : weakNativeStub(name, extra);
     }
 
-    private static void writeLl(Path out, String prelude, String externs, String body) throws IOException {
+    /** Profiles, promoted names and hot reload identify a unit by this name, wherever its text lies. */
+    private String sourceName(Path outputDir, Path out) {
+        return "source_filename = \"" + sourceDir + "/" + outputDir.relativize(out).toString().replace('\\', '/') + "\"\n";
+    }
+
+    private void writeLl(Path out, String source, String prelude, String externs, String body) throws IOException {
+        NativeAbi abi = new NativeAbi(targetPlatform);
         try (var w = Files.newBufferedWriter(out, StandardCharsets.UTF_8)) {
-            w.write(prelude);
-            w.write(externs);
-            w.write(body);
+            w.write(source);
+            w.write(abi.adapt(prelude));
+            w.write(abi.adapt(externs));
+            w.write(abi.adapt(body));
         }
     }
 
@@ -1587,7 +1696,6 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             if (epollWait) sb.append("  %blocked = call i8* @__jnative_block_begin()\n");
             sb.append("  %r = call ").append(nativeRet).append(" %fn(").append(args).append(")\n");
             if (epollWait) sb.append("  call void @__jnative_block_end(i8* %blocked)\n");
-            if ("i8*".equals(ret)) sb.append("  call void @__jnative_rc_temp_dead(i8* %r)\n");
             if (boolRet) {
                 sb.append("  %b = icmp ne i8 %r, 0\n");
                 sb.append("  ret i1 %b\n");
@@ -1672,9 +1780,19 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         sb.append("define void @__jnative_run_all_initializers() {\n");
 
         String stringClinitName = "fn_java_lang_String__clinit____V";
+        String unsafeConstantsClinitName =
+            "fn_jdk_internal_misc_UnsafeConstants__clinit____V";
+        for (String base : List.of(unsafeConstantsClinitName, stringClinitName)) {
+            Function f = module.getFunction(base);
+            if (!clinitWrappers.containsKey(base) && f != null && f.getEntryBlock() != null)
+                sb.append("  call void @").append(base).append("()\n");
+        }
+        for (String wrapper : initializedFirst) sb.append("  call void @").append(wrapper).append("()\n");
+
         Function stringClinit = module.getFunction(stringClinitName);
         if (stringClinit != null && stringClinit.getEntryBlock() != null) {
-            sb.append("  call void @").append(eagerTarget(stringClinitName)).append("()\n");
+            if (clinitWrappers.containsKey(stringClinitName))
+                sb.append("  call void @").append(eagerTarget(stringClinitName)).append("()\n");
         } else {
             log.warn("java.lang.String.<clinit> is missing from the module; "
                 + "COMPACT_STRINGS will default to false and every String.length() "
@@ -1686,8 +1804,6 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         String systemClinitName = "fn_java_lang_System__clinit____V";
         String propsClinitName  = "fn_java_util_Properties__clinit____V";
         String unsafeClinitName = "fn_jdk_internal_misc_Unsafe__clinit____V";
-        String unsafeConstantsClinitName =
-            "fn_jdk_internal_misc_UnsafeConstants__clinit____V";
         String chmClinitName    = "fn_java_util_concurrent_ConcurrentHashMap__clinit____V";
         String arraysClinitName = "fn_jdk_internal_util_ArraysSupport__clinit____V";
         String setJlaName       = "fn_java_lang_System_setJavaLangAccess___V";

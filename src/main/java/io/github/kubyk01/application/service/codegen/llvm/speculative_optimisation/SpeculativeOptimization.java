@@ -3,12 +3,21 @@ package io.github.kubyk01.application.service.codegen.llvm.speculative_optimisat
 import io.github.kubyk01.domain.ir.*;
 
 import java.util.StringJoiner;
+import java.util.regex.Pattern;
 
 import static io.github.kubyk01.application.service.codegen.llvm.LlvmTypeMapper.toLlvmType;
 
 /** One exact argument tuple per thread and method. Deopt happens before any Java work. */
 public final class SpeculativeOptimization {
+    private static final Pattern WRAPPED = Pattern.compile("(?m)^(define [^\\n]*@([\\w.$]+)\\([^\\n]*\\n)entry:\\n"
+        + "  %state = load i8, i8\\* @__jn_spec\\.\\2\\.state\\n[\\s\\S]*?^define internal [^\\n]*@__jn_spec\\.\\2\\.body\\([^\\n]*\\n");
+
     private SpeculativeOptimization() {}
+
+    /** The functions of a unit as they were: code that is loaded into a running program cannot have thread-local variables. */
+    public static String remove(String unit) {
+        return unit.contains("@__jn_spec.") ? WRAPPED.matcher(unit).replaceAll("$1") : unit;
+    }
 
     private static boolean scalar(Type type) {
         return type.isPrimitive() && !type.isVoid();
@@ -76,7 +85,7 @@ public final class SpeculativeOptimization {
                 arg = "%bits" + i;
                 type = bits;
             }
-            globals.append(key).append(" = private thread_local global ").append(type).append(" 0\n");
+            globals.append(key).append(" = internal thread_local global ").append(type).append(" 0\n");
             guard.append("  %old").append(i).append(" = load ").append(type).append(", ")
                     .append(type).append("* ").append(key).append("\n")
                     .append("  %eq").append(i).append(" = icmp eq ").append(type).append(" ")
@@ -124,8 +133,8 @@ public final class SpeculativeOptimization {
                   ret $ret %fresh
                 }
 
-                $base.state = private thread_local global i8 0
-                $base.value = private thread_local global $ret zeroinitializer
+                $base.state = internal thread_local global i8 0
+                $base.value = internal thread_local global $ret zeroinitializer
                 """.replace("$guard", guard).replace("$match", match).replace("$save", save)
                 .replace("$args", args.toString()).replace("$ret", result).replace("$base", base);
         return signature + wrapper + globals + "\ndefine internal " + result + " " + base

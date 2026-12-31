@@ -9,8 +9,12 @@
 #include <time.h>
 
 void* __jnative_block_begin(void);
+#if defined(__linux__)
+int jn_turn_keeps(int fd);
+#else
+#define jn_turn_keeps(fd) 0
+#endif
 void  __jnative_block_end(void* token);
-void  __jnative_wait_prepare(void);
 #define JN_BLOCKING(expr) __extension__ ({ void* jn_bt__ = __jnative_block_begin(); __typeof__(expr) jn_br__ = (expr); __jnative_block_end(jn_bt__); jn_br__; })
 
 #ifdef _WIN32
@@ -396,7 +400,12 @@ static inline void* jn_vm_reserve_at(void* addr, size_t size) {
     return p;
 }
 static inline void jn_vm_discard(void* p, size_t size) {
-    madvise(p, size, MADV_DONTNEED);
+    // The heap counts in pages of 4 KB; the kernel's may be larger, and only whole ones may go.
+    static uintptr_t known;
+    uintptr_t page = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (page == 0) __atomic_store_n(&known, page = (uintptr_t)sysconf(_SC_PAGESIZE), __ATOMIC_RELAXED);
+    uintptr_t from = ((uintptr_t)p + page - 1) & ~(page - 1), to = ((uintptr_t)p + size) & ~(page - 1);
+    if (from < to) madvise((void*)from, to - from, MADV_DONTNEED);
 }
 #endif
 
@@ -426,6 +435,18 @@ static inline int64_t jn_thread_id(jn_thread_t t) {
 
 #ifndef JN_DEFAULT_STACK_SIZE
 #define JN_DEFAULT_STACK_SIZE (1024 * 1024)
+#endif
+
+/* The generated code calls setjmp itself. Not every C library has one that it can call like a function. */
+#include <setjmp.h>
+#if (defined(_WIN32) && !defined(__x86_64__)) || defined(__arm__)
+#  define JN_OWN_SETJMP 1
+int __jnative_setjmp(void* buf) __attribute__((returns_twice));
+void __jnative_longjmp(void* buf, int value) __attribute__((noreturn));
+#  undef setjmp
+#  undef longjmp
+#  define setjmp(buf) __jnative_setjmp(buf)
+#  define longjmp(buf, value) __jnative_longjmp(buf, value)
 #endif
 
 #endif

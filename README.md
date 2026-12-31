@@ -40,7 +40,7 @@ JNative operates on JVM bytecode and can target code produced by:
 - **JDK 21+** to run the JNative CLI.
 - **Clang** (primary) or **GCC** (fallback) to compile the C runtime and LLVM IR.
 
-## Supported Target Platforms
+## Target platforms
 
 The target is selected with `--target` and/or `--data-layout`, or auto-detected from `os.name` and `os.arch`.
 
@@ -54,7 +54,31 @@ The target is selected with `--target` and/or `--data-layout`, or auto-detected 
 | s390x | `s390x-ibm-linux-gnu` |
 | ARMv7 | `armv7-unknown-linux-gnueabihf` |
 
-The target triple determines the default data layout. `--data-layout` overrides it independently for custom ABIs, such as a non-default code model, soft-float, or unusual pointer width.
+These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout.
+
+Every glibc Linux, MSVC Windows and macOS target in the table is built with JIT and hot reload. x86-64 glibc Linux optimizes groups of methods from the whole program. The other targets optimize the methods of the application with the LLVM library of the machine that runs the program.
+
+| Target | Needs |
+| --- | --- |
+| Linux | LLVM 19 or newer as `libLLVM` at run time, except on x86-64, where the program contains it |
+| Windows x64 and ARM64 | `%ProgramFiles%\LLVM\bin\LLVM-C.dll` at run time |
+| Windows i686 | a 32-bit LLVM library, named by `JN_LLVM_LIBRARY`; the official installation has none |
+| macOS | an SDK in `JNATIVE_SYSROOT` when you build on another system; Homebrew's `llvm` at run time |
+| POWER and s390x | a Clang with these backends, which the official Windows installation lacks |
+| Big-endian POWER | GNU ld for `powerpc64-linux-gnu`; LLD does not support this ABI, so there is no LTO |
+
+A program without a usable LLVM library keeps its ahead-of-time code. Set `JN_LLVM_LIBRARY` to choose another library.
+
+A test program with exceptions, virtual calls, objects and texts was checked against Java on these targets, with the JIT on and off, and with a reload there and back:
+
+| Target | Checked |
+| --- | --- |
+| Linux x86-64 and i686, Windows x64 and i686 | on real hardware |
+| Linux AArch64, ARMv7, RISC-V, POWER (both byte orders), s390x | in QEMU |
+| Windows ARM64 | in QEMU with Wine |
+| macOS (both processors) | only compiled and linked, **never run** |
+
+The Java heap is limited to 32 GB, on 32-bit targets to what the address space holds.
 
 ## Usage
 
@@ -180,6 +204,45 @@ JNative uses the target JDK's existing runtime image by default. Use `-flto=thin
 
 On Windows x64, keep `_ref_fixups.s` alongside the LLVM units when linking manually. It encodes pairs of 32-bit image-relative offsets. Use `-Djnative.absoluteFixups=true` to generate the portable pointer table instead.
 
+### Runtime optimization and hot reload
+
+Builds with ThinLTO optimize frequently used methods in the background by default. No recorded profile is required. Allow time under load for compilation before comparing steady-state performance. Use `JN_JIT_LOG=1` to see when optimized code is installed and `JN_JIT=off` to disable runtime compilation. Pass `-Djnative.jit=off` before `-jar` at build time to omit the JIT and hot reload.
+
+Hot reload stays opt-in. Build with `--snapshot`, then start the executable with `JN_RELOAD=on`. The JIT can stay enabled during reload.
+
+```sh
+java -jar jnative.jar analyze app.jar --target aarch64-unknown-linux-gnu -flto=thin --snapshot --output app
+JN_RELOAD=on JN_JIT_LOG=1 ./app
+java -jar jnative.jar reload --snapshot app --class classes/example/Service.class
+```
+
+Use the same JNative JAR for both commands. A reload can change method bodies, with new texts and calls to library methods that the program did not use before, and can add private and static methods. It refuses changes to fields, superclasses, annotations, lambdas and static initializers. Active calls finish in their previous version. A program that was restarted takes the newest patch as well.
+
+The CLI checks the executable against its snapshot and sends the update over a local channel that only the same user can open: a named pipe on Windows, otherwise a Unix socket (`JN_RELOAD_SOCKET` sets its path). Run one reload-enabled instance per snapshot. Only enable reload for trusted development builds. To update a program on another machine, write the patch to a file with `--output`.
+
+#### x86-64 Linux
+
+The program contains LLVM and needs no library. `JN_JIT=cache-only` loads only previously compiled code from `JN_JIT_CACHE`. `reload --verify` compares the patched program with a full build. Both exist only here.
+
+#### All other targets
+
+Once an application method reaches 10,000 calls, a background worker optimizes all methods of the application at O3. Library methods keep their ahead-of-time code. With `--reachability-enable`, reflection cannot call a library method that only the changed code uses.
+
+In PowerShell, build and run the original application.
+
+```powershell
+java -jar jnative.jar analyze app.jar --target x86_64-pc-windows-msvc -flto=thin --snapshot --output app.exe
+$env:JN_RELOAD = "on"
+$env:JN_JIT_LOG = "1"
+.\app.exe
+```
+
+In another terminal under the same Windows account, send a recompiled class.
+
+```powershell
+java -jar jnative.jar reload --snapshot app.exe --class .\classes\example\Service.class
+```
+
 ### Profile-guided optimization
 
 Use Clang with its profiling runtime and a matching `llvm-profdata`. Store profiles outside the generated output tree. For example, in PowerShell from the directory containing both JARs, build an instrumented executable.
@@ -195,6 +258,8 @@ Exercise representative requests and allow normal process shutdown so LLVM write
 llvm-profdata merge -o app.profdata profiles
 java "-Djnative.pgoUse=app.profdata" -jar jnative.jar analyze app.jar -O3 --output app.exe
 ```
+
+The recording also notes which classes each virtual call, interface call and type check meets, in a `.receivers` file next to the raw profile. `llvm-profdata merge` puts both into the same `app.profdata`. A call that nearly always meets one or two classes then compares the class first, so the linker can inline the method, and safepoint polls move to the methods that ran least. This needs `-flto=thin` or `-flto=full`.
 
 ### Linker settings
 

@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.domain.ir.Type;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -116,6 +117,7 @@ public class LlvmRuntime {
             declare i8* @malloc(i64)
             declare i8* @calloc(i64, i64)
             declare i8* @__jnative_obj_alloc(i64)
+            declare i8* @__jnative_new(i64, i8*, i32)
             declare i8* @__jnative_stack_alloc(i64)
             declare void @free(i8*)
             declare void @__jnative_free(i8*)
@@ -123,18 +125,12 @@ public class LlvmRuntime {
             declare void @__jnative_free_plain(i8*)
             declare i32  @__jnative_release_owner(i8*)
             declare i32  @__jnative_release_owner_object(i8*)
-            declare i64  @__jnative_region_enter()
-            declare void @__jnative_region_leave(i64)
-            declare void @__jnative_region_free(i64)
-            declare i8*  @__jnative_region_alloc(i64)
             declare void @__jnative_free_owned(i8*)
             declare void @__jnative_free_unshared(i8*)
             declare void @__jnative_free_unshared_object(i8*)
             declare void @__jnative_free_unshared_array(i8*)
             declare void @__jnative_free_container(i8*)
             declare void @__jnative_free_container_storage(i8*)
-            declare void @__jnative_replace_array(i8*, i8*, i8*, i32)
-            declare void @__jnative_release_array_field(i8*, i8*)
             declare i8* @__jnative_rc_new_array(i8*, i32, i32, i8**, i32)
             declare i8* @__jnative_frame_array(i8*, i32, i32)
             declare void @__jnative_frame_list(i8*)
@@ -142,8 +138,6 @@ public class LlvmRuntime {
             declare void @__jnative_rc_stack_push(i8*, i8**)
             declare void @__jnative_rc_local_begin(i8*)
             declare void @__jnative_rc_local_uncount(i8*)
-            declare void @__jnative_rc_hold(i8**, i8*)
-            declare void @__jnative_rc_birth(i8**, i8*, i32)
             declare i8** @__jnative_rc_forward_enter()
             declare void @__jnative_rc_forward(i8**, i8*)
             declare void @__jnative_rc_thread_attach()
@@ -156,15 +150,13 @@ public class LlvmRuntime {
             declare void @__jnative_rc_pin(i8*)
             declare void @__jnative_rc_capture(i8*, i8*)
             declare void @__jnative_rc_dec(i8*)
-            declare void @__jnative_rc_drop(i8*)
-            declare void @__jnative_rc_temp_dead(i8*)
             declare void @__jnative_weak_forget(i8*)
             declare void @__jnative_weak_store_ref(i8*, i8*)
             declare i8* @__jnative_weak_load_ref(i8*, i8**)
             declare i8** @__jnative_rc_frame_enter(i32)
             declare void @__jnative_rc_frame_exit(i8**, i32, i8*)
             declare void @__jnative_rc_return_born(i8**, i32, i8*)
-            declare void @__jnative_rc_poll()
+            declare void @__jnative_rc_poll() "call-inline-cost"="0"
             declare void @__jnative_rc_leaf_return(i8*)
             declare i32 @__jnative_rc_native_enter()
             declare i8* @__jnative_block_begin()
@@ -172,7 +164,6 @@ public class LlvmRuntime {
             declare void @__jnative_rc_native_exit(i32, i8*)
             declare void @__jnative_referent_store(i8*, i8*)
             declare void @__jnative_rc_cyclic(i8*)
-            declare void @__jnative_rc_cyclic_object(i8*)
             declare i8* @__jnative_stateless_lambda(i8*, i64)
             declare i8* @__jnative_rc_load(i8**, i8**)
             declare i8* @__jnative_rc_load_ret(i8**)
@@ -242,6 +233,7 @@ public class LlvmRuntime {
             declare i1 @__jnative_catch_matches(i8*, i8**)
 
             declare i8** @__jnative_lookup_itable(%JNativeIfaceMap*, i32)
+            declare void @__jnative_saw_receiver(%JNativeVTable*, i64)
 
             ; ----- dispatch receiver resolution -----
             declare i1 @__jnative_is_class_mirror(i8*)
@@ -273,8 +265,6 @@ public class LlvmRuntime {
 
             declare i8* @__jnative_value_to_string_int(i32)
             declare i8* @__jnative_value_to_string_long(i64)
-            declare i8* @__jnative_value_to_string_float(float)
-            declare i8* @__jnative_value_to_string_double(double)
             declare i8* @__jnative_value_to_string_boolean(i32)
             declare i8* @__jnative_value_to_string_char(i32)
             declare i8* @__jnative_value_to_string_byte(i32)
@@ -354,13 +344,10 @@ public class LlvmRuntime {
             return cached;
         }
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            int v = b & 0xFF;
-            sb.append(Character.forDigit(v >>> 4, 16));
-            sb.append(Character.forDigit(v & 0xF, 16));
-        }
-        String result = sb.toString();
+        // UTF-8 has no form for half a surrogate pair: such texts would share a name.
+        boolean valid = new String(bytes, StandardCharsets.UTF_8).equals(s);
+        String result = valid ? HexFormat.of().formatHex(bytes)
+            : "u" + HexFormat.of().formatHex(s.getBytes(StandardCharsets.UTF_16BE));
         STRING_ID_CACHE.put(s, result);
         return result;
     }

@@ -9,7 +9,7 @@
 
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
 extern void* __jnative_get_exception_object(void);
-extern int   __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* cls, void* obj);
+extern _Bool __jnative_fn_java_lang_Class_isInstance__Ljava_lang_Object__Z(void* cls, void* obj);
 
 extern void* fn_java_lang_Boolean_valueOf__Z_Ljava_lang_Boolean_(_Bool)        __attribute__((weak));
 extern void* fn_java_lang_Byte_valueOf__B_Ljava_lang_Byte_(int8_t)             __attribute__((weak));
@@ -236,7 +236,7 @@ static void* reflect_call_method(reflect_method_adaptor_t fn, void* obj, void** 
         __jnative_push_catch(&jb, NULL);
         result = fn(obj, args);
         __jnative_pop_catch();
-        free(args);
+        if (args != NULL) free(args);
         return result;
     }
     __jnative_pop_catch();
@@ -286,10 +286,11 @@ static ReflectionMethod* reflect_find_override(ReflectionClass* cls, ReflectionM
     return declared;
 }
 
-static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionMethod* declared)
+static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionClass* declaring, ReflectionMethod* declared)
 {
     ReflectionClass* cls =
         (ReflectionClass*)__jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(obj);
+    if (cls == declaring && declared->adaptor != NULL) return declared;
     uintptr_t h = ((uintptr_t)cls >> 4) * 31 + ((uintptr_t)declared >> 4);
     size_t i = (h ^ (h >> 8)) & (REFLECT_TARGETS - 1);
     if (reflect_targets[i].cls != cls || reflect_targets[i].declared != declared) {
@@ -300,6 +301,23 @@ static ReflectionMethod* reflect_resolve_virtual(void* obj, ReflectionMethod* de
     return reflect_targets[i].target;
 }
 
+static void* reflect_result(char code, void* raw)
+{
+    if (code == 'V') return NULL;
+    if (code == 0) return raw;
+    void* boxed = reflect_box(code, raw);
+    free(raw);
+    return boxed;
+}
+
+/* Calls without arguments that have passed all checks, of getters above all. What this points to belongs to classes and stays. */
+static __thread struct {
+    ReflectionMethod* declared;
+    void* receiver;     /* the class word of the object */
+    ReflectionMethod* target;
+    char ret_code;
+} reflect_getters[REFLECT_TARGETS];
+
 void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_lang_reflect_Method_Ljava_lang_Object__Ljava_lang_Object__Ljava_lang_Object_(
         void* method_obj, void* obj, void* args_array)
 {
@@ -308,6 +326,17 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
     }
 
     void* clazz = JN_FIELD_REF(method_obj, JNATIVE_METHOD_CLAZZ_OFFSET);
+    int32_t slot = *(int32_t*)((char*)method_obj + JNATIVE_METHOD_SLOT_OFFSET);
+    ReflectionMethod** methods = clazz != NULL ? ((ReflectionClass*)clazz)->methods : NULL;
+    ReflectionMethod* m = methods != NULL && slot >= 0 ? methods[slot] : NULL;
+    ReflectionMethod* declared = obj != NULL && (args_array == NULL || jnative_array_length(args_array) == 0) ? m : NULL;
+    void* receiver = declared != NULL ? jn_obj_class(obj) : NULL;
+    uintptr_t h = ((uintptr_t)receiver >> 4) * 31 + ((uintptr_t)declared >> 4);
+    size_t known = (h ^ (h >> 8)) & (REFLECT_TARGETS - 1);
+    if (declared != NULL && reflect_getters[known].declared == declared && reflect_getters[known].receiver == receiver) {
+        char code = reflect_getters[known].ret_code;
+        return reflect_result(code, reflect_call_method((reflect_method_adaptor_t)reflect_getters[known].target->adaptor, obj, NULL));
+    }
     void* name_str = JN_FIELD_REF(method_obj, JNATIVE_METHOD_NAME_OFFSET);
     void* return_class =
         JN_FIELD_REF(method_obj, JNATIVE_METHOD_RETURN_TYPE_OFFSET);
@@ -334,12 +363,9 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
                       "object is not an instance of declaring class");
     }
 
-    ReflectionMethod** methods = ((ReflectionClass*)clazz)->methods;
-    int32_t slot = *(int32_t*)((char*)method_obj + JNATIVE_METHOD_SLOT_OFFSET);
-    ReflectionMethod* m = methods != NULL && slot >= 0 ? methods[slot] : NULL;
     if (m != NULL && m->name != NULL && m->descriptor != NULL
         && (modifiers & (REFLECT_ACC_STATIC | REFLECT_ACC_PRIVATE)) == 0) {
-        m = reflect_resolve_virtual(obj, m);
+        m = reflect_resolve_virtual(obj, (ReflectionClass*)clazz, m);
     }
     if (m == NULL || m->adaptor == NULL) {
         char msg[1400];
@@ -358,11 +384,13 @@ void* __jnative_fn_jdk_internal_reflect_NativeMethodAccessorImpl_invoke0__Ljava_
                                     is_static ? NULL : obj, args);
 
     char ret_code = reflect_primitive_code((ReflectionClass*)return_class);
-    if (ret_code == 'V') return NULL;
-    if (ret_code == 0) return raw;
-    void* boxed = reflect_box(ret_code, raw);
-    free(raw);
-    return boxed;
+    if (declared != NULL && !is_static) {
+        reflect_getters[known].declared = declared;
+        reflect_getters[known].receiver = receiver;
+        reflect_getters[known].target = m;
+        reflect_getters[known].ret_code = ret_code;
+    }
+    return reflect_result(ret_code, raw);
 }
 
 /* --------------------------------------------------------------------------

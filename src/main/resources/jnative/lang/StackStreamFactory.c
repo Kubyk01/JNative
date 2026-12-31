@@ -128,13 +128,21 @@ static SsfWalk* ssf_capture(int32_t skipFrames) {
     for (int i = 0; i < n && walk->count < SSF_MAX_FRAMES; i++) {
         int64_t idx = __jnative_function_row((uintptr_t)pcs[i]);
         if (idx < 0) continue;
-        const char* symbol = jnative_function_index[idx].symbol;
-        ReflectionClass* cls = jnative_function_index[idx].cls;
+        const char* symbol = __jnative_function_entry(idx)->symbol;
+        ReflectionClass* cls = __jnative_function_entry(idx)->cls;
         if (symbol == NULL || cls == NULL) continue;
         if (ssf_has_prefix(symbol, "fn___lazy_clinit_run_")) continue;
         if (ssf_has_prefix(symbol, "__reflect_adaptor_")) continue;
-        const JNativeFunctionInfo* info = &jnative_function_info[idx];
-        if (!info->name || !info->descriptor) continue;
+        const char* method;
+        const char* descriptor;
+        int32_t modifiers;
+        if (!__jnative_function_added(idx, &method, &descriptor, &modifiers)) {
+            const JNativeFunctionInfo* info = &jnative_function_info[idx];
+            method = jnative_function_info_strings[info->name];
+            descriptor = jnative_function_info_strings[info->descriptor];
+            modifiers = info->modifiers;
+        }
+        if (method == NULL || descriptor == NULL) continue;
         if (leading) {
             if (ssf_is_walker_class(cls)) continue;
             leading = 0;
@@ -146,9 +154,9 @@ static SsfWalk* ssf_capture(int32_t skipFrames) {
         SsfFrame* f = &walk->frames[walk->count++];
         f->symbol = symbol;
         f->cls = cls;
-        f->name = jnative_function_info_strings[info->name];
-        f->descriptor = jnative_function_info_strings[info->descriptor];
-        f->modifiers = info->modifiers;
+        f->name = method;
+        f->descriptor = descriptor;
+        f->modifiers = modifiers;
     }
     return walk;
 }

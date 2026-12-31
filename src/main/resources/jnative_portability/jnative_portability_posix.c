@@ -10,7 +10,9 @@
 #include <signal.h>
 #include <execinfo.h>
 #include <unistd.h>
-#include <link.h>
+#if defined(__linux__)
+#  include <link.h>
+#endif
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,14 +185,32 @@ void jn_dl_info_free(jn_dl_info* info) {
     memset(info, 0, sizeof(*info));
 }
 
+#ifdef __arm__
+int __jnative_is_generated(uintptr_t pc);
+
+/* Code of the JIT has no unwind tables here, but like all generated code it keeps frame pointers. */
+int jn_backtrace(void** buffer, int size) {
+    uintptr_t* frame = __builtin_frame_address(0);
+    int n = 0;
+    while (n < size && __jnative_is_generated(frame[JN_FRAME_PC])) {
+        buffer[n++] = (void*)frame[JN_FRAME_PC];
+        uintptr_t* next = (uintptr_t*)frame[JN_FRAME_UP];
+        if (next <= frame || (uintptr_t)next % sizeof(void*) != 0) break;
+        frame = next;
+    }
+    return n;
+}
+#else
 int jn_backtrace(void** buffer, int size) {
     return backtrace(buffer, size);
 }
+#endif
 
 /* ==================================================================
  *  Segment ranges
  * ================================================================== */
 
+#if defined(__linux__)
 typedef struct {
     uintptr_t lo;
     uintptr_t hi;
@@ -218,6 +238,7 @@ static int _scan_main_phdrs(struct dl_phdr_info* info, size_t sz, void* data) {
     }
     return 1;   /* stop after the main exe */
 }
+#endif
 
 int jn_get_static_range(uintptr_t* low, uintptr_t* high) {
     if (!low || !high) return 0;
@@ -300,16 +321,43 @@ int jn_install_fatal_handler(jn_fatal_handler_t handler) {
 void jn_get_context_regs(void* ucontext, uint64_t* rip, uint64_t* rsp, uint64_t* rbp) {
     *rip = 0; *rsp = 0; *rbp = 0;
     if (!ucontext) return;
-#if defined(__x86_64__)
     ucontext_t* uc = (ucontext_t*)ucontext;
+#if defined(__APPLE__) && defined(__x86_64__)
+    *rip = (uint64_t)uc->uc_mcontext->__ss.__rip;
+    *rsp = (uint64_t)uc->uc_mcontext->__ss.__rsp;
+    *rbp = (uint64_t)uc->uc_mcontext->__ss.__rbp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    *rip = (uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    *rsp = (uint64_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+    *rbp = (uint64_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+#elif defined(__x86_64__)
     *rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
     *rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
     *rbp = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
+#elif defined(__i386__)
+    *rip = (uint32_t)uc->uc_mcontext.gregs[REG_EIP];
+    *rsp = (uint32_t)uc->uc_mcontext.gregs[REG_ESP];
+    *rbp = (uint32_t)uc->uc_mcontext.gregs[REG_EBP];
 #elif defined(__aarch64__)
-    ucontext_t* uc = (ucontext_t*)ucontext;
     *rip = (uint64_t)uc->uc_mcontext.pc;
     *rsp = (uint64_t)uc->uc_mcontext.sp;
     *rbp = (uint64_t)uc->uc_mcontext.regs[29];
+#elif defined(__arm__)
+    *rip = (uint64_t)uc->uc_mcontext.arm_pc;
+    *rsp = (uint64_t)uc->uc_mcontext.arm_sp;
+    *rbp = (uint64_t)uc->uc_mcontext.arm_fp;
+#elif defined(__riscv)
+    *rip = (uint64_t)uc->uc_mcontext.__gregs[REG_PC];
+    *rsp = (uint64_t)uc->uc_mcontext.__gregs[REG_SP];
+    *rbp = (uint64_t)uc->uc_mcontext.__gregs[REG_S0];
+#elif defined(__powerpc64__)
+    *rip = (uint64_t)uc->uc_mcontext.gp_regs[32];
+    *rsp = (uint64_t)uc->uc_mcontext.gp_regs[1];
+    *rbp = (uint64_t)uc->uc_mcontext.gp_regs[31];
+#elif defined(__s390x__)
+    *rip = (uint64_t)uc->uc_mcontext.psw.addr;
+    *rsp = (uint64_t)uc->uc_mcontext.gregs[15];
+    *rbp = (uint64_t)uc->uc_mcontext.gregs[11];
 #else
     (void)ucontext;
 #endif

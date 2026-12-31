@@ -16,6 +16,7 @@
 #  include <string.h>
 #  include <limits.h>
 #  include <sys/uio.h>
+#  include <sys/resource.h>
 #endif
 
 #include "jnative_platform.h"
@@ -465,3 +466,37 @@ int64_t __jnative_fn_sun_nio_ch_IOUtil_readv__Ljava_io_FileDescriptor_Ljava_lang
     return total;
 #endif
 }
+
+#ifndef _WIN32
+int32_t __jnative_fn_sun_nio_ch_IOUtil_fdLimit___I(void)
+{
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) < 0) jn_throw_io_ctx("getrlimit failed", errno);
+    return limit.rlim_max == RLIM_INFINITY || limit.rlim_max > INT32_MAX ? INT32_MAX : (int32_t)limit.rlim_max;
+}
+
+/* The read end in the upper half, the write end in the lower one. */
+int64_t __jnative_fn_sun_nio_ch_IOUtil_makePipe__Z_J(int32_t blocking)
+{
+    int fd[2];
+    if (pipe(fd) < 0) jn_throw_io_ctx("Pipe failed", errno);
+    for (int i = 0; i < 2 && !(blocking & 1); i++) {
+        int flags = fcntl(fd[i], F_GETFL);
+        if (flags < 0 || fcntl(fd[i], F_SETFL, flags | O_NONBLOCK) < 0) {
+            int error = errno;
+            close(fd[0]);
+            close(fd[1]);
+            jn_throw_io_ctx("Configure blocking failed", error);
+        }
+    }
+    return (int64_t)fd[0] << 32 | (int64_t)fd[1];
+}
+
+/* Only Windows has it. */
+int32_t __jnative_fn_sun_nio_ch_IOUtil_randomBytes___B_Z(void* bytes)
+{
+    (void)bytes;
+    __jnative_throw_exception(__jnative_construct_exception("vtable_java_lang_UnsupportedOperationException", NULL));
+    return 0;
+}
+#endif

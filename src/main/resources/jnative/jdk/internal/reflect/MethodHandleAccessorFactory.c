@@ -8,7 +8,7 @@
 extern int64_t __jnative_fn_jdk_internal_misc_Unsafe_objectFieldOffset__Ljava_lang_reflect_Field_J(void* this_unsafe, void* field);
 extern int64_t __jnative_fn_jdk_internal_misc_Unsafe_staticFieldOffset__Ljava_lang_reflect_Field_J(void* this_unsafe, void* field);
 extern void* __jnative_fn_java_lang_Object_getClass___Ljava_lang_Class_(void* obj);
-extern int __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
+extern _Bool __jnative_fn_java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z(void* this_cls, void* other_cls);
 
 extern void fn_jdk_internal_reflect_MethodHandleAccessorFactory_ensureClassInitialized__Ljava_lang_Class__V(void* cls) __attribute__((weak));
 extern uint8_t fn_jdk_internal_reflect_MethodHandleFieldAccessorImpl_isReadOnly___Z(void* self) __attribute__((weak));
@@ -27,17 +27,16 @@ extern void fn_jdk_internal_reflect_FieldAccessorImpl_throwFinalFieldIllegalAcce
 extern void fn_jdk_internal_reflect_FieldAccessorImpl_throwFinalFieldIllegalAccessException__Ljava_lang_Object__V(void* self, void* v) __attribute__((weak));
 
 #define MHFA_INIT_FN(T) fn_jdk_internal_reflect_MethodHandle##T##FieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V
-#define MHFA_DECLARE_INIT(T) extern void MHFA_INIT_FN(T)(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
-
-MHFA_DECLARE_INIT(Boolean)
-MHFA_DECLARE_INIT(Byte)
-MHFA_DECLARE_INIT(Short)
-MHFA_DECLARE_INIT(Character)
-MHFA_DECLARE_INIT(Integer)
-MHFA_DECLARE_INIT(Long)
-MHFA_DECLARE_INIT(Float)
-MHFA_DECLARE_INIT(Double)
-MHFA_DECLARE_INIT(Object)
+/* Written out: the macOS link step reads the optional names from this text. */
+extern void fn_jdk_internal_reflect_MethodHandleBooleanFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleByteFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleShortFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleCharacterFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleIntegerFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleLongFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleFloatFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleDoubleFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
+extern void fn_jdk_internal_reflect_MethodHandleObjectFieldAccessorImpl__init___Ljava_lang_reflect_Field_Ljava_lang_invoke_MethodHandle_Ljava_lang_invoke_MethodHandle_ZZ_V(void* self, void* field, void* getter, void* setter, _Bool read_only, _Bool is_static) __attribute__((weak));
 
 typedef void (*mhfa_init_fn)(void*, void*, void*, void*, _Bool, _Bool);
 

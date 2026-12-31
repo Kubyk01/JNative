@@ -195,15 +195,8 @@ public class IntraproceduralEscape {
             // walk means the status of `to` reflects every update that
             // occurred in this iteration.
             for (Map.Entry<Value, Set<Value>> e : localEscapeEdges.entrySet()) {
-                Value from = e.getKey();
-                EscapeStatus fromEsc = getMaxStatus(from);
-                for (Value to : e.getValue()) {
-                    EscapeStatus toEsc = valueEscapeStatus(to);
-                    if (toEsc.ordinal() > fromEsc.ordinal()) {
-                        markEscaped(from, toEsc);
-                        fromEsc = toEsc;
-                    }
-                }
+                // One site of `from` that escaped further says nothing about its other sites.
+                for (Value to : e.getValue()) markEscaped(e.getKey(), valueEscapeStatus(to));
             }
 
         } while (changed);

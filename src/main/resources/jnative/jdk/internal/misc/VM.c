@@ -1,6 +1,9 @@
 #include "jnative_platform.h"
 #include <stdint.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "jnative_runtime.h"
 /*
@@ -77,3 +80,14 @@ void* __jnative_fn_jdk_internal_misc_VM_latestUserDefinedLoader0___Ljava_lang_Cl
  */
 void __jnative_fn_jdk_internal_misc_VM_initialize___V(void) {
 }
+
+#ifdef _WIN32
+#define JN_USER_ID(call) (-1)
+#else
+#define JN_USER_ID(call) ((int64_t)(call))
+#endif
+
+int64_t __jnative_fn_jdk_internal_misc_VM_getuid___J(void)  { return JN_USER_ID(getuid()); }
+int64_t __jnative_fn_jdk_internal_misc_VM_geteuid___J(void) { return JN_USER_ID(geteuid()); }
+int64_t __jnative_fn_jdk_internal_misc_VM_getgid___J(void)  { return JN_USER_ID(getgid()); }
+int64_t __jnative_fn_jdk_internal_misc_VM_getegid___J(void) { return JN_USER_ID(getegid()); }

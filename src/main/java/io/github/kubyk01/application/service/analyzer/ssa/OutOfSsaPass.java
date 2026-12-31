@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -391,7 +392,7 @@ public final class OutOfSsaPass {
         }
         int nextLocal = maxLocal + 1;
 
-        Map<Instruction, Integer> phiSlot = new HashMap<>();
+        Map<Instruction, Integer> phiSlot = new LinkedHashMap<>();
         for (BasicBlock block : func.getBlocks()) {
             for (Instruction inst : block.getInstructions()) {
                 if (inst.getOpcode() == Opcode.PHI) {

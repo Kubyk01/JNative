@@ -71,6 +71,9 @@ public class JNativeMojoPlugin extends AbstractMojo {
     @Parameter(property = "jnative.include-system")
     private boolean includeSystem;
 
+    @Parameter(property = "jnative.snapshot")
+    private boolean snapshot;
+
     @Parameter(property = "jnative.debug-name")
     private String debugName;
 
@@ -137,7 +140,7 @@ public class JNativeMojoPlugin extends AbstractMojo {
                 entryDescriptor, showClasses, showAlias, showEscape, showLifetime,
                 showDestructor, enableReachability, showReachability, outputFile,
                 noCompile, includeSystem, debugName, cores, optimizationLevel, lto,
-                platform);
+                platform, snapshot);
         }
 
         if (!noCompile) {
@@ -184,6 +187,7 @@ public class JNativeMojoPlugin extends AbstractMojo {
         addArgument(command, "--output", outputFile);
         if (noCompile) command.add("--no-compile");
         if (includeSystem) command.add("--include-system");
+        if (snapshot) command.add("--snapshot");
         addArgument(command, "--debug-name", debugName);
         addArgument(command, "--cores", cores);
         addArgument(command, "-O", optimizationLevel);

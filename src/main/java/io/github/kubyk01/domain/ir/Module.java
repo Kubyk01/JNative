@@ -34,6 +34,11 @@ public class Module {
         removeFunctions(Set.of(func));
     }
 
+    /** Functions arrive in the order in which the translating threads finish; every build needs the same one. */
+    public void sortFunctions() {
+        functions.sortByName();
+    }
+
     /** Removes several functions with one compaction pass instead of one per function. */
     public void removeFunctions(Collection<Function> funcs) {
         if (funcs.isEmpty()) return;
@@ -89,6 +94,12 @@ public class Module {
             if (s.size == items.length) items = Arrays.copyOf(items, items.length * 2);
             items[s.size] = f;
             snap = new Snap(items, s.size + 1);
+        }
+
+        private synchronized void sortByName() {
+            Function[] items = Arrays.copyOf(snap.items, snap.items.length);
+            Arrays.sort(items, 0, snap.size, java.util.Comparator.comparing(Function::getName));
+            snap = new Snap(items, snap.size);
         }
 
         private synchronized void removeAllOf(Collection<Function> funcs) {

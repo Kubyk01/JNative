@@ -201,8 +201,7 @@ void __jnative_fn_java_lang_ProcessHandleImpl_Info_initIDs___V(void) {
 static void ph_set_ref(void* obj, int off, void* value)
 {
     if (off <= 0 || value == NULL) return;
-    __jnative_rc_inc(value);
-    JN_SET_FIELD_REF(obj, off, value);
+    __jnative_rc_store_ref((char*)obj + off, value, obj);
 }
 
 static void ph_set_long(void* obj, int off, int64_t value)
