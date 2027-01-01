@@ -20,11 +20,18 @@ class RuntimeImageLayoutTest {
 
     @Test
     void leavesOtherTargetsUnchanged() throws IOException {
-        for (String triple : List.of("aarch64-linux-gnu", "i686-pc-linux-gnu",
+        for (String triple : List.of("riscv64-linux-gnu", "i686-pc-linux-gnu",
                 "x86_64-apple-darwin", "x86_64-w64-windows-gnu")) {
             List<String> flags = new ArrayList<>();
             Compiler.appendRuntimeImageLayout(flags, TargetPlatform.ofTriple(triple), temp);
             assertTrue(flags.isEmpty(), triple);
+        }
+        // The program contains LLVM here, unless it has no JIT.
+        boolean jit = !List.of("off", "application").contains(System.getProperty("jnative.jit", "").toLowerCase());
+        for (String triple : List.of("aarch64-linux-gnu", "s390x-linux-gnu")) {
+            List<String> flags = new ArrayList<>();
+            Compiler.appendRuntimeImageLayout(flags, TargetPlatform.ofTriple(triple), temp);
+            assertEquals(jit, !flags.isEmpty(), triple);
         }
     }
 

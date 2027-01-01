@@ -67,6 +67,7 @@
  */
 void __jnative_fn_java_lang_Runtime_exit__I_V(void* this_runtime, int32_t status) {
     (void)this_runtime;
+    __jnative_process_ends();
     exit((int)status);
 }
 

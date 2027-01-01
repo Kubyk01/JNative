@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.compiler;
 
 import io.github.kubyk01.application.service.codegen.llvm.JNativeLayout;
+import io.github.kubyk01.domain.ir.TargetPlatform;
 import io.github.kubyk01.util.LlvmUtil;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -42,7 +43,7 @@ final class BitcodeEmbedder {
 
     private BitcodeEmbedder() {}
 
-    static Path embed(List<Unit> units, Path output, int cores) throws IOException {
+    static Path embed(List<Unit> units, Path output, TargetPlatform target, int cores) throws IOException {
         Scheduler scheduler = Schedulers.newParallel("jnative-bitcode", Math.clamp(cores, 1, Math.max(1, units.size())));
         List<Packed> packed;
         try {
@@ -68,7 +69,7 @@ final class BitcodeEmbedder {
             : Integer.compare(a.unit(), b.unit()));
 
         ByteBuffer head = ByteBuffer.allocate(HEADER_SIZE + packed.size() * UNIT_SIZE + index.size() * FUNCTION_SIZE)
-            .order(ByteOrder.LITTLE_ENDIAN);
+            .order(target.isBigEndian() ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN);
         head.putInt(JNativeLayout.get("JN_BITCODE_MAGIC")).putInt(JNativeLayout.get("JN_BITCODE_VERSION"));
         head.putInt(packed.size()).putInt(index.size());
         head.putLong(HEADER_SIZE).putLong(HEADER_SIZE + (long) packed.size() * UNIT_SIZE);
@@ -90,9 +91,14 @@ final class BitcodeEmbedder {
             for (int i = 0; i < packed.size(); i++) out.write(packed.get(i).data());
         }
         Path assembly = output.resolve("jnative_bitcode.s");
-        Files.writeString(assembly, ".section .rodata.jnative_bitcode,\"a\"\n.balign 16\n.globl jnative_bitcode\n"
-            + ".hidden jnative_bitcode\njnative_bitcode:\n.incbin \""
-            + data.toAbsolutePath().toString().replace('\\', '/') + "\"\n.section .note.GNU-stack,\"\"\n");
+        // 32-bit Windows has longer names, and its linker wants to know that the file has no handlers for exceptions.
+        boolean old = target.isWindows() && target.arch().equals("i686");
+        String name = old ? "_jnative_bitcode" : "jnative_bitcode";
+        String content = (old ? ".globl @feat.00\n@feat.00 = 1\n" : "") + ".balign 16\n.globl " + name + "\n" + name + ":\n.incbin \""
+            + data.toAbsolutePath().toString().replace('\\', '/') + "\"\n";
+        // The largest part comes last ("$z"), so that everything else stays close together.
+        Files.writeString(assembly, target.isWindows() ? ".section .rdata$zjnative_bitcode,\"dr\"\n" + content
+            : ".section .rodata.jnative_bitcode,\"a\"\n.hidden jnative_bitcode\n" + content + ".section .note.GNU-stack,\"\"\n");
         System.out.println("Embedding bitcode of " + units.size() + " unit(s) with " + index.size()
             + " function(s) for the JIT, " + offset + " bytes");
         return assembly;

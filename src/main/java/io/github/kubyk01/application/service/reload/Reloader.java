@@ -75,14 +75,14 @@ public final class Reloader implements ReloadPort {
 
     private byte[] build(Snapshot snapshot, Path next, Path work, Request request) throws IOException, InterruptedException {
         Path executable = Path.of(snapshot.get("exe"));
-        ElfFile exe = snapshot.application() ? null : ElfFile.open(executable);
+        ObjectFile exe = snapshot.application() ? null : ObjectFile.open(executable);
         if (!(exe == null ? Snapshot.hash(executable) : exe.buildId()).equals(snapshot.get("build-id"))) {
             throw new ReloadRefusedException(snapshot.get("exe") + " was rebuilt without \"--snapshot\"");
         }
         ClassChanges.Found found = ClassChanges.check(snapshot.input(), next);
         List<String> changed = found.classes();
         if (exe == null) {
-            if (request.verify()) throw new ReloadRefusedException("--verify works on x86-64 Linux only");
+            if (request.verify()) throw new ReloadRefusedException("--verify does not work with the JIT of whole applications");
             if (changed.isEmpty()) return snapshot.get("application-id").getBytes(StandardCharsets.US_ASCII);
             snapshot.restoreProperties();
             Path generated = work.resolve("generated");
@@ -131,19 +131,19 @@ public final class Reloader implements ReloadPort {
             + String.join(", ", wrong.subList(0, Math.min(8, wrong.size()))));
     }
 
-    private static List<ElfFile> baseObjects(Snapshot snapshot) throws IOException {
-        List<ElfFile> out = new ArrayList<>();
-        for (Path p : snapshot.cachedObjects()) out.add(ElfFile.map(p));
+    private static List<ObjectFile> baseObjects(Snapshot snapshot) throws IOException {
+        List<ObjectFile> out = new ArrayList<>();
+        for (Path p : snapshot.cachedObjects()) out.add(ObjectFile.map(p));
         for (Snapshot.Unit unit : snapshot.units().values()) {
-            if (!unit.thinLto()) out.add(ElfFile.map(snapshot.file("link").resolve(unit.object())));
+            if (!unit.thinLto()) out.add(ObjectFile.map(snapshot.file("link").resolve(unit.object())));
         }
         return out;
     }
 
-    private static List<ElfFile> open(Collection<Path> first, Collection<Path> second) throws IOException {
-        List<ElfFile> out = new ArrayList<>();
-        for (Path p : first) out.add(ElfFile.open(p));
-        for (Path p : second) out.add(ElfFile.open(p));
+    private static List<ObjectFile> open(Collection<Path> first, Collection<Path> second) throws IOException {
+        List<ObjectFile> out = new ArrayList<>();
+        for (Path p : first) out.add(ObjectFile.open(p));
+        for (Path p : second) out.add(ObjectFile.open(p));
         return out;
     }
 

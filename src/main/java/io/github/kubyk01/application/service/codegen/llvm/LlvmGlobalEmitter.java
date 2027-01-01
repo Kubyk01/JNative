@@ -308,7 +308,7 @@ public class LlvmGlobalEmitter {
     ReceiverProfile receivers() { return receivers; }
 
     /** An adaptor may contain a copy of its method, so a new version of the method needs a new adaptor. */
-    void setPatchable(boolean patchable) { adaptorAttributes = patchable ? HotCode.PATCHABLE : ""; }
+    void setPatchable(String attributes) { adaptorAttributes = attributes; }
 
     private boolean isNew(MethodReference m) {
         return !newMethods.isEmpty() && newMethods.contains(m.toString());

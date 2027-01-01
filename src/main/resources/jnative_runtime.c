@@ -3994,7 +3994,7 @@ static __thread JnReloadThread jn_reload_thread;
 /* A frame whose loop goes on in newer code and that only waits to pass on the result. */
 typedef struct JnHusk {
     const uintptr_t* at;       /* where the return address into it lies */
-    const uintptr_t* frame;    /* its frame pointer */
+    const uintptr_t* back;     /* where its own return address lies */
 } JnHusk;
 
 /* An exception has removed the frames below "stack". */
@@ -4976,9 +4976,9 @@ void __jnative_block_end(void* token) {
     if (token != NULL) jn_leave_native((JnHoldThread*)token);
 }
 
+static int jn_jit_compiling;   /* threads that build code now: they need a CPU as well */
 #if defined(__linux__)
 static int jn_epoll_pollers;
-static int jn_jit_compiling;   /* threads that build code now: they need a CPU as well */
 
 // Threads that use a CPU now, counted up to the limit.
 static int jn_busy_threads(int limit) {
@@ -5803,6 +5803,20 @@ void __jnative_release_startup_memory(void) {
     malloc_trim(0);
 #endif
 }
+#elif defined(_WIN32)
+extern IMAGE_DOS_HEADER __ImageBase;
+
+void __jnative_release_startup_memory(void) {
+    char* base = (char*)&__ImageBase;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + __ImageBase.e_lfanew);
+    const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, section++) {
+        /* Unlocking pages that are not locked takes them out of the working set. */
+        if (!(section->Characteristics & IMAGE_SCN_MEM_WRITE)) VirtualUnlock(base + section->VirtualAddress, section->Misc.VirtualSize);
+    }
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION free_memory = {HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
+    HeapSetInformation(NULL, HeapOptimizeResources, &free_memory, sizeof(free_memory));
+}
 #else
 void __jnative_release_startup_memory(void) {}
 #endif
@@ -5810,6 +5824,7 @@ void __jnative_release_startup_memory(void) {}
 void __jnative_main_exit(void) {
     __atomic_store_n(&jn_main_exiting, 1, __ATOMIC_RELEASE);
     __jnative_rc_thread_exit();
+    __jnative_process_ends();
 }
 
 void __jnative_rc_thread_exit(void) {
@@ -6965,6 +6980,22 @@ void* __jnative_try_landed(JnTryMark* m) {
     return current_exception;
 }
 
+static int         jn_process_over;
+static JN_TLS int  jn_ends_process;
+
+#if defined(JN_JIT) && defined(_WIN32)
+static void jn_prof_end(void);
+#endif
+
+void __jnative_process_ends(void) {
+    if (jn_ends_process) return;
+    jn_ends_process = 1;
+    __atomic_store_n(&jn_process_over, 1, __ATOMIC_RELEASE);
+#if defined(JN_JIT) && defined(_WIN32)
+    jn_prof_end();
+#endif
+}
+
 #if defined(_WIN32) || defined(__arm__)
 static void jn_raise(void) {
     CatchContext* ctx = current_catch_ctx();
@@ -7011,9 +7042,16 @@ static _Unwind_Reason_Code jn_unwind_step(int version, _Unwind_Action actions, _
     return _URC_NO_REASON;
 }
 
+/* While the process ends, the system takes the unwind tables of new code away. Java stops all other threads then. */
+static void jn_stop_at_end(void) {
+    while (__atomic_load_n(&jn_process_over, __ATOMIC_ACQUIRE) && !jn_ends_process) pause();
+}
+
 JN_SLOW __attribute__((noinline)) void jn_raise(void) {
+    jn_stop_at_end();
     memset(&jn_unwinding, 0, sizeof(jn_unwinding));
     _Unwind_ForcedUnwind(&jn_unwinding, jn_unwind_step, NULL);
+    jn_stop_at_end();
 }
 #endif
 
@@ -7887,6 +7925,61 @@ static void __jnative_unwind_with_backtrace(int skip) {
  *  Fatal signal handler and auto-init
  * ====================================================================== */
 
+#if defined(JN_HOTCODE) || (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)))
+/* A null found by a fault instead of a comparison: LLVM's table tells where the code goes on. */
+static uint64_t jn_faultmap_search(uint64_t pc, const char* p, const char* end) {
+    while (p != NULL && end - p >= 8 && p[0] == 1) {
+        uint32_t functions;
+        memcpy(&functions, p + 4, 4);
+        p += 8;
+        for (; functions > 0 && end - p >= 16; functions--) {
+            uint64_t start;
+            uint32_t faults;
+            memcpy(&start, p, 8);
+            memcpy(&faults, p + 8, 4);
+            p += 16;
+            if (pc >= start && pc - start <= UINT32_MAX) {
+                for (uint32_t i = 0; i < faults; i++) {
+                    uint32_t entry[3];
+                    memcpy(entry, p + (size_t)i * 12, 12);
+                    if (entry[1] == (uint32_t)(pc - start)) return start + entry[2];
+                }
+            }
+            p += (size_t)faults * 12;
+        }
+    }
+    return 0;
+}
+#endif
+
+#ifdef JN_JIT
+static int  jn_classes_ready;
+static void jn_jit_start(void);
+#endif
+#ifdef JN_HOTCODE
+static void jn_reload_start(void);
+/* Nulls found by a fault in the code of the JIT, and where the last ones were. Each costs thousands of cycles, see
+ * jn_region_nulls. */
+
+#define JN_NULL_PLACES 256
+static uint32_t jn_code_nulls, jn_code_null_at[JN_NULL_PLACES];
+
+static void jn_code_null_note(uint64_t pc) {
+    uint32_t n = __atomic_fetch_add(&jn_code_nulls, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&jn_code_null_at[n % JN_NULL_PLACES], (uint32_t)pc, __ATOMIC_RELAXED);
+}
+
+/* Where code of the JIT goes on after a fault at "pc", or 0. */
+static uint64_t jn_code_null_handler(uint64_t pc) {
+    for (uint32_t i = __atomic_load_n(&jn_code_faultmap_count, __ATOMIC_ACQUIRE); i > 0; i--) {
+        const char* map = (const char*)(uintptr_t)jn_code_faultmaps[i - 1].address;
+        uint64_t handler = jn_faultmap_search(pc, map, map + jn_code_faultmaps[i - 1].size);
+        if (handler != 0) return handler;
+    }
+    return 0;
+}
+#endif
+
 #ifdef _WIN32
 
 static volatile LONG __jnative_in_fatal_handler_win = 0;
@@ -7961,6 +8054,19 @@ static void __jnative_install_fatal_handlers(void) {
  * check).
  * ====================================================================== */
 
+#ifdef JN_HOTCODE
+static LONG WINAPI jn_resume_null_check_win(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[1] >= 4096
+        || !jn_in_arena(JN_CONTEXT_PC(e->ContextRecord))) return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t handler = jn_code_null_handler(JN_CONTEXT_PC(e->ContextRecord));
+    if (handler == 0) return EXCEPTION_CONTINUE_SEARCH;
+    jn_code_null_note(JN_CONTEXT_PC(e->ContextRecord));
+    JN_CONTEXT_PC(e->ContextRecord) = handler;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
 static void __jnative_auto_init_win(void) {
     jnative_build_static_range();
     jnative_apply_ref_fixups();
@@ -7968,7 +8074,19 @@ static void __jnative_auto_init_win(void) {
     signal(SIGPIPE, SIG_IGN);
 #endif
     __jnative_install_fatal_handlers();
+#ifdef JN_HOTCODE
+    AddVectoredExceptionHandler(1, jn_resume_null_check_win);
+#endif
+#ifdef JN_JIT
+    jn_jit_start();
+#endif
+#ifdef JN_HOTCODE
+    jn_reload_start();
+#endif
     __jnative_run_all_initializers();
+#ifdef JN_JIT
+    __atomic_store_n(&jn_classes_ready, 1, __ATOMIC_RELEASE);
+#endif
 }
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -8027,51 +8145,13 @@ static void jn_faultmap_locate(void) {
     close(fd);
 }
 
-static uint64_t jn_faultmap_search(uint64_t pc, const char* p, const char* end) {
-    while (p != NULL && end - p >= 8 && p[0] == 1) {
-        uint32_t functions;
-        memcpy(&functions, p + 4, 4);
-        p += 8;
-        for (; functions > 0 && end - p >= 16; functions--) {
-            uint64_t start;
-            uint32_t faults;
-            memcpy(&start, p, 8);
-            memcpy(&faults, p + 8, 4);
-            p += 16;
-            if (pc >= start && pc - start <= UINT32_MAX) {
-                for (uint32_t i = 0; i < faults; i++) {
-                    uint32_t entry[3];
-                    memcpy(entry, p + (size_t)i * 12, 12);
-                    if (entry[1] == (uint32_t)(pc - start)) return start + entry[2];
-                }
-            }
-            p += (size_t)faults * 12;
-        }
-    }
-    return 0;
-}
-
 static uint64_t jn_faultmap_find(uint64_t pc) {
 #ifdef JN_HOTCODE
-    if (jn_in_arena(pc)) {
-        for (uint32_t i = __atomic_load_n(&jn_code_faultmap_count, __ATOMIC_ACQUIRE); i > 0; i--) {
-            const char* map = (const char*)(uintptr_t)jn_code_faultmaps[i - 1].address;
-            uint64_t handler = jn_faultmap_search(pc, map, map + jn_code_faultmaps[i - 1].size);
-            if (handler != 0) return handler;
-        }
-        return 0;
-    }
+    if (jn_in_arena(pc)) return jn_code_null_handler(pc);
 #endif
     const char* start = (const char*)__atomic_load_n(&jn_faultmap_start, __ATOMIC_ACQUIRE);
     return jn_faultmap_search(pc, start, (const char*)__atomic_load_n(&jn_faultmap_end, __ATOMIC_RELAXED));
 }
-
-/* Nulls found by a fault in the code of the JIT, and where the last ones were. Each costs thousands of cycles, see
- * jn_region_nulls. */
-#ifdef JN_HOTCODE
-#define JN_NULL_PLACES 256
-static uint32_t jn_code_nulls, jn_code_null_at[JN_NULL_PLACES];
-#endif
 
 static int jn_resume_null_check(siginfo_t* info, void* ucontext) {
     if (info == NULL || ucontext == NULL || info->si_code <= 0 || (uintptr_t)info->si_addr >= 4096) return 0;
@@ -8082,10 +8162,7 @@ static int jn_resume_null_check(siginfo_t* info, void* ucontext) {
     uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
 #endif
 #ifdef JN_HOTCODE
-    if (jn_in_arena(pc)) {
-        uint32_t n = __atomic_fetch_add(&jn_code_nulls, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&jn_code_null_at[n % JN_NULL_PLACES], (uint32_t)pc, __ATOMIC_RELAXED);
-    }
+    if (jn_in_arena(pc)) jn_code_null_note(pc);
 #endif
     uint64_t* recent = &jn_fault_recent[(pc ^ (pc >> 8)) & 255];
     uint64_t hit = __atomic_load_n(recent, __ATOMIC_RELAXED);
@@ -8207,13 +8284,6 @@ static void jnative_tune_malloc(void) {
 #include "jnative_runtime/receivers.c"
 #endif
 
-#ifdef JN_JIT
-#include "jnative_runtime/jit/profile.c"
-#include "jnative_runtime/jit/jit.c"
-#endif
-#ifdef JN_HOTCODE
-#include "jnative_runtime/jit/reload.c"
-#endif
 #if !defined(JN_JIT) && defined(__linux__)
 /* The JIT of the other targets, if the program has it. */
 extern void** jn_app_targets __attribute__((weak));
@@ -8247,6 +8317,14 @@ static void __jnative_auto_init(void) {
 }
 
 #endif /* _WIN32 */
+
+#ifdef JN_JIT
+#include "jnative_runtime/jit/profile.c"
+#include "jnative_runtime/jit/jit.c"
+#endif
+#ifdef JN_HOTCODE
+#include "jnative_runtime/jit/reload.c"
+#endif
 
 /* ========================================================================
  *  Exception object construction

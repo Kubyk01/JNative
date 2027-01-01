@@ -37,14 +37,15 @@ class ApplicationHotCodeTest {
     @Test
     void selectsOnlyImplementedBackends() {
         boolean enabled = !"off".equalsIgnoreCase(System.getProperty("jnative.jit"));
-        assertEquals(enabled, HotCode.linux(TargetPlatform.ofTriple("x86_64-pc-linux-gnu")));
-        assertEquals(enabled, HotCode.application(TargetPlatform.ofTriple("x86_64-pc-windows-msvc")));
-        for (String triple : List.of("x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "arm64-apple-darwin",
-                "aarch64-pc-windows-msvc", "i686-pc-linux-gnu", "i686-pc-windows-msvc", "riscv64-unknown-linux-gnu",
-                "powerpc64le-unknown-linux-gnu", "powerpc64-unknown-linux-gnu", "s390x-ibm-linux-gnu",
-                "armv7-unknown-linux-gnueabihf")) {
+        for (String triple : List.of("x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "i686-pc-linux-gnu", "riscv64-unknown-linux-gnu",
+                "powerpc64le-unknown-linux-gnu", "s390x-ibm-linux-gnu", "armv7-unknown-linux-gnueabihf", "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc")) {
+            assertEquals(enabled, HotCode.regions(TargetPlatform.ofTriple(triple)), triple);
+            assertFalse(HotCode.application(TargetPlatform.ofTriple(triple)), triple);
+        }
+        for (String triple : List.of("x86_64-apple-darwin", "arm64-apple-darwin", "powerpc64-unknown-linux-gnu", "i686-pc-windows-msvc")) {
             assertEquals(enabled, HotCode.application(TargetPlatform.ofTriple(triple)), triple);
-            assertFalse(HotCode.linux(TargetPlatform.ofTriple(triple)), triple);
+            assertFalse(HotCode.regions(TargetPlatform.ofTriple(triple)), triple);
         }
         assertFalse(HotCode.supports(TargetPlatform.ofTriple("x86_64-w64-windows-gnu")));
     }

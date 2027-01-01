@@ -108,9 +108,9 @@ public class LlvmFunctionEmitter {
     @lombok.Setter
     private boolean unwinding;
     @lombok.Setter
-    private boolean patchable;
+    private String patchable = "";
     @lombok.Setter
-    private boolean loopEntries;
+    private String loopSection;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -191,9 +191,9 @@ public class LlvmFunctionEmitter {
             signature.append(" noinline");
         }
         signature.append(" \"frame-pointer\"=\"all\"");
-        if (patchable) signature.append(HotCode.PATCHABLE);
+        if (unwinding) signature.append(" uwtable");
+        signature.append(patchable);
         if (unwinding) {
-            signature.append(" uwtable");
             if (func.getTryCatchRanges() != null && !func.getTryCatchRanges().isEmpty())
                 signature.append(" personality i8* bitcast (i32 (...)* @__gcc_personality_v0 to i8*)");
         }
@@ -282,8 +282,8 @@ public class LlvmFunctionEmitter {
         sb.append("}\n\n");
         String text = unwinding && !catchLabelByRangeSet.isEmpty() ? TryInvokes.rewrite(sb.toString()) : sb.toString();
         String finished = SpeculativeOptimization.emit(func, signature.toString(), text);
-        return loopEntries && finished.equals(text) && func.getOwnerClass() != null
-                && !LlvmUtil.isSystemClassName(func.getOwnerClass()) ? LoopEntries.add(funcName, text) : finished;
+        return loopSection != null && finished.equals(text) && func.getOwnerClass() != null
+                && !LlvmUtil.isSystemClassName(func.getOwnerClass()) ? LoopEntries.add(funcName, text, loopSection) : finished;
     }
 
     private static List<Integer> emissionOrder(List<BasicBlock> blocks, int entryIdx) {

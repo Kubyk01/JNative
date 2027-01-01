@@ -14,11 +14,22 @@ static bool indirect(Value call) {
     return !LLVMIsACallBrInst(call) && !LLVMIsAConstant(LLVMGetCalledValue(call)) && !LLVMIsAInlineAsm(LLVMGetCalledValue(call));
 }
 
+/* How try and catch of a method start on Windows and ARMv7. What they need later is in memory, and the way back only
+   restores registers, so such a method can be copied. */
+static bool starts_try(Value call, Value target) {
+    const char *name = target ? name_of(target) : "";
+#ifdef _WIN64
+    if (!strcmp(name, "_setjmp")) return LLVMGetNumArgOperands(call) == 1;    /* C passes the frame, too */
+#endif
+    return !strcmp(name, "__jnative_setjmp");
+}
+
 static bool returns_twice(Value f) {
     unsigned id = LLVMGetEnumAttributeKindForName("returns_twice", 13);
     BLOCKS(block, f) INSTRUCTIONS(i, block) {
         if (!is_call(i)) continue;
         Value target = callee(i);
+        if (starts_try(i, target)) continue;
         if ((target && attr(target, "returns_twice")) || LLVMGetCallSiteEnumAttribute(i, LLVMAttributeFunctionIndex, id))
             return true;
     }

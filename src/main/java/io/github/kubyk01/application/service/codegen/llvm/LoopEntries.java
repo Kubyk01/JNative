@@ -215,6 +215,7 @@ public final class LoopEntries {
 
     private final String name, header, result;
     private final Map<String, String> parameters = new LinkedHashMap<>();
+    private final String section;    // where the records of the program lie together
     private final Graph graph;
     private final Map<String, Definition> definitions = new HashMap<>();
     /** Promotable stack slots with the type of the allocation, and the pointers derived from them. */
@@ -223,7 +224,8 @@ public final class LoopEntries {
     private final Map<String, Set<String>> slotTypes = new HashMap<>();
     private final Set<String> allocations = new HashSet<>();
 
-    private LoopEntries(String name, String header, String result, Graph graph) {
+    private LoopEntries(String name, String header, String result, Graph graph, String section) {
+        this.section = section;
         this.name = name;
         this.header = header;
         this.result = result;
@@ -231,7 +233,7 @@ public final class LoopEntries {
     }
 
     /** Returns the function with polls and its loop entries, or the text itself when it has no suitable loop. */
-    static String add(String name, String text) {
+    static String add(String name, String text, String section) {
         int open = text.indexOf(" {\n"), close = text.lastIndexOf("\n}");
         if (!text.startsWith("define ") || open < 0 || close < 0 || text.contains("blockaddress(") || text.contains("  indirectbr ")) return text;
         String header = text.substring(0, open);
@@ -241,7 +243,7 @@ public final class LoopEntries {
         if (graph == null) return text;
         graph.dominators();
         String result = header.substring("define ".length(), header.indexOf(" @" + name + "("));
-        LoopEntries entries = new LoopEntries(name, header, result, graph);
+        LoopEntries entries = new LoopEntries(name, header, result, graph, section);
         if (!entries.collect()) return text;
         List<Loop> loops = entries.loops();
         return loops.isEmpty() ? text : entries.emit(loops) + text.substring(close + 2);
@@ -624,7 +626,7 @@ public final class LoopEntries {
             entry(out, loop, g, tail);
             out.append('@').append(record(loop)).append(" = hidden global ").append(RECORD_TYPE).append(" { i32 0, i32 0, i64 ")
                 .append(loop.state()).append(", i8* bitcast (").append(functionType()).append(" @").append(name).append(" to i8*), i8* bitcast (")
-                .append(type(loop)).append("* @").append(name).append(MARK).append(loop.number()).append(" to i8*) }, section \"jn_loops\", align 8\n\n");
+                .append(type(loop)).append("* @").append(name).append(MARK).append(loop.number()).append(" to i8*) }, section \"").append(section).append("\", align 8\n\n");
         }
         return out.toString();
     }

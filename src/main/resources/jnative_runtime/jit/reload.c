@@ -5,12 +5,6 @@
  * thread: each thread moves to the new generation by itself, at the first call of a replaced function
  * that finds none of the old code on its stack. */
 
-#include <limits.h>
-#include <poll.h>
-#include <sys/prctl.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-
 typedef struct {
     uint32_t entry, symbol, unit, unused;
 } JnPatchReplaced;
@@ -43,7 +37,7 @@ static uint32_t     jn_generation;
 static struct {
     int  log;
     int  verify;
-    char path[sizeof(((struct sockaddr_un*)0)->sun_path)];
+    char path[1024];
     int  file;
 } jn_reload_config;
 
@@ -64,10 +58,16 @@ static __attribute__((format(printf, 1, 2))) void jn_reload_log(const char* form
     (void)!write(2, line, (size_t)n);
 }
 
+#ifdef _WIN32
+#include "jnative_runtime/jit/windows/channel.c"
+#else
+#include "jnative_runtime/jit/linux/channel.c"
+#endif
+
 /* ---------------------------------------------------------------- switching thread by thread */
 
 /* Return address inside code that a generation up to "to" replaced, or 0. General registers only. */
-static __attribute__((target("general-regs-only"), always_inline)) inline
+static __attribute__((always_inline JN_GENERAL_REGISTERS)) inline
 int jn_is_old_code(uintptr_t word, uint32_t from, uint32_t to) {
     for (uint32_t g = from + 1; g <= to; g++) {
         const JnGeneration* generation = &jn_generations[g];
@@ -82,22 +82,21 @@ int jn_is_old_code(uintptr_t word, uint32_t from, uint32_t to) {
 }
 
 /* Runs on the entry of a replaced function with the caller's argument registers saved in the stack. */
-__attribute__((used, noinline, target("general-regs-only")))
+__attribute__((used, noinline JN_GENERAL_REGISTERS))
 int jn_reload_decide(uint32_t generation, const uintptr_t* sp) {
     JnReloadThread* t = &jn_reload_thread;
     if (t->generation >= generation) return 1;
     uintptr_t top = jn_stack_hi;
-    /* A new thread: glibc keeps its control block at the top of the stack. */
-    if (top == 0) top = (uintptr_t)__builtin_thread_pointer();
+    if (top == 0) top = jn_thread_top();
     if (top == UINTPTR_MAX || top <= (uintptr_t)sp) return 0;
-    const uintptr_t* hi = (const uintptr_t*)(top & ~(uintptr_t)7);
+    const uintptr_t* hi = (const uintptr_t*)(top & ~(uintptr_t)(sizeof(uintptr_t) - 1));
     if (t->blocked_at >= sp && t->blocked_at < hi && *t->blocked_at == t->blocked_by) return 0;
     uint32_t husk = t->husk_count;
     while (husk > 0 && t->husks[husk - 1].at < sp) husk--;
     for (const volatile uintptr_t* at = sp; at < hi; at++) {
         if (husk > 0 && at == t->husks[husk - 1].at) {
             /* Nothing of that frame runs again but its end; what called it comes next. */
-            at = t->husks[--husk].frame;
+            at = t->husks[--husk].back - 1;
             continue;
         }
         uintptr_t word = *at;
@@ -115,8 +114,8 @@ int jn_reload_decide(uint32_t generation, const uintptr_t* sp) {
 __attribute__((noinline)) void* __jnative_osr(JnLoopRecord* record) {
     uint32_t target = __atomic_load_n(&record->target, __ATOMIC_ACQUIRE);
     /* The frame of the loop may be old code: it stops being used. The frames that called it may not. */
-    const uintptr_t* loop = *(const uintptr_t* const*)__builtin_frame_address(0);
-    if (target == 0 || !jn_reload_decide(__atomic_load_n(&jn_generation, __ATOMIC_ACQUIRE), loop + 1)) return NULL;
+    const uintptr_t* loop = JN_FRAME_OF_CALLER();
+    if (target == 0 || loop == NULL || !jn_reload_decide(__atomic_load_n(&jn_generation, __ATOMIC_ACQUIRE), jn_frame_back(loop))) return NULL;
     return (void*)(uintptr_t)target;
 }
 
@@ -157,49 +156,21 @@ static void jn_loops_update(void) {
     }
 }
 
-/* Generation in r11d; the result is in the zero flag. */
-__asm__(
-    ".text\n.p2align 4\n.type jn_reload_enter,@function\njn_reload_enter:\n"
-    "  .cfi_startproc\n"
-    "  pushq %rax\n  pushq %rdi\n  pushq %rsi\n  pushq %rdx\n  pushq %rcx\n  pushq %r8\n  pushq %r9\n  pushq %r10\n"
-    "  .cfi_adjust_cfa_offset 64\n"
-    "  movl %r11d, %edi\n  movq %rsp, %rsi\n"
-    "  call jn_reload_decide\n"
-    "  testl %eax, %eax\n"
-    "  popq %r10\n  popq %r9\n  popq %r8\n  popq %rcx\n  popq %rdx\n  popq %rsi\n  popq %rdi\n  popq %rax\n"
-    "  .cfi_adjust_cfa_offset -64\n"
-    "  ret\n  .cfi_endproc\n.size jn_reload_enter, .-jn_reload_enter\n");
-extern void jn_reload_enter(void) __attribute__((visibility("hidden")));
-
-#define JN_SWITCH_SIZE 64
-#define JN_SWITCH_SITE 32
-
-static void jn_put_jump(char* at, uint64_t to_address, const char* code, size_t n, uint64_t address) {
-    memcpy(at, code, n);
-    int32_t delta = (int32_t)((int64_t)to_address - (int64_t)(address + n + 4));
-    memcpy(at + n, &delta, 4);
-}
-
-/* A thread of this generation continues at +32, where the version is selected like at a function's
- * entry; any other one asks, and goes to the previous code when the answer is no. */
-static void jn_switch_build(char* at, uint64_t address, uint32_t generation, uint64_t next, uint64_t previous) {
-    int32_t slot = (int32_t)((char*)&jn_reload_thread.generation - (char*)__builtin_thread_pointer());
-    memset(at, 0xcc, JN_SWITCH_SIZE);
-    memcpy(at, "\x64\x44\x8b\x1c\x25", 5);                     /* mov %fs:slot, %r11d */
-    memcpy(at + 5, &slot, 4);
-    memcpy(at + 9, "\x41\x81\xfb", 3);                         /* cmp $generation, %r11d */
-    memcpy(at + 12, &generation, 4);
-    memcpy(at + 16, "\x73\x0e", 2);                            /* jae +32 */
-    memcpy(at + 18, "\xeb\x14", 2);                            /* jmp +40 */
-    memcpy(at + 20, "\x0f\x1f\x44\x00\x00\x0f\x1f\x44\x00\x00\x66\x90", 12);
-    jn_put_jump(at + 32, next, "\xe9", 1, address + 32);
-    memcpy(at + 37, "\x0f\x1f\x00", 3);
-    memcpy(at + 40, "\x41\xbb", 2);                            /* mov $generation, %r11d */
-    memcpy(at + 42, &generation, 4);
-    jn_put_jump(at + 46, (uint64_t)(uintptr_t)jn_reload_enter, "\xe8", 1, address + 46);
-    memcpy(at + 51, "\x75\xeb", 2);                            /* jne +32 */
-    jn_put_jump(at + 53, previous, "\xe9", 1, address + 53);
-}
+#if defined(__aarch64__)
+#include "jnative_runtime/jit/aarch64/switch.c"
+#elif defined(__riscv)
+#include "jnative_runtime/jit/riscv64/switch.c"
+#elif defined(__powerpc64__)
+#include "jnative_runtime/jit/ppc64/switch.c"
+#elif defined(__s390x__)
+#include "jnative_runtime/jit/s390x/switch.c"
+#elif defined(__arm__)
+#include "jnative_runtime/jit/arm/switch.c"
+#elif defined(__i386__)
+#include "jnative_runtime/jit/i386/switch.c"
+#else
+#include "jnative_runtime/jit/x86_64/switch.c"
+#endif
 
 static JnOldCode* jn_old_code;
 static size_t     jn_old_count, jn_old_cap;
@@ -284,8 +255,8 @@ typedef struct {
 } JnTouched;
 
 static JnTouched jn_touch_image(int32_t position, uint64_t target) {
-    const Elf64_Sym* s = &jn_syms[jn_sym_functions[position]];
-    return (JnTouched){s->st_value, s->st_size, target, &jn_entries[position], jn_sym_name(jn_sym_functions[position])};
+    uint32_t s = jn_sym_functions[position];
+    return (JnTouched){jn_sym_value(s), jn_sym_size(s), target, &jn_entries[position], jn_sym_name(s)};
 }
 
 /* The code that stops being called: it may still be on the stack of a thread. */
@@ -310,6 +281,18 @@ static int jn_patch_add(const char* name, uint64_t address, int function) {
     return 1;
 }
 
+/* Windows may load the program somewhere else than the file says. Offsets of thread-local variables are far below. */
+static uint64_t jn_patch_moved(const char* p, uint64_t address) {
+#ifdef _WIN32
+    uint64_t base = jn_patch_u64(p, JN_PATCH_IMAGE_BASE);
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const char*)&__ImageBase + __ImageBase.e_lfanew);
+    if (address >= base && address - base < nt->OptionalHeader.SizeOfImage) return address - base + (uint64_t)(uintptr_t)&__ImageBase;
+#else
+    (void)p;
+#endif
+    return address;
+}
+
 /* The caller holds jn_code_lock and keeps the patch in memory for good. */
 static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
     const char* names = p + jn_patch_u64(p, JN_PATCH_NAMES);
@@ -319,8 +302,8 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
     uint32_t count = jn_patch_u32(p, JN_PATCH_REPLACED_COUNT), added_count = jn_patch_u32(p, JN_PATCH_ADDED_COUNT);
     int contract = jn_patch_u32(p, JN_PATCH_CONTRACT) != 0, ok = 0;
     size_t symbols = 0, touched_count = 0;
-    const Elf64_Sym* symbol = NULL;
-    const char* symbol_names = NULL;
+    JnObject parsed = {0};
+    const JnObjectSymbol* symbol = NULL;
     static JnLoad load;
     memset(&load, 0, sizeof(load));
     load.patch = -1;
@@ -336,29 +319,29 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
         goto done;
     }
     if (count > 0) {
-        const Elf64_Ehdr* eh = (const Elf64_Ehdr*)object;
-        const Elf64_Shdr* sh = (const Elf64_Shdr*)(object + eh->e_shoff);
-        for (int i = 0; i < eh->e_shnum; i++) {
-            if (sh[i].sh_type != SHT_SYMTAB) continue;
-            symbols = sh[i].sh_size / sizeof(Elf64_Sym);
-            symbol = (const Elf64_Sym*)(object + sh[i].sh_offset);
-            symbol_names = object + sh[sh[i].sh_link].sh_offset;
+        if (!jn_object_read(&parsed, object, jn_patch_u64(p, JN_PATCH_OBJECT_SIZE))) {
+            snprintf(answer, answer_size, "the patch has no object file for this processor");
+            goto done;
         }
+        symbols = parsed.symbol_count;
+        symbol = parsed.symbols;
         load.origins = calloc(symbols + 1, sizeof(uint32_t));
         if (load.origins == NULL) {
             snprintf(answer, answer_size, "out of memory");
             goto done;
         }
+        for (size_t i = 0; i < symbols; i++) if (parsed.symbols[i].absolute) parsed.symbols[i].value = jn_patch_moved(p, parsed.symbols[i].value);
         for (uint32_t i = 0; i < count; i++) {
-            now[i] = jn_sym_at(replaced[i].entry);
-            if (now[i] < 0 || jn_sym_address(now[i]) != replaced[i].entry || !jn_code_replaceable(replaced[i].entry)
+            uint64_t entry = jn_patch_moved(p, replaced[i].entry);
+            now[i] = jn_sym_at(entry);
+            if (now[i] < 0 || jn_sym_address(now[i]) != entry || !jn_code_replaceable(entry)
                 || replaced[i].symbol >= symbols) {
                 snprintf(answer, answer_size, "%s cannot be replaced", now[i] < 0 ? "a function" : jn_sym_function_name(now[i]));
                 goto done;
             }
-            load.origins[replaced[i].symbol] = replaced[i].entry;
+            load.origins[replaced[i].symbol] = (uint32_t)entry;
         }
-        if (!jn_code_load(object, jn_patch_u64(p, JN_PATCH_OBJECT_SIZE), &load)) {
+        if (!jn_code_place(&parsed, &load)) {
             snprintf(answer, answer_size, "%s", load.error);
             goto done;
         }
@@ -371,7 +354,7 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
     }
     for (uint32_t i = 0; i < added_count; i++) {
         if (added[i].symbol >= symbols) continue;
-        const char* name = symbol_names + symbol[added[i].symbol].st_name;
+        const char* name = symbol[added[i].symbol].name;
         JnAdded* a = jn_added_find(name, 1);
         if (a != NULL && jn_code_replaceable(a->address)) {
             touched[touched_count++] = (JnTouched){a->address, 0, load.own[added[i].symbol], &a->entry, a->name};
@@ -398,9 +381,8 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
                    (void*)(uintptr_t)(load.known[fixups[i].target] + fixups[i].target_offset));
     }
     for (size_t i = 1; i < symbols; i++) {
-        int type = ELF64_ST_TYPE(symbol[i].st_info);
-        if (ELF64_ST_BIND(symbol[i].st_info) == STB_LOCAL || load.own[i] == 0 || load.own[i] != load.known[i]) continue;
-        jn_patch_add(symbol_names + symbol[i].st_name, load.own[i], type == STT_FUNC);
+        if (symbol[i].local || load.own[i] == 0 || load.own[i] != load.known[i]) continue;
+        jn_patch_add(symbol[i].name, load.own[i], symbol[i].function);
     }
     const uint32_t* literals = (const uint32_t*)(p + jn_patch_u64(p, JN_PATCH_LITERALS));
     for (uint32_t i = 0; i < jn_patch_u32(p, JN_PATCH_LITERAL_COUNT); i++) {
@@ -408,7 +390,7 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
     }
     for (uint32_t i = 0; i < added_count; i++) {
         if (added[i].symbol >= symbols || added[i].mirror >= symbols) continue;
-        jn_reload_row(load.own[added[i].symbol], symbol_names + symbol[added[i].symbol].st_name,
+        jn_reload_row(load.own[added[i].symbol], symbol[added[i].symbol].name,
                       (void*)(uintptr_t)load.known[added[i].mirror], names + added[i].method, names + added[i].descriptor,
                       (int32_t)added[i].access);
     }
@@ -428,7 +410,7 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
         uint32_t unit = i < count ? replaced[i].unit : added[i - count].unit;
         uint32_t from = i < count ? replaced[i].symbol : added[i - count].symbol;
         if (unit == 0 || unit > unit_count || from >= symbols) continue;
-        jn_jit_overlay(symbol_names + symbol[from].st_name, p + units[unit - 1].offset, units[unit - 1].size, unit_base + unit - 1);
+        jn_jit_overlay(symbol[from].name, p + units[unit - 1].offset, units[unit - 1].size, unit_base + unit - 1);
     }
     unit_base += unit_count;
 #endif
@@ -445,14 +427,12 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
         jn_generations[generation] = (JnGeneration){old, (uint32_t)jn_old_count};
         for (size_t k = 0; k < touched_count; k++) {
             const JnTouched* t = &touched[k];
-            uint64_t stub = (uint64_t)(uintptr_t)(switches + k * JN_SWITCH_SIZE), built = t->address + JN_PATCH_ENTRY_SIZE;
-            uint64_t head = *(const uint64_t*)(uintptr_t)t->address & 0xffffffffffull;
-            uint64_t previous = head == JN_ENTRY_NOP ? built : built + (uint64_t)(int64_t)(int32_t)(head >> 8);
-            jn_switch_build(switches + k * JN_SWITCH_SIZE, stub, generation, t->target ? t->target : built, previous);
+            uint64_t stub = (uint64_t)(uintptr_t)(switches + k * JN_SWITCH_SIZE), built = jn_code_behind(t->address);
+            jn_switch_build(switches + k * JN_SWITCH_SIZE, stub, generation, t->target ? t->target : built, jn_code_leads(t->address));
         }
         jn_code_protect(switches, switches_size, PROT_READ | PROT_EXEC);
         for (size_t k = 0; k < touched_count; k++) {
-            uint64_t stub = (uint64_t)(uintptr_t)(switches + k * JN_SWITCH_SIZE), built = touched[k].address + JN_PATCH_ENTRY_SIZE;
+            uint64_t stub = (uint64_t)(uintptr_t)(switches + k * JN_SWITCH_SIZE), built = jn_code_behind(touched[k].address);
             *touched[k].entry = (JnEntry){stub + JN_SWITCH_SITE, touched[k].target ? touched[k].target : built, generation};
         }
         __atomic_store_n(&jn_generation, generation, __ATOMIC_RELEASE);
@@ -462,13 +442,13 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
     } else {
         for (size_t k = 0; k < touched_count; k++) {
             JnEntry* e = touched[k].entry;
-            e->base = touched[k].target ? touched[k].target : e->site ? touched[k].address + JN_PATCH_ENTRY_SIZE : 0;
+            e->base = touched[k].target ? touched[k].target : e->site ? jn_code_behind(touched[k].address) : 0;
             jn_code_redirect(e->site ? e->site : touched[k].address, e->base);
         }
     }
     jn_reload_body++;
     for (size_t i = 1; i < symbols; i++) {
-        if (load.own[i] == 0 || strncmp(symbol_names + symbol[i].st_name, "jn_osr$", 7) != 0) continue;
+        if (load.own[i] == 0 || strncmp(symbol[i].name, "jn_osr$", 7) != 0) continue;
         jn_loop_add((JnLoopRecord*)(uintptr_t)load.own[i], -1, jn_reload_body);
     }
     for (size_t k = 0; k < touched_count; k++) jn_loops_replace(touched[k].address, touched[k].target ? jn_reload_body : 0);
@@ -486,6 +466,7 @@ static int jn_patch_apply(const char* p, char* answer, size_t answer_size) {
              contract ? "; each thread switches when it has left the old code" : "");
     ok = 1;
 done:
+    jn_object_free(&parsed);
     free(now);
     free(touched);
     free(load.origins);
@@ -512,40 +493,24 @@ static void jn_patch_receive(char* patch, size_t size, char* answer, size_t answ
 
 /* ---------------------------------------------------------------- delivery */
 
-static char* jn_read_all(int fd, size_t size) {
-    char* data = malloc(size);
-    size_t got = 0;
-    while (data != NULL && got < size) {
-        ssize_t n = read(fd, data + got, size - got);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            free(data);
-            return NULL;
-        }
-        got += (size_t)n;
-    }
-    return data;
-}
-
 #define JN_PATCH_LIMIT (1ull << 30)
 
-static void jn_reload_client(int fd) {
-    struct ucred peer;
-    socklen_t n = sizeof(peer);
+static void jn_reload_client(void) {
     char answer[1024];
-    /* A patch is code: only the user of the program and root may send one. */
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) != 0 || (peer.uid != geteuid() && peer.uid != 0)) return;
-    struct timeval wait = {30, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
     uint64_t size = 0;
-    char* patch = jn_read_all(fd, sizeof(size));
-    if (patch == NULL) return;
-    memcpy(&size, patch, sizeof(size));
-    free(patch);
-    patch = size >= JN_PATCH_HEADER_SIZE && size <= JN_PATCH_LIMIT ? jn_read_all(fd, (size_t)size) : NULL;
-    if (patch == NULL) snprintf(answer, sizeof(answer), "ERROR the patch is incomplete\n");
-    else jn_patch_receive(patch, (size_t)size, answer, sizeof(answer));
-    (void)!write(fd, answer, strlen(answer));
+    char* patch = NULL;
+    if (!jn_channel_read(&size, sizeof(size))) return;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    size = __builtin_bswap64(size);    /* the sender does not know the processor */
+#endif
+    if (size >= JN_PATCH_HEADER_SIZE && size <= JN_PATCH_LIMIT) patch = malloc((size_t)size);
+    if (patch == NULL || !jn_channel_read(patch, (size_t)size)) {
+        free(patch);
+        snprintf(answer, sizeof(answer), "ERROR the patch is incomplete\n");
+    } else {
+        jn_patch_receive(patch, (size_t)size, answer, sizeof(answer));
+    }
+    jn_channel_write(answer);
 }
 
 /* Threads that are kept on the old code by one of their frames. */
@@ -574,73 +539,43 @@ static void jn_reload_waiting(void) {
     jn_mutex_unlock(&jn_hold_list_lock);
 }
 
-static void jn_reload_remove_socket(void) { unlink(jn_reload_config.path); }
-
-static int jn_reload_listen(void) {
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    struct stat st;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", jn_reload_config.path);
-    if (lstat(address.sun_path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == geteuid()) unlink(address.sun_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd >= 0) fchmod(fd, 0600);
-    if (fd < 0 || bind(fd, (struct sockaddr*)&address, sizeof(address)) != 0 || chmod(address.sun_path, 0600) != 0
-        || listen(fd, 4) != 0) {
-        fprintf(stderr, "[jnative] hot reload: cannot listen on %s: %s\n", address.sun_path, strerror(errno));
-        if (fd >= 0) close(fd);
-        return -1;
-    }
-    atexit(jn_reload_remove_socket);
-    return fd;
-}
-
 /* The same without a socket, for programs behind a container or another system: a file that appears or changes. */
 static void jn_reload_watch(void) {
-    struct timespec last = {0, 0}, pause = {0, 250000000};
+    JnFileTime last = {0}, now;
     for (;;) {
-        nanosleep(&pause, NULL);
+        jn_jit_sleep(250000000);
         jn_reload_waiting();
-        struct stat st;
-        int fd = open(jn_reload_config.path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= JN_PATCH_HEADER_SIZE && (uint64_t)st.st_size <= JN_PATCH_LIMIT
-            && (st.st_mtim.tv_sec != last.tv_sec || st.st_mtim.tv_nsec != last.tv_nsec)) {
+        size_t size;
+        now = last;
+        char* patch = jn_private_file(jn_reload_config.path, JN_PATCH_LIMIT, &size, &now);
+        if (patch == NULL && size == 1) {
+            last = now;
+            fprintf(stderr, "[jnative] hot reload: %s must be writable only by the user of the program\n", jn_reload_config.path);
+        } else if (patch != NULL && size >= JN_PATCH_HEADER_SIZE && jn_patch_u64(patch, JN_PATCH_SIZE) == size) {
             char answer[1024];
-            if ((st.st_uid != geteuid() && st.st_uid != 0) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-                last = st.st_mtim;
-                fprintf(stderr, "[jnative] hot reload: %s must be writable only by the user of the program\n", jn_reload_config.path);
-            } else {
-                char* patch = jn_read_all(fd, (size_t)st.st_size);
-                if (patch != NULL && jn_patch_u64(patch, JN_PATCH_SIZE) == (uint64_t)st.st_size) {
-                    last = st.st_mtim;
-                    jn_patch_receive(patch, (size_t)st.st_size, answer, sizeof(answer));
-                    fprintf(stderr, "[jnative] hot reload: %s", answer);
-                } else {
-                    free(patch);   /* still being written */
-                }
-            }
+            last = now;
+            jn_patch_receive(patch, size, answer, sizeof(answer));
+            fprintf(stderr, "[jnative] hot reload: %s", answer);
+        } else {
+            free(patch);   /* still being written */
         }
-        close(fd);
     }
 }
 
 static void* jn_reload_main(void* unused) {
     (void)unused;
-    prctl(PR_SET_NAME, "jn-reload");
+    jn_thread_name("jn-reload");
     pthread_mutex_lock(&jn_code_lock);
     int ready = jn_code_start(1);
     pthread_mutex_unlock(&jn_code_lock);
     if (!ready) return NULL;
     if (jn_reload_config.file) jn_reload_watch();
-    int listener = jn_reload_listen();
-    if (listener < 0) return NULL;
+    if (!jn_channel_open(jn_reload_config.path, sizeof(jn_reload_config.path))) return NULL;
     jn_reload_log("listening on %s", jn_reload_config.path);
     for (;;) {
-        struct pollfd p = {listener, POLLIN, 0};
-        if (poll(&p, 1, jn_generation ? 1000 : -1) > 0) {
-            int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
-            if (fd < 0) continue;
-            jn_reload_client(fd);
-            close(fd);
+        if (jn_channel_wait(jn_generation ? 1000 : -1)) {
+            jn_reload_client();
+            jn_channel_end();
         }
         jn_reload_waiting();
     }
@@ -650,12 +585,11 @@ static void* jn_reload_main(void* unused) {
 static void jn_reload_start(void) {
     static const char* const modes[] = {"off", "on", NULL};
     if (jn_env_choice("JN_RELOAD", modes) == 0) return;
+    jn_arena_open();
     jn_reload_config.log = (int)jn_env_count("JN_RELOAD_LOG", 0);
     jn_reload_config.verify = jn_env_count("JN_RELOAD_VERIFY", 0) != 0;
     const char* path = getenv("JN_RELOAD_SOCKET");
-    char standard[64];
-    snprintf(standard, sizeof(standard), "unix:/tmp/jnative-%d.sock", (int)getpid());
-    if (path == NULL || path[0] == '\0') path = standard;
+    if (path == NULL) path = "";
     jn_reload_config.file = strncmp(path, "file:", 5) == 0;
     if (strncmp(path, "file:", 5) == 0 || strncmp(path, "unix:", 5) == 0) path += 5;
     if (snprintf(jn_reload_config.path, sizeof(jn_reload_config.path), "%s", path) >= (int)sizeof(jn_reload_config.path)) {

@@ -4,12 +4,8 @@
 
 #include "jnative_runtime/jit/llvm.h"
 
-#include <cpuid.h>
 #include <malloc.h>
 #include <math.h>
-#include <sched.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
 
 enum { JN_JIT_ON, JN_JIT_OFF, JN_JIT_CACHE_ONLY };
 enum { JN_V_QUEUED, JN_V_COUNTING, JN_V_ACTIVE, JN_V_DROPPED, JN_V_BUILT };
@@ -75,12 +71,6 @@ static int32_t         jn_jit_queue[256];
 static uint32_t        jn_jit_queue_head, jn_jit_queue_tail;
 static int             jn_jit_active;
 
-static uint64_t jn_jit_now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-}
-
 static __attribute__((format(printf, 2, 3))) void jn_jit_log(int level, const char* format, ...) {
     if (jn_jit_config.log < level) return;
     char line[1024];
@@ -143,7 +133,7 @@ static void jn_bitcode_drop(void) {
     const JnBitcodeUnit* last = &jn_bitcode_units()[b->units - 1];
     uintptr_t from = ((uintptr_t)jnative_bitcode + 4095) & ~(uintptr_t)4095;
     uintptr_t to = ((uintptr_t)jnative_bitcode + last->offset + last->size) & ~(uintptr_t)4095;
-    if (from < to) madvise((void*)from, to - from, MADV_DONTNEED);
+    if (from < to) jn_pages_drop((void*)from, to - from);
 }
 
 static const JnBitcodeFunction* jn_bitcode_search(const JnBitcodeFunction* table, uint32_t n, uint64_t hash) {
@@ -162,8 +152,8 @@ static int jn_host_find_function(const char* name, uint32_t* unit, uint32_t* siz
     uint64_t hash = jn_name_hash(name, strlen(name));
     if (jn_compile_generation != UINT32_MAX) {
         /* A thread may still run the code from before a reload; it must not find a newer body inside. */
-        uint32_t symbol = jn_sym_find(name, NULL, STT_FUNC);
-        int32_t at = symbol ? jn_sym_at(jn_syms[symbol].st_value) : -1;
+        uint32_t symbol = jn_sym_find(name, NULL, JN_SYM_FUNCTION);
+        int32_t at = symbol ? jn_sym_at(jn_sym_value(symbol)) : -1;
         if (at >= 0 && jn_entries[at].generation > jn_compile_generation) return 0;
     }
     for (JnOverlay* o = __atomic_load_n(&jn_overlays, __ATOMIC_ACQUIRE); o != NULL; o = o->next) {
@@ -199,17 +189,17 @@ static const void* jn_host_unit(uint32_t unit, size_t* size, size_t* raw_size) {
 }
 
 static int jn_host_data_address(const char* name, const char* file, uint64_t* address) {
-    uint32_t i = jn_sym_find(name, file, STT_OBJECT);
-    if (i != 0) *address = jn_syms[i].st_value;
+    uint32_t i = jn_sym_find(name, file, JN_SYM_DATA);
+    if (i != 0) *address = jn_sym_value(i);
     else if (file == NULL && jn_added_address(name, 0) != 0) *address = jn_added_address(name, 0);
     else *address = file == NULL ? (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, name) : 0;
     return *address != 0 && *address <= INT32_MAX;
 }
 
 static int jn_host_tls_offset(const char* name, const char* file, int64_t* offset) {
-    uint32_t i = jn_sym_find(name, file, STT_TLS);
+    uint32_t i = jn_sym_find(name, file, JN_SYM_THREAD);
     if (i == 0) return 0;
-    *offset = (int64_t)jn_syms[i].st_value - jn_tls_end;
+    *offset = jn_sym_thread_offset(i);
     return 1;
 }
 
@@ -217,9 +207,9 @@ static int jn_host_has_function(const char* name) { return jn_function_address(n
 
 /* Other units could still refer to it when it was compiled, so nothing changed how it is called. */
 static int jn_host_internal_function(const char* name, const char* file, uint64_t* address) {
-    uint32_t i = jn_sym_find(name, file, STT_FUNC);
-    if (i == 0 || !jn_sym_shared(&jn_syms[i])) return 0;
-    *address = jn_syms[i].st_value;
+    uint32_t i = jn_sym_find(name, file, JN_SYM_FUNCTION);
+    if (i == 0 || !jn_sym_shared(i)) return 0;
+    *address = jn_sym_value(i);
     return *address <= INT32_MAX;
 }
 
@@ -247,7 +237,7 @@ static int jn_dispatch_collect(JnDispatch* d) {
         uint64_t at = jn_sym_classes[i];
         for (int k = 0; k < d->count && at != 0; k++) {
             at += (uint64_t)d->offsets[k];
-            at = at < jnative_static_low || at + 8 > jnative_static_high || (at & 7) != 0 ? 0 : *(const uint64_t*)(uintptr_t)at;
+            at = at < jnative_static_low || at + sizeof(uintptr_t) > jnative_static_high || at % sizeof(uintptr_t) != 0 ? 0 : *(const uintptr_t*)(uintptr_t)at;
         }
         at = jn_image_code(at);
         if (at == 0 || at > UINT32_MAX) continue;
@@ -295,7 +285,7 @@ static const char* jn_host_function_name(uint64_t address) {
     address = jn_image_code(address);
     int32_t at = jn_sym_at(address);
     if (at < 0 || jn_sym_address(at) != address) return NULL;
-    return ELF64_ST_BIND(jn_syms[jn_sym_functions[at]].st_info) == STB_LOCAL ? NULL : jn_sym_function_name(at);
+    return jn_sym_local(jn_sym_functions[at]) ? NULL : jn_sym_function_name(at);
 }
 
 static int jn_host_object_word(uint64_t object, uint64_t offset, uint64_t size, uint64_t* value) {
@@ -320,7 +310,11 @@ static const JnLlvmHost jn_llvm_host = {
     jn_host_make_for_class,
 };
 
-static void jn_c_function_found(const char* name, uint32_t unit) {
+static void jn_c_function_found(const char* name, uint32_t unit, int is_variable) {
+    if (is_variable) {
+        jn_static_found(name);
+        return;
+    }
     if (jn_c_function_count == jn_c_function_cap) {
         uint32_t cap = jn_c_function_cap ? jn_c_function_cap * 2 : 4096;
         JnBitcodeFunction* grown = realloc(jn_c_functions, cap * sizeof(*grown));
@@ -345,25 +339,34 @@ static int jn_jit_llvm_start(void) {
     const JnBitcode* b = (const JnBitcode*)jnative_bitcode;
     if (b->magic != JN_BITCODE_MAGIC || b->version != JN_BITCODE_VERSION) return 0;
     uint64_t started = jn_jit_now();
-    if (!jn_llvm_start(&jn_llvm_host, jn_jit_config.memory / 4)) {
-        fprintf(stderr, "[jnative] JIT: LLVM rejected its settings\n");
+    char problem[256] = "";
+    if (!jn_llvm_start(&jn_llvm_host, jn_jit_config.memory / 4, problem, sizeof(problem))) {
+        /* A program that has to find LLVM on the machine runs without it as well. */
+        const char* asked = getenv("JN_JIT");
+        if ((asked != NULL && asked[0] != '\0') || jn_jit_config.log > 0) fprintf(stderr, "[jnative] JIT: %s\n", problem);
         return 0;
     }
     for (uint32_t i = 0; i < b->units; i++) {
         if (!jn_bitcode_units()[i].indexed) jn_llvm_list_functions(i, jn_c_function_found);
     }
     qsort(jn_c_functions, jn_c_function_count, sizeof(*jn_c_functions), jn_compare_bitcode_functions);
+    jn_statics_end();
     jn_llvm_ready = 1;
     jn_jit_log(2, "ready in %.0f ms: %u functions with bitcode, cpu %.60s",
                (double)(jn_jit_now() - started) / 1e6, b->functions + jn_c_function_count, jn_llvm_cpu());
     return 1;
 }
 
-/* LLVM registers destructors for its globals. The compile threads may still use them at exit. */
-extern int __real___cxa_atexit(void (*)(void*), void*, void*);
-int __wrap___cxa_atexit(void (*function)(void*), void* argument, void* dso) {
-    return jn_jit_thread ? 0 : __real___cxa_atexit(function, argument, dso);
+#ifndef _WIN32
+/* LLVM registers destructors for its globals. The compile threads may still use them at exit. The function of the
+ * program goes before the one of the system, for LLVM inside the program and for LLVM as a library. */
+int __cxa_atexit(void (*function)(void*), void* argument, void* dso) {
+    static int (*next)(void (*)(void*), void*, void*);
+    if (jn_jit_thread) return 0;
+    if (next == NULL) next = (int (*)(void (*)(void*), void*, void*))dlsym(RTLD_NEXT, "__cxa_atexit");
+    return next(function, argument, dso);
 }
+#endif
 
 static int jn_site_count(uint64_t* slot, uint64_t key, uint64_t function) {
     uint64_t have = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -381,7 +384,7 @@ _Static_assert(offsetof(JNativeVTable, type_id) == JN_CLASS_NUMBER, "type checks
 
 /* Called by counting versions before each virtual call and type check. "class" is where the lookup of the function began, or
  * NULL; classes that the program made while it ran do not count as one, their memory may get another meaning. */
-__attribute__((used, visibility("default"), preserve_most, noinline))
+__attribute__((used, visibility("default"), noinline)) JN_COUNTING_CALL
 void jn_jit_count_target(uint64_t* site, void* function, void* class) {
     uint64_t target = (uint64_t)(uintptr_t)function, from = (uint64_t)(uintptr_t)class;
     if (from >= jnative_static_low && from < jnative_static_high && from <= UINT32_MAX) {
@@ -439,6 +442,7 @@ static struct {
     void*     known;          /* the profile of the rounds before, and how many reloads it has seen */
     uint32_t  known_reloads;
     uint64_t  ready_ns;
+    uint64_t  work_before;    /* processor time of the program when counting began */
     int       rounds;
     size_t    space;          /* what the last round took from the code arena */
     size_t    space_before;
@@ -570,17 +574,6 @@ typedef struct {
     uint64_t cpu, checksum;
 } JnCacheHeader;
 
-/* The code uses every instruction set of the processor that it was compiled on. */
-static uint64_t jn_cpu_features(void) {
-    unsigned f[12] = {0}, a, b, c;
-    if (__get_cpuid(1, &a, &b, &f[0], &f[1])) {
-        if (f[0] & bit_OSXSAVE) __asm__("xgetbv" : "=a"(f[2]), "=d"(f[3]) : "c"(0));
-    }
-    if (__get_cpuid_count(7, 0, &a, &f[4], &f[5], &f[6])) __get_cpuid_count(7, 1, &f[7], &f[8], &c, &f[9]);
-    __get_cpuid(0x80000001, &a, &b, &f[10], &f[11]);
-    return jn_name_hash((const char*)f, sizeof(f));
-}
-
 static void jn_cache_path(char* path, size_t size, const char* root) {
     snprintf(path, size, "%s/%s/%016llx.jnc", jn_jit_config.cache, jn_build_id,
              (unsigned long long)(jn_name_hash(root, strlen(root)) ^ jn_cpu_features()));
@@ -588,26 +581,16 @@ static void jn_cache_path(char* path, size_t size, const char* root) {
 
 static void jn_cache_store(const char* root, const JnCompiled* c) {
     if (jn_jit_config.cache[0] == '\0' || jn_build_id[0] == '\0') return;
-    char path[1200], temporary[1240];
-    snprintf(path, sizeof(path), "%s", jn_jit_config.cache);
-    mkdir(path, 0700);
+    char path[1200];
+    jn_directory_make(jn_jit_config.cache);
     snprintf(path, sizeof(path), "%s/%s", jn_jit_config.cache, jn_build_id);
-    mkdir(path, 0700);
+    jn_directory_make(path);
     jn_cache_path(path, sizeof(path), root);
-    snprintf(temporary, sizeof(temporary), "%s.%d", path, (int)getpid());
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        jn_jit_log(1, "cannot write the cache %s: %s", path, strerror(errno));
-        return;
-    }
     JnCacheHeader h = {"JNCACHE", JN_BITCODE_VERSION, (uint32_t)strlen(root) + 1, (uint32_t)c->bodies_size, (uint32_t)c->object_size,
                        jn_cpu_features(), jn_name_hash(c->bodies, c->bodies_size) ^ jn_name_hash(c->object, c->object_size) * 31};
-    int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h)
-        && write(fd, root, h.root_size) == (ssize_t)h.root_size
-        && write(fd, c->bodies, h.bodies_size) == (ssize_t)h.bodies_size
-        && write(fd, c->object, h.object_size) == (ssize_t)h.object_size;
-    close(fd);
-    if (!ok || rename(temporary, path) != 0) unlink(temporary);
+    const char* const parts[] = {(const char*)&h, root, c->bodies, c->object};
+    const size_t sizes[] = {sizeof(h), h.root_size, h.bodies_size, h.object_size};
+    if (!jn_file_write(path, parts, sizes, 4)) jn_jit_log(1, "cannot write the cache %s: %s", path, strerror(errno));
 }
 
 /* ---------------------------------------------------------------- installing */
@@ -618,7 +601,7 @@ static int jn_version_install(int32_t index, const char* object, size_t size, ui
     memset(&load, 0, sizeof(load));
     load.patch = index;
     load.counters = counters;
-    load.guards = (char*)jn_jit_guards[index % JN_GUARD_SLOTS] - (char*)__builtin_thread_pointer();
+    load.guards = jn_thread_offset(jn_jit_guards[index % JN_GUARD_SLOTS]);
     *error = load.error;
     if (!jn_code_load(object, size, &load)) return 0;
     v->target = jn_code_newest(&load, jn_sym_function_name(v->root));
@@ -684,8 +667,8 @@ static void jn_version_bodies(JnVersion* v, char* bodies, size_t size) {
     v->inside = malloc((n + 1) * sizeof(int32_t));
     if (v->inside == NULL) return;
     for (const char* name = bodies; name < bodies + size; name += strlen(name) + 1) {
-        uint32_t symbol = jn_sym_find(name, NULL, STT_FUNC);
-        int32_t at = symbol ? jn_sym_at(jn_syms[symbol].st_value) : -1;
+        uint32_t symbol = jn_sym_find(name, NULL, JN_SYM_FUNCTION);
+        int32_t at = symbol ? jn_sym_at(jn_sym_value(symbol)) : -1;
         if (at >= 0) v->inside[v->inside_count++] = at;
     }
     qsort(v->inside, v->inside_count, sizeof(int32_t), jn_compare_positions);
@@ -699,71 +682,61 @@ static int32_t jn_version_new(int32_t root) {
     return jn_version_count++;
 }
 
+static int jn_cache_loaded;
+
+static void jn_cache_load_file(const char* path) {
+    size_t n = strlen(path), size;
+    if (strcmp(path + n - (n < 4 ? n : 4), ".jnc") != 0) return;
+    char* data = jn_private_file(path, 1u << 30, &size, NULL);
+    if (data == NULL || size < sizeof(JnCacheHeader)) {
+        jn_jit_log(1, "ignoring the cache file %s", path);
+        free(data);
+        return;
+    }
+    JnCacheHeader h;
+    memcpy(&h, data, sizeof(h));
+    const char* root = data + sizeof(h);
+    uint32_t symbol = 0;
+    if (memcmp(h.magic, "JNCACHE", 8) == 0 && h.version == JN_BITCODE_VERSION
+        && sizeof(h) + (uint64_t)h.root_size + h.bodies_size + h.object_size == (uint64_t)size
+        && h.root_size > 0 && root[h.root_size - 1] == '\0' && h.cpu == jn_cpu_features()
+        && h.checksum == (jn_name_hash(root + h.root_size, h.bodies_size)
+                          ^ jn_name_hash(root + h.root_size + h.bodies_size, h.object_size) * 31)) {
+        symbol = jn_sym_find(root, NULL, JN_SYM_FUNCTION);
+    } else {
+        jn_jit_log(1, "ignoring the cache file %s: damaged or made for another processor", path);
+    }
+    int32_t at = symbol ? jn_sym_at(jn_sym_value(symbol)) : -1;
+    pthread_mutex_lock(&jn_code_lock);
+    int32_t index = at >= 0 && jn_code_replaceable(jn_sym_address(at)) && jn_version_of[at] == 0 ? jn_version_new(at) : -1;
+    if (index >= 0) {
+        char* bodies = malloc(h.bodies_size + 1);
+        if (bodies != NULL) {
+            memcpy(bodies, root + h.root_size, h.bodies_size);
+            jn_version_bodies(&jn_versions[index], bodies, h.bodies_size);
+        }
+        const char* error;
+        if (jn_version_install(index, root + h.root_size + h.bodies_size, h.object_size, 0, &error)) {
+            jn_versions[index].state = JN_V_ACTIVE;
+            jn_versions[index].checked = 1;
+            jn_cache_loaded++;
+        } else {
+            jn_versions[index].state = JN_V_DROPPED;
+        }
+    }
+    pthread_mutex_unlock(&jn_code_lock);
+    free(data);
+}
+
 static void jn_cache_load(void) {
     char path[1200];
     snprintf(path, sizeof(path), "%s/%s", jn_jit_config.cache, jn_build_id);
-    DIR* dir = jn_build_id[0] ? opendir(path) : NULL;
-    if (dir == NULL) return;
-    int loaded = 0;
-    struct dirent* e;
-    while ((e = readdir(dir)) != NULL) {
-        size_t n = strlen(e->d_name);
-        if (n < 5 || strcmp(e->d_name + n - 4, ".jnc") != 0) continue;
-        int fd = openat(dirfd(dir), e->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        struct stat st;
-        if (fd < 0) continue;
-        /* This becomes code of the process, so nobody else may be able to write it. */
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0)
-            || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 || st.st_size < (off_t)sizeof(JnCacheHeader)) {
-            jn_jit_log(1, "ignoring the cache file %s", e->d_name);
-            close(fd);
-            continue;
-        }
-        char* data = malloc((size_t)st.st_size);
-        ssize_t got = data ? read(fd, data, (size_t)st.st_size) : -1;
-        close(fd);
-        JnCacheHeader h;
-        if (got == st.st_size) {
-            memcpy(&h, data, sizeof(h));
-            const char* root = data + sizeof(h);
-            uint32_t symbol = 0;
-            if (memcmp(h.magic, "JNCACHE", 8) == 0 && h.version == JN_BITCODE_VERSION
-                && sizeof(h) + (uint64_t)h.root_size + h.bodies_size + h.object_size == (uint64_t)st.st_size
-                && h.root_size > 0 && root[h.root_size - 1] == '\0' && h.cpu == jn_cpu_features()
-                && h.checksum == (jn_name_hash(root + h.root_size, h.bodies_size)
-                                  ^ jn_name_hash(root + h.root_size + h.bodies_size, h.object_size) * 31)) {
-                symbol = jn_sym_find(root, NULL, STT_FUNC);
-            } else {
-                jn_jit_log(1, "ignoring the cache file %s: damaged or made for another processor", e->d_name);
-            }
-            int32_t at = symbol ? jn_sym_at(jn_syms[symbol].st_value) : -1;
-            pthread_mutex_lock(&jn_code_lock);
-            int32_t index = at >= 0 && jn_code_replaceable(jn_sym_address(at)) && jn_version_of[at] == 0 ? jn_version_new(at) : -1;
-            if (index >= 0) {
-                char* bodies = malloc(h.bodies_size + 1);
-                if (bodies != NULL) {
-                    memcpy(bodies, root + h.root_size, h.bodies_size);
-                    jn_version_bodies(&jn_versions[index], bodies, h.bodies_size);
-                }
-                const char* error;
-                if (jn_version_install(index, root + h.root_size + h.bodies_size, h.object_size, 0, &error)) {
-                    jn_versions[index].state = JN_V_ACTIVE;
-                    jn_versions[index].checked = 1;
-                    loaded++;
-                } else {
-                    jn_versions[index].state = JN_V_DROPPED;
-                }
-            }
-            pthread_mutex_unlock(&jn_code_lock);
-        }
-        free(data);
-    }
-    closedir(dir);
+    if (jn_build_id[0] != '\0') jn_directory_each(path, jn_cache_load_file);
     pthread_mutex_lock(&jn_code_lock);
     jn_loops_update();
     pthread_mutex_unlock(&jn_code_lock);
     jn_symbols_drop();
-    jn_jit_log(1, "%d compiled function(s) from the cache", loaded);
+    jn_jit_log(1, "%d compiled function(s) from the cache", jn_cache_loaded);
 }
 
 /* ---------------------------------------------------------------- compiling */
@@ -888,9 +861,9 @@ static void jn_jit_compile(int32_t index) {
 static void* jn_jit_worker(void* unused) {
     (void)unused;
     jn_jit_thread = 1;
-    prctl(PR_SET_NAME, "jn-jit-compile");
+    jn_thread_name("jn-jit-compile");
     jn_prof_skip_me();
-    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), (int)jn_env_count("JN_JIT_NICE", 0));
+    jn_thread_nice((int)jn_env_count("JN_JIT_NICE", 0));
     for (;;) {
         pthread_mutex_lock(&jn_jit_queue_lock);
         while (jn_jit_queue_head == jn_jit_queue_tail) pthread_cond_wait(&jn_jit_queue_ready, &jn_jit_queue_lock);
@@ -1144,11 +1117,11 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
     /* On huge pages one entry of the instruction TLB covers it all. They need whole pages of equal rights.
      * Only the final code runs long enough for that. */
     const int final = !early && !jn_versions[first].counting;
-    const uintptr_t page = final ? 2u << 20 : 4096;
+    const uintptr_t page = final ? 2u << 20 : JN_PAGE;
     uintptr_t area = ((uintptr_t)jn_code_arena + jn_code_text + page - 1) & ~(page - 1);
     size_t area_size = (need + page - 1) & ~(page - 1);
     if (area - (uintptr_t)jn_code_arena + area_size + page > jn_code_free() + jn_code_text
-        || !jn_code_protect((void*)area, area_size, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        || !jn_arena_commit((char*)area - JN_CODE_FRONT, area_size + JN_CODE_FRONT) || !jn_code_protect((void*)area, area_size, PROT_READ | PROT_WRITE | PROT_EXEC)) {
         jn_jit_log(1, "no code    for the region: the code arena is full (JN_JIT_ARENA)");
         __atomic_store_n(&jn_jit_stopping, 1, __ATOMIC_RELEASE);
         loaded = -1;
@@ -1161,7 +1134,7 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
         }
         goto done;
     }
-    if (final && jn_huge_pages()) madvise((void*)area, area_size, MADV_HUGEPAGE);
+    if (final && jn_huge_pages()) jn_pages_huge((void*)area, area_size);
     const int tables = final ? jn_tables_open() : -1;
     jn_code_text = area - (uintptr_t)jn_code_arena;
     for (int32_t k = first; k < last; k++) {
@@ -1204,12 +1177,10 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
             uint32_t target = jn_newest[call->callee];
             /* The parts of the counting step before this one go away, final ones stay. */
             if (target == 0 || (jn_versions[first].counting && (target < from || target >= to)) || call->at < from || call->at >= to) continue;
-            if (call->compared) {
-                if (tables >= 0) memcpy((void*)(uintptr_t)call->at, &target, 4);
-                continue;
-            }
-            int32_t delta = (int32_t)((int64_t)target + call->addend - (int64_t)call->at);
-            memcpy((void*)(uintptr_t)call->at, &delta, 4);
+            if (call->compared && tables < 0) continue;
+            /* This code has never run. A call that cannot reach the place keeps its way through the entry. */
+            if (!call->compared) target = jn_cpu_call_entry((const char*)(uintptr_t)target, target);
+            jn_cpu_fix((char*)(uintptr_t)call->at, call->at, call->fix, (int64_t)target + call->addend);
         }
         jn_code_sync();
     }
@@ -1225,8 +1196,10 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
             uint32_t target = jn_newest[root];
             if (target < v->target || target < from) continue;
             if (tables >= 0) jn_direct[root] = target;
-            if (!jn_code_replaceable(jn_sym_address(root))) continue;
-            if (!jn_code_switch(root, target)) continue;
+            if (!jn_code_replaceable(jn_sym_address(root)) || !jn_code_switch(root, target)) {
+                jn_jit_log(2, "no entry   %s", jn_sym_function_name(root));
+                continue;
+            }
             jn_jit_active += jn_version_of[root] == 0;
             jn_version_of[root] = k + 1;
             switched++;
@@ -1237,7 +1210,7 @@ static int jn_region_install(int32_t first, int32_t last, int early) {
     }
     if (tables >= 0) {
         jn_tables_update(tables);
-        close(tables);
+        jn_pages_close(tables);
         jn_jit_log(1, "tables     %zu places lead straight to new code", jn_table_slot_count);
     }
     jn_loops_update();
@@ -1251,7 +1224,7 @@ static int jn_region_can(int32_t i, uint32_t* size) {
     uint32_t unit;
     uint64_t address = jn_sym_address(i);
     if (jn_attempts[i] >= 2 || jn_newest[i] != 0 || jn_entries[i].generation != 0 || jn_loop_method(address) != 0
-        || ELF64_ST_BIND(jn_syms[jn_sym_functions[i]].st_info) == STB_LOCAL
+        || jn_sym_local(jn_sym_functions[i])
         || !jn_host_find_function(jn_sym_function_name(i), &unit, size)) return 0;
     if (*size <= 1) *size = 150;    /* C code: not known */
     if (*size > 20000) return 0;    /* a table of all methods or the like: building it takes longer than all others */
@@ -1304,8 +1277,8 @@ typedef struct {
 } JnRegionCallers;
 
 static int32_t jn_region_position(const char* name) {
-    uint32_t symbol = strchr(name, '@') == NULL ? jn_sym_find(name, NULL, STT_FUNC) : 0;
-    return symbol ? jn_sym_at(jn_syms[symbol].st_value) : -1;
+    uint32_t symbol = strchr(name, '@') == NULL ? jn_sym_find(name, NULL, JN_SYM_FUNCTION) : 0;
+    return symbol ? jn_sym_at(jn_sym_value(symbol)) : -1;
 }
 
 static void jn_region_caller(void* to, const char* caller, const char* callee, uint64_t calls) {
@@ -1598,7 +1571,8 @@ static int jn_region_counted_enough(void) {
         const JnVersion* v = &jn_versions[k];
         for (size_t i = 0; v->state == JN_V_COUNTING && i < v->count_words && sum < 20000000; i++) sum += v->counters[i] >> 48 ? 0 : v->counters[i];
     }
-    return sum >= 20000000;
+    /* Or it works, but never comes here: the loop of a thread, which it entered long ago. */
+    return sum >= 20000000 || (sum == 0 && jn_process_work() - jn_region.work_before > 3 * jn_jit_config.region_time);
 }
 
 /* Where the counters never saw null, the code reads without a test, and a null there is found by a fault. When nulls are
@@ -1611,6 +1585,7 @@ static void jn_region_nulls(void) {
     if (jn_region.null_windows < 3 || jn_region.stage != JN_REGION_LOOK || jn_region.null_rounds >= JN_NULL_ROUNDS
         || jn_region.known == NULL || jn_region.known_reloads != __atomic_load_n(&jn_reload_count, __ATOMIC_ACQUIRE)) return;
     size_t n = 0, cap = 0, text = 0;
+    int found = 0;    /* not in code of a hot reload: that is no part here */
     if (jn_meets_null == NULL) jn_meets_null = calloc(jn_sym_function_count + 1, 1);
     for (int32_t k = 0; k < jn_version_count; k++) {
         const JnVersion* v = &jn_versions[k];
@@ -1620,13 +1595,14 @@ static void jn_region_nulls(void) {
         for (uint32_t i = 0; jn_meets_null != NULL && i < JN_NULL_PLACES; i++) {
             uint32_t pc = __atomic_load_n(&jn_code_null_at[i], __ATOMIC_RELAXED);
             if (pc < v->target || pc >= v->text_end) continue;
+            found = 1;
             const JnCodeRange* r = jn_code_range(pc);
             int32_t at = r != NULL && r->origin ? jn_sym_at(r->origin) : -1;
             if (at >= 0 && jn_version_has_root(v, at)) jn_meets_null[at] = 1;
             else for (uint32_t j = 0; j < v->root_count; j++) jn_meets_null[v->roots[j]] = 1;
         }
     }
-    JnRegionItem* items = 3 * text < jn_code_free() ? malloc((cap + 1) * sizeof(*items)) : NULL;
+    JnRegionItem* items = found && 3 * text < jn_code_free() ? malloc((cap + 1) * sizeof(*items)) : NULL;
     for (int32_t k = 0; items != NULL && k < jn_version_count; k++) {
         const JnVersion* v = &jn_versions[k];
         for (uint32_t i = 0; v->roots != NULL && v->state == JN_V_ACTIVE && i < v->root_count; i++) {
@@ -1639,8 +1615,9 @@ static void jn_region_nulls(void) {
             items[n++] = (JnRegionItem){v->roots[i], size <= 1 ? 150 : size, count};
         }
     }
-    jn_region.null_rounds++;
     jn_region.null_windows = 0;
+    if (!found) return;
+    jn_region.null_rounds++;
     jn_region.profile = jn_region.known;
     jn_region.known = NULL;
     jn_region.space_before = jn_code_text + jn_code_data;
@@ -1686,6 +1663,7 @@ static void jn_region_step(void) {
                 if (jn_versions[k].state == JN_V_COUNTING) memset(jn_versions[k].counters, 0, jn_versions[k].count_words * 8);
             }
             jn_region.ready_ns = jn_jit_now() + jn_jit_config.region_time;
+            jn_region.work_before = jn_process_work();
             jn_region.stage = JN_REGION_COUNT;
             break;
         case JN_REGION_COUNT:
@@ -1753,28 +1731,18 @@ static void jn_jit_overlay(const char* name, const char* bitcode, size_t size, u
     __atomic_store_n(&jn_overlays, o, __ATOMIC_RELEASE);
 }
 
-static void jn_jit_sleep(uint64_t ns) {
-    struct timespec t = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
-    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
-}
-
 /* A program that hardly works needs no better code, and should not pay for the tables of the JIT. */
 static void jn_jit_wait_for_work(void) {
-    struct timespec before, after;
+    uint64_t before;
     do {
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &before);
+        before = jn_process_work();
         jn_jit_sleep(jn_jit_config.window);
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &after);
-    } while ((after.tv_sec - before.tv_sec) * 1e9 + (double)(after.tv_nsec - before.tv_nsec) < (double)jn_jit_config.window / 8);
+    } while (jn_process_work() - before < jn_jit_config.window / 8);
 }
 
 static int jn_prof_begin(void) {
     if (jn_jit_config.prof == JN_PROF_LBR) {
-        int fd = jn_perf_open((pid_t)syscall(SYS_gettid));
-        if (fd >= 0) {
-            close(fd);
-            return jn_get_text_range(&jn_prof_text_low, &jn_prof_text_high);
-        }
+        if (jn_prof_has_branches()) return jn_get_text_range(&jn_prof_text_low, &jn_prof_text_high);
         jn_jit_log(0, "JN_PROF=lbr: no branch records here (%s), using sample", strerror(errno));
         jn_jit_config.prof = JN_PROF_SAMPLE;
     }
@@ -1784,7 +1752,7 @@ static int jn_prof_begin(void) {
 static void* jn_jit_main(void* unused) {
     (void)unused;
     jn_jit_thread = 1;
-    prctl(PR_SET_NAME, "jn-jit");
+    jn_thread_name("jn-jit");
     jn_jit_epoch_ns = jn_jit_now();
     int cached = jn_jit_config.cache[0] != '\0';
     if (!cached) {
@@ -1793,7 +1761,7 @@ static void* jn_jit_main(void* unused) {
     }
     const char* asked = getenv("JN_JIT");
     pthread_mutex_lock(&jn_code_lock);
-    int ready = jn_code_start(asked != NULL && asked[0] != '\0');
+    int ready = jn_code_start((asked != NULL && asked[0] != '\0') || jn_jit_config.log > 0);
     pthread_mutex_unlock(&jn_code_lock);
     if (!ready) return NULL;
     size_t functions = jn_sym_function_count + 1;
@@ -1814,15 +1782,7 @@ static void* jn_jit_main(void* unused) {
         jn_jit_wait_for_work();
     }
     if (!jn_jit_llvm_start() || !jn_prof_begin()) return NULL;
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setstacksize(&attributes, 16u << 20);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    for (int i = 0; i < jn_jit_config.threads; i++) {
-        pthread_t worker;
-        if (pthread_create(&worker, &attributes, jn_jit_worker, NULL) != 0) break;
-    }
-    pthread_attr_destroy(&attributes);
+    for (int i = 0; i < jn_jit_config.threads; i++) if (!jn_service_thread(jn_jit_worker)) break;
 
     int lbr = jn_jit_config.prof == JN_PROF_LBR, quiet = 0;
     uint64_t step = jn_jit_config.window < 200000000u ? jn_jit_config.window : 200000000u;
@@ -1868,8 +1828,7 @@ static void jn_jit_configure(void) {
     if (jn_jit_config.mode == JN_JIT_OFF) return;
     jn_jit_config.prof = jn_env_choice("JN_PROF", profiles);
     jn_jit_config.opt = jn_env_choice("JN_JIT_OPT", levels) % 2 ? 2 : 3;
-    cpu_set_t mine;
-    int processors = sched_getaffinity(0, sizeof(mine), &mine) == 0 ? CPU_COUNT(&mine) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    int processors = jn_processors();
     jn_jit_config.threads = (int)jn_env_count("JN_JIT_THREADS", (uint64_t)(processors > 4 ? 4 : processors));
     if (jn_jit_config.threads < 1) jn_jit_config.threads = 1;
     if (jn_jit_config.threads > 64) jn_jit_config.threads = 64;
@@ -1894,6 +1853,7 @@ static void jn_jit_configure(void) {
 
 static void jn_jit_start(void) {
     jn_jit_configure();
+    if (jn_jit_config.mode != JN_JIT_OFF) jn_arena_open();    /* before the program takes the memory next to its code */
     if (jn_jit_config.mode != JN_JIT_OFF && !jn_service_thread(jn_jit_main)) {
         fprintf(stderr, "[jnative] JIT: cannot start its thread\n");
     }

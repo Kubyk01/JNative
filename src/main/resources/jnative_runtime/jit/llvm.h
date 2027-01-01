@@ -9,6 +9,15 @@
 extern "C" {
 #endif
 
+/* Counting code calls out of the middle of a function: where a processor has such a call, no registers are saved for it. */
+#if defined(__x86_64__) || defined(__aarch64__)
+#define JN_COUNTING_CALL __attribute__((preserve_most))
+#define JN_COUNTING_CONVENTION LLVMPreserveMostCallConv
+#else
+#define JN_COUNTING_CALL
+#define JN_COUNTING_CONVENTION LLVMCCallConv
+#endif
+
 /* Names the runtime's loader resolves without a lookup: "jn$<hex address>", "jn$tls$<hex offset>". */
 #define JN_SYMBOL_ADDRESS  "jn$"
 #define JN_SYMBOL_TLS      "jn$tls$"
@@ -23,7 +32,7 @@ extern "C" {
 #define JN_CLASS_READY     "___clinit_done"
 
 /* Where a class keeps the number that type checks compare. */
-#define JN_CLASS_NUMBER    32
+#define JN_CLASS_NUMBER    (4 * (int)sizeof(void*))
 
 /* Finds the table of an interface in a class that has no fixed place for it. */
 #define JN_ITABLE_SEARCH   "__jnative_lookup_itable"
@@ -100,9 +109,10 @@ typedef struct {
     char     error[240];
 } JnCompiled;
 
-int  jn_llvm_start(const JnLlvmHost* host, size_t cache_limit);
+/* 0 with the reason in "problem". */
+int  jn_llvm_start(const JnLlvmHost* host, size_t cache_limit, char* problem, size_t problem_size);
 const char* jn_llvm_cpu(void);
-void jn_llvm_list_functions(uint32_t unit, void (*found)(const char* name, uint32_t unit));
+void jn_llvm_list_functions(uint32_t unit, void (*found)(const char* name, uint32_t unit, int is_static));
 /* 1, or 0 with result->error; -1 when LLVM failed and will not work any more. */
 int  jn_llvm_compile(const JnCompile* request, JnCompiled* result);
 void jn_llvm_free(JnCompiled* result);

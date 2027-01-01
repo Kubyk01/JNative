@@ -222,7 +222,7 @@ public class Compiler implements CompilerPort {
 
             LlvmSdk jit = thinLtoEnabled ? prepareJit(compiler, target) : null;
             if (jit != null) {
-                Path shim = jit.compileShim(compiler, tempDir.resolve(JIT_SHIM_RESOURCE_PATH), target, sysroot);
+                Path shim = jit.compileShim(compiler, tempDir.resolve(JIT_SHIM_RESOURCE_PATH), target, sysroot, msvcToolchain);
                 jitArguments.add(shim.toString());
                 jitArguments.addAll(jit.linkerArguments());
             }
@@ -232,8 +232,7 @@ public class Compiler implements CompilerPort {
                 String base = sanitizeForObjName(ll.getFileName().toString());
                 Path obj = tempDir.resolve("ir")
                     .resolve(String.format("%05d_%s.o", irIndex++, base));
-                tasks.add(new CompileTask(ll, obj, ll.getFileName().toString().equals("_ref_fixups.s")
-                    ? SourceKind.ASSEMBLY : SourceKind.IR));
+                tasks.add(new CompileTask(ll, obj, unitKind(ll)));
             }
 
             // ------------------------------------------------------------------
@@ -257,7 +256,7 @@ public class Compiler implements CompilerPort {
                         units.add(new BitcodeEmbedder.Unit(task.obj, ir ? task.src : null));
                     }
                 }
-                CompileTask bitcode = new CompileTask(BitcodeEmbedder.embed(units, tempDir, effectiveCores),
+                CompileTask bitcode = new CompileTask(BitcodeEmbedder.embed(units, tempDir, target, effectiveCores),
                     cDir.resolve("jnative_bitcode.o"), SourceKind.ASSEMBLY);
                 compileOne(compiler, bitcode, tempDir, effectiveOptLevel, ltoFlag, target, sysroot, msvcToolchain, true);
                 tasks.add(bitcode);
@@ -386,8 +385,13 @@ public class Compiler implements CompilerPort {
             linkCmd.add(exePath.toString());
 
             linkCmd.addAll(jitArguments);
-            if (jit != null) linkCmd.add("-Wl,--wrap=__cxa_atexit");
-            if (jit != null || (snapshot != null && HotCode.linux(target))) linkCmd.add("-Wl,--build-id=sha1");
+            if (HotCode.regions(target) && msvcLinker) {
+                // The JIT needs the names of the program, and addresses of 32 bits.
+                linkCmd.addAll(List.of("-Wl,/debug:symtab", "-Wl,/build-id", "-Wl,/base:0x10000000"));
+                if (target.arch().equals("aarch64")) linkCmd.add("-Wl,/functionpadmin:32");
+            } else if (jit != null || (snapshot != null && HotCode.regions(target))) {
+                linkCmd.add("-Wl,--build-id=sha1");
+            }
             appendLinkerLibraries(linkCmd, target);
             appendElfVisibility(linkCmd, target, tempDir);
             if (target.isDarwin()) appendOptionalSymbols(linkCmd, tempDir);
@@ -426,7 +430,7 @@ public class Compiler implements CompilerPort {
                 snapshot.set("compiler", compilerCacheIdentity(compiler));
                 snapshot.set("jit", String.valueOf(jit != null || HotCode.application(target)));
                 snapshot.set("libraries", libraryNames(nativeLibs));
-                if (HotCode.linux(target)) recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
+                if (HotCode.regions(target)) recordLink(snapshot, tempDir, tasks, linkCmd, exePath, ltoFlag);
             }
         }
     }
@@ -451,7 +455,7 @@ public class Compiler implements CompilerPort {
             String object = tempDir.relativize(task.obj).toString().replace('\\', '/');
             objects.add(object);
             keep(task.obj, link.resolve(object));
-            if (task.kind != SourceKind.IR) continue;
+            if (task.kind != SourceKind.IR && !isReferenceTable(task.src)) continue;
             String name = Snapshot.unitName(Path.of(snapshot.get("generated")), task.src);
             snapshot.recordUnit(new Snapshot.Unit(name, Snapshot.hash(task.src), object, isThinLto(task.src)));
         }
@@ -475,8 +479,17 @@ public class Compiler implements CompilerPort {
         Files.write(snapshot.file("link.txt"), arguments, StandardCharsets.UTF_8);
     }
 
+    /** Clang's assembler writes this one, because LLVM IR has no addresses relative to the image. */
+    private static boolean isReferenceTable(Path unit) {
+        return unit.getFileName().toString().equals("_ref_fixups.s");
+    }
+
+    private static SourceKind unitKind(Path unit) {
+        return isReferenceTable(unit) ? SourceKind.ASSEMBLY : SourceKind.IR;
+    }
+
     private static boolean isThinLto(Path ll) {
-        return "-flto=thin".equals(unitLtoFlag("-flto=thin", ll.getFileName().toString(), false));
+        return !isReferenceTable(ll) && "-flto=thin".equals(unitLtoFlag("-flto=thin", ll.getFileName().toString(), false));
     }
 
     private static void keep(Path file, Path to) throws IOException {
@@ -490,7 +503,9 @@ public class Compiler implements CompilerPort {
         throws IOException, InterruptedException {
         TargetPlatform target = TargetPlatform.resolve(snapshot.get("target"), snapshot.get("data-layout"));
         int threads = cores <= 0 ? 1 : cores, optimization = clampOptLevel(Integer.parseInt(snapshot.get("optimization")));
-        String compiler = detectCompiler(target), sysroot = resolveUnixSysroot(target), ltoFlag = "-flto=thin";
+        boolean msvc = target.isWindows() && target.triple().toLowerCase(Locale.ROOT).contains("-msvc");
+        String compiler = detectCompiler(target), ltoFlag = "-flto=thin";
+        String sysroot = target.isWindows() ? msvc ? null : resolveWindowsSysroot(target) : resolveUnixSysroot(target);
         if (!snapshot.get("compiler").equals(compilerCacheIdentity(compiler))) {
             throw new ReloadRefusedException("the program was built with another clang; rebuild it with \"analyze --snapshot\"");
         }
@@ -513,7 +528,7 @@ public class Compiler implements CompilerPort {
             Snapshot.Unit before = snapshot.units().get(name);
             if (!everything && before != null && before.hash().equals(Snapshot.hash(ll))) continue;
             Path object = work.resolve("ir").resolve(sanitizeForObjName(name) + ".o");
-            tasks.add(new CompileTask(ll, object, SourceKind.IR));
+            tasks.add(new CompileTask(ll, object, unitKind(ll)));
             if (before != null) replacements.put(before.object(), object);
             else objects.add(object.toAbsolutePath().toString());
             if (isThinLto(ll)) definedFunctions(ll).forEach(f -> bitcode.put(f, object));
@@ -533,7 +548,8 @@ public class Compiler implements CompilerPort {
         }
         System.out.println("Compiling " + tasks.size() + " changed unit(s) of " + llPaths.size() + "...");
         if (!tasks.isEmpty()) {
-            compileAll(compiler, tasks, work, Math.min(threads, tasks.size()), optimization, ltoFlag, target, sysroot, null,
+            compileAll(compiler, tasks, work, Math.min(threads, tasks.size()), optimization, ltoFlag, target, sysroot,
+                msvc ? checkWindowsMsvcToolchain(target) : null,
                 Boolean.parseBoolean(snapshot.get("jit")));
         }
 
@@ -972,7 +988,7 @@ public class Compiler implements CompilerPort {
             sdkRootDir.getAbsolutePath());
     }
 
-    private record MsvcToolchain(String vcToolsRoot, String windowsSdkRoot) {}
+    record MsvcToolchain(String vcToolsRoot, String windowsSdkRoot) {}
 
     private static String findVswhere() {
         String programFilesX86 = System.getenv("ProgramFiles(x86)");
@@ -1512,9 +1528,9 @@ public class Compiler implements CompilerPort {
 
     /** The JIT is optional: without the static LLVM the program is built as before. */
     private static LlvmSdk prepareJit(String compiler, TargetPlatform target) throws InterruptedException {
-        if (!HotCode.linux(target)) return null;
+        if (!HotCode.regions(target)) return null;
         try {
-            return LlvmSdk.ensure(compiler);
+            return LlvmSdk.ensure(compiler, target);
         } catch (IOException e) {
             System.out.println("Building without the JIT (JN_JIT has no effect): " + e.getMessage());
             return null;
@@ -1588,8 +1604,8 @@ public class Compiler implements CompilerPort {
     static void appendRuntimeImageLayout(List<String> command, TargetPlatform target, Path tempDir)
         throws IOException {
         String triple = target.triple().toLowerCase(Locale.ROOT);
-        if (!(triple.startsWith("x86_64-") || triple.startsWith("amd64-"))
-            || !triple.contains("-linux")) return;
+        boolean x86 = triple.startsWith("x86_64-") || triple.startsWith("amd64-");
+        if (!triple.contains("-linux") || !(x86 || (HotCode.regions(target) && LlvmSdk.hasStatic(target)))) return;
 
         // The small code model and crtbegin.o use signed 32-bit addresses for
         // globals. Keep the payload out of .rodata so its size doesn't push
@@ -1861,8 +1877,11 @@ public class Compiler implements CompilerPort {
         command.add("-g");
         command.add("-fno-omit-frame-pointer");
         if (task.kind == SourceKind.C && !target.isWindows()) command.add("-fexceptions");
-        if (task.kind == SourceKind.C && HotCode.linux(target)) {
+        if (task.kind == SourceKind.C && HotCode.regions(target)) {
             command.add("-DJN_HOTCODE");
+            // The loader of new code cannot shorten it, and samples follow the chain of the frames.
+            if (target.arch().equals("riscv64")) command.add("-mno-relax");
+            if (target.arch().equals("s390x")) command.add("-mbackchain");
         }
         if (task.kind == SourceKind.C && jit) command.add("-DJN_JIT");
 

@@ -178,9 +178,10 @@ public final class ApplicationHotCode {
 
     /** Through the pipe of a Windows program. */
     public static String send(Snapshot snapshot, byte[] patch) throws IOException, InterruptedException {
-        String path = "\\\\.\\pipe\\jnative-" + snapshot.get("application-id");
+        String path = "\\\\.\\pipe\\jnative-" + snapshot.get(snapshot.application() ? "application-id" : "build-id");
         try (RandomAccessFile pipe = connect(path)) {
-            pipe.writeInt(Integer.reverseBytes(patch.length));
+            if (snapshot.application()) pipe.writeInt(Integer.reverseBytes(patch.length));
+            else pipe.writeLong(Long.reverseBytes(patch.length));
             pipe.write(patch);
             String answer = pipe.readLine();
             if (answer == null || !answer.startsWith("OK ")) {

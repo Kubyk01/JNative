@@ -138,7 +138,7 @@ public final class Snapshot {
         copyTree(input, copy);
         set("input", copy.getFileName().toString());
         set("exe", exe.toAbsolutePath().toString());
-        set("build-id", application() ? hash(exe) : ElfFile.open(exe).buildId());
+        set("build-id", application() ? hash(exe) : ObjectFile.open(exe).buildId());
         set("jnative", jnativeHash());
         set("columns", String.valueOf(ids.columnCount()));
         List<String> lines = new ArrayList<>();
@@ -399,7 +399,7 @@ public final class Snapshot {
     }
 
     /** The patches are IR for the whole application instead of linked functions. */
-    boolean application() {
+    public boolean application() {
         return settings.containsKey("application-id");
     }
 

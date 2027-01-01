@@ -13,15 +13,46 @@
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Comdat.h>
 #include <inttypes.h>
-#include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN    /* the rest has a macro named "small" */
+#include <windows.h>
+#define pthread_mutex_t SRWLOCK
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define pthread_mutex_lock(lock) AcquireSRWLockExclusive(lock)
+#define pthread_mutex_unlock(lock) ReleaseSRWLockExclusive(lock)
+#else
+#include <pthread.h>
+#include <sys/mman.h>
+#endif
+#include "llvm_api.h"    /* the build writes it: names of the target and, for a library of the machine, its functions */
+#ifdef JN_LLVM_LIBRARY
+#include "inflate.c"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+#else
 #include <zlib.h>
+
+static bool unpack(unsigned char *out, size_t size, const unsigned char *in, size_t in_size) {
+    uLongf got = size;
+    return uncompress(out, &got, in, in_size) == Z_OK && got == size;
+}
+#endif
+
+/* On ARM64 LLVM crashes when it has to write a table of null checks for Windows, and the table has only room for addresses
+ * of 8 bytes: the code keeps its comparisons. */
+#if defined(_WIN32) && !defined(__x86_64__)
+#define WINDOWS_COMPARES 1
+#else
+#define WINDOWS_COMPARES 0
+#endif
 
 static const JnLlvmHost *host;
 static char *cpu, *features, *cpu_text;
@@ -34,6 +65,9 @@ static void failed(const char *reason) {
     if (!abandon) return;
     snprintf(fatal, sizeof fatal, "LLVM failed: %s", reason);
     broken = true;
+#if defined(_WIN32) && !defined(__i386__)
+    ((_JUMP_BUFFER *)*abandon)->Frame = 0;    /* without it the system would unwind LLVM's own frames */
+#endif
     longjmp(*abandon, 1);
 }
 
@@ -205,14 +239,17 @@ static Raw *unit_data(uint32_t unit) {
     if (!r) return NULL;
     *r = (Raw){.unit = unit, .refs = 1, .data = data, .size = size};
     if (!raw_size) return r;
-    uLongf got = raw_size;
-    if (uncompress((Bytef *)r->bytes, &got, data, size) != Z_OK || got != raw_size) {
+    if (!unpack((unsigned char *)r->bytes, raw_size, data, size)) {
         free(r);
         return NULL;
     }
     uintptr_t first = ((uintptr_t)data + 4095) & ~(uintptr_t)4095;
     uintptr_t last = ((uintptr_t)data + size) & ~(uintptr_t)4095;
+#ifdef _WIN32
+    if (first < last) VirtualUnlock((void *)first, last - first);    /* takes them out of the working set */
+#else
     if (first < last) madvise((void *)first, last - first, MADV_DONTNEED);
+#endif
     r->data = r->bytes;
     r->size = raw_size;
     pthread_mutex_lock(&cache_lock);
@@ -1089,8 +1126,11 @@ static bool link_units(Builder *b) {
         if (!local(f) && LLVMGetLinkage(f) != LLVMExternalWeakLinkage) LLVMSetVisibility(f, LLVMHiddenVisibility);
         if (LLVMIsDeclaration(f)) continue;
         LLVMSetComdat(f, NULL);
-        const char *keys[] = {"target-cpu", "tune-cpu", "target-features", "patchable-function-entry"};
-        for (int i = 0; i < 4; ++i) LLVMRemoveStringAttributeAtIndex(f, LLVMAttributeFunctionIndex, keys[i], strlen(keys[i]));
+        const char *keys[] = {"target-cpu", "tune-cpu", "target-features", "patchable-function-entry", "patchable-function-prefix",
+                              "fentry-call", "mnop-mcount"};
+        for (int i = 0; i < 7; ++i) LLVMRemoveStringAttributeAtIndex(f, LLVMAttributeFunctionIndex, keys[i], strlen(keys[i]));
+        if (LLVMHasPrefixData(f)) LLVMSetPrefixData(f, NULL);
+        if (LLVMHasPrologueData(f)) LLVMSetPrologueData(f, NULL);
         set_string_attr(b, f, "target-cpu", cpu, false);
         set_string_attr(b, f, "target-features", features, false);
         if (starts(name_of(f), JN_RECORDED)) {
@@ -1347,7 +1387,7 @@ static Instrumentation instrumentation(Builder *b) {
     LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(b->ctx), args, 3, false);
     Value note = LLVMGetNamedFunction(b->out, "jn_jit_count_target");
     if (!note) note = LLVMAddFunction(b->out, "jn_jit_count_target", type);
-    LLVMSetFunctionCallConv(note, LLVMPreserveMostCallConv);
+    LLVMSetFunctionCallConv(note, JN_COUNTING_CONVENTION);
     LLVMAddAttributeAtIndex(note, LLVMAttributeFunctionIndex,
         LLVMCreateEnumAttribute(b->ctx, LLVMGetEnumAttributeKindForName("nounwind", 8), 0));
     return (Instrumentation){counters, note, i64};
@@ -1374,7 +1414,7 @@ static void instrument(Builder *b, Instrumentation inst, const Measurements *m) 
         Value args[] = {slot(inst, next), is_call(site) ? LLVMGetCalledValue(site) : none, type ? type : none};
         LLVMPositionBuilderBefore(b->ir, site);
         Value note = LLVMBuildCall2(b->ir, LLVMGlobalGetValueType(inst.note), inst.note, args, 3, "");
-        LLVMSetInstructionCallConv(note, LLVMPreserveMostCallConv);
+        LLVMSetInstructionCallConv(note, JN_COUNTING_CONVENTION);
     }
     b->result->count_words = next;
 }
@@ -1441,13 +1481,31 @@ static bool copy_buffer(Builder *b, LLVMMemoryBufferRef buffer, char **data, siz
     return *data || fail(b, "out of memory");
 }
 
+/* Bytes for the caller, who frees them. */
+typedef struct {
+    char **data;
+    size_t *size, room;
+    bool failed;
+} Output;
+
+static void write_out(Output *o, const void *bytes, size_t n) {
+    if (!o->failed && *o->size + n > o->room) {
+        size_t room = 2 * (*o->size + n) + 256;
+        char *data = realloc(*o->data, room);
+        if (data) *o->data = data, o->room = room;
+        else o->failed = true;
+    }
+    if (o->failed) return;
+    memcpy(*o->data + *o->size, bytes, n);
+    *o->size += n;
+}
+
 /* Region layouts consist of block/site counts, a key and the directly called functions by block. */
 static bool count_region(Builder *b) {
     JnCompiled *result = b->result;
     if (!copy_buffer(b, LLVMWriteBitcodeToMemoryBuffer(b->out), &result->bitcode, &result->bitcode_size)) return false;
     Instrumentation inst = instrumentation(b);
-    FILE *layout = open_memstream(&result->layout, &result->layout_size);
-    if (!layout) return fail(b, "out of memory");
+    Output layout = {&result->layout, &result->layout_size, 0, false};
     FUNCTIONS(f, b->out) {
         if (LLVMIsDeclaration(f)) continue;
         const char *key = key_of(b, f);
@@ -1455,8 +1513,8 @@ static bool count_region(Builder *b) {
         Measurements m = {0};
         measure(b, f, &m, true);
         uint32_t sizes[] = {m.blocks.len, m.sites.len};
-        fwrite(sizes, sizeof sizes, 1, layout);
-        fwrite(key, 1, strlen(key) + 1, layout);
+        write_out(&layout, sizes, sizeof sizes);
+        write_out(&layout, key, strlen(key) + 1);
         VECTOR(Edge) calls = {0};
         for (uint32_t j = 0; j < m.blocks.len; ++j) {
             INSTRUCTIONS(i, m.blocks.data[j]) {
@@ -1466,16 +1524,15 @@ static bool count_region(Builder *b) {
             }
         }
         uint32_t count = calls.len;
-        fwrite(&count, sizeof count, 1, layout);
+        write_out(&layout, &count, sizeof count);
         for (size_t i = 0; i < calls.len; ++i) {
             Edge edge = calls.data[i];
-            fwrite(&edge.block, sizeof edge.block, 1, layout);
-            fwrite(edge.name, 1, strlen(edge.name) + 1, layout);
+            write_out(&layout, &edge.block, sizeof edge.block);
+            write_out(&layout, edge.name, strlen(edge.name) + 1);
         }
         instrument(b, inst, &m);
     }
-    bool ok = !ferror(layout);
-    return (fclose(layout) == 0 && ok) || fail(b, "cannot write counter layout");
+    return !layout.failed || fail(b, "out of memory");
 }
 
 typedef struct { uint64_t hot, cold; double reach; } Limits;
@@ -1679,6 +1736,9 @@ static Value constant_of(Builder *b, Value i) {
         if (!field->address || (field->ready && !__atomic_load_n((const int32_t *)(uintptr_t)field->ready, __ATOMIC_ACQUIRE)))
             return NULL;
         memcpy(&word, (const void *)(uintptr_t)field->address, size);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        word >>= 64 - 8 * size;
+#endif
         if (pointer(i) && word) {
             size_t pos = upper_bound(b, word);
             if (!pos || b->objects.data[pos - 1] != word) {
@@ -1811,9 +1871,15 @@ static void mark_array_lengths(Builder *b, Value f) {
     }
 }
 
+/* LLVM 23 gave this branch a class and a number of its own, before it was opcode 2 like the one without a condition. */
+static bool two_ways(Value v) {
+    int opcode = (int)LLVMGetInstructionOpcode(v);
+    return (opcode == 2 || opcode == LLVMCondBr) && LLVMGetNumSuccessors(v) == 2;
+}
+
 static Value poll_flag(Block block) {
     Value branch = LLVMGetBasicBlockTerminator(block);
-    if (!LLVMIsACondBrInst(branch)) return NULL;
+    if (!two_ways(branch)) return NULL;
     Value cmp = LLVMGetCondition(branch);
     if (!LLVMIsAICmpInst(cmp) || !one_use(cmp) || !LLVMIsNull(LLVMGetOperand(cmp, 1))) return NULL;
     LLVMIntPredicate pred = LLVMGetICmpPredicate(cmp);
@@ -1834,7 +1900,7 @@ static void expect_no_null(Builder *b, Value f) {
     unsigned implicit = KIND(b->ctx, "make.implicit");
     BLOCKS(block, f) {
         Value branch = LLVMGetBasicBlockTerminator(block);
-        if (!LLVMIsACondBrInst(branch)) continue;
+        if (!two_ways(branch)) continue;
         Value cmp = LLVMGetCondition(branch);
         if (!LLVMIsAICmpInst(cmp) || !LLVMIsNull(LLVMGetOperand(cmp, 1))) continue;
         Value v = LLVMGetOperand(cmp, 0);
@@ -2065,37 +2131,64 @@ static bool build(Builder *b) {
     }
     if (!check(b)) return false;
     JnCompiled *result = b->result;
-    FILE *names = open_memstream(&result->bodies, &result->bodies_size);
-    if (!names) return fail(b, "out of memory");
+    Output names = {&result->bodies, &result->bodies_size, 0, false};
     FUNCTIONS(f, b->out) {
         if (LLVMIsDeclaration(f)) continue;
         result->functions++;
         result->instructions += instruction_count(f);
-        fwrite(name_of(f), 1, strlen(name_of(f)) + 1, names);
+        write_out(&names, name_of(f), strlen(name_of(f)) + 1);
     }
-    bool ok = !ferror(names);
-    return (fclose(names) == 0 && ok) || fail(b, "cannot write function names");
+    return !names.failed || fail(b, "out of memory");
 }
 
 static void diagnostic(LLVMDiagnosticInfoRef info, void *ctx) {
-    if (LLVMGetDiagInfoSeverity(info) != LLVMDSError) return;
     Builder *b = ctx;
+    if (!b || LLVMGetDiagInfoSeverity(info) != LLVMDSError) return;
     char *text = LLVMGetDiagInfoDescription(info);
     snprintf(b->diagnostic, sizeof b->diagnostic, "%s", text);
     LLVMDisposeMessage(text);
 }
 
+#ifdef _WIN32
+/* LLVM writes no table of null checks for this format, but in the text it says at each instruction where a fault goes on.
+ * The addresses are absolute, see below. NULL: out of memory. */
+static char *with_null_checks(const char *text, size_t *size) {
+    static const char mark[] = "# on-fault: ", line[] = "\t.long\t1\n\t.long\t%.*s\n\t.long\t%.*s\n";
+    size_t count = 0, more = 256, at = *size;
+    for (const char *p = text; (p = strstr(p, mark)); p += sizeof mark) more += sizeof line + 2 * strcspn(p + sizeof mark - 1, " \n") + 40, count++;
+    char *all = malloc(at + more);
+    if (!all) return NULL;
+    memcpy(all, text, at);
+    /* This name comes with every module, so the one around the text brings it again. */
+    char *own = strstr(all, "\t.def\t@feat.00;"), *end = own ? strstr(own, "\n@feat.00 = ") : NULL;
+    if (end) for (end += strcspn(end + 1, "\n") + 1; own < end; ++own) if (*own != '\n') *own = ' ';
+    if (count) at += sprintf(all + at, "\t.section\t.llvm_faultmaps,\"dr\"\n\t.p2align\t3\n\t.long\t1\n\t.long\t1\n\t.quad\t0\n\t.long\t%zu\n\t.long\t0\n", count);
+    for (const char *p = text; (p = strstr(p, mark)); p += sizeof mark) {
+        /* The label of the instruction is on the line before. */
+        const char *start = p, *to = p + sizeof mark - 1;
+        while (start > text && start[-1] != '\n') --start;
+        const char *label = start > text ? start - 1 : start;
+        while (label > text && label[-1] != '\n') --label;
+        at += sprintf(all + at, line, (int)strcspn(label, ":"), label, (int)strcspn(to, " \t\r\n"), to);
+    }
+    *size = at;
+    all[at] = 0;
+    return all;
+}
+#else
 /* LLVM's table of null checks holds distances from the start of a function. Where rare blocks have a section of their own,
  * no object file can express them. In the text of the program they become addresses, which is what the loader adds up to. */
 static void absolute_null_checks(char *text) {
     char *at = strstr(text, "\t.section\t.llvm_faultmaps");
     for (at = at ? strchr(at, '\n') : NULL; at && strncmp(++at, "\t.section", 9); at = strchr(at, '\n')) {
-        bool function = !strncmp(at, "\t.quad\t", 7), quoted = false;
-        if (!function && strncmp(at, "\t.long\t", 7)) continue;
-        for (at += 7; !function && *at != '\n' && (quoted || *at != '-'); ++at) quoted ^= *at == '"';
+        size_t name = strncmp(at, "\t.", 2) ? 0 : strcspn(at + 2, "\t\n");
+        bool function = name && (!strncmp(at + 2, "quad", name) || !strncmp(at + 2, "xword", name)), quoted = false;
+        if (!function && (name != 4 || (strncmp(at + 2, "long", 4) && strncmp(at + 2, "word", 4)))) continue;
+        for (at += name + 3; !function && *at != '\n' && (quoted || *at != '-'); ++at) quoted ^= *at == '"';
         for (; *at != '\n'; ++at, function = false) *at = function ? '0' : ' ';
     }
 }
+#endif
 
 static bool emit(Builder *b, LLVMModuleRef m, LLVMCodeGenFileType type, LLVMMemoryBufferRef *buffer) {
     char *error = NULL;
@@ -2111,13 +2204,29 @@ static bool emit(Builder *b, LLVMModuleRef m, LLVMCodeGenFileType type, LLVMMemo
 
 static bool emit_split(Builder *b, LLVMMemoryBufferRef *buffer) {
     LLVMMemoryBufferRef text;
+#ifdef _WIN32
+    LLVMSetTargetMachineAsmVerbosity(b->machine, true);
+    if (!emit(b, b->out, LLVMAssemblyFile, &text)) return false;
+    size_t size = LLVMGetBufferSize(text);
+    char *all = with_null_checks(LLVMGetBufferStart(text), &size);
+    if (!all) {
+        LLVMDisposeMemoryBuffer(text);
+        return fail(b, "out of memory");
+    }
+#else
     LLVMSetTargetMachineAsmVerbosity(b->machine, false);
     if (!emit(b, b->out, LLVMAssemblyFile, &text)) return false;
     absolute_null_checks((char *)LLVMGetBufferStart(text));
+#endif
     LLVMModuleRef m = LLVMModuleCreateWithNameInContext(b->r->root, b->ctx);
-    LLVMSetTarget(m, "x86_64-pc-linux-gnu");
+    LLVMSetTarget(m, TRIPLE);
     LLVMSetModuleDataLayout(m, b->layout);
+#ifdef _WIN32
+    LLVMSetModuleInlineAsm2(m, all, size);
+    free(all);
+#else
     LLVMSetModuleInlineAsm2(m, LLVMGetBufferStart(text), LLVMGetBufferSize(text));
+#endif
     LLVMDisposeMemoryBuffer(text);
     bool ok = emit(b, m, LLVMObjectFile, buffer);
     LLVMDisposeModule(m);
@@ -2126,12 +2235,29 @@ static bool emit_split(Builder *b, LLVMMemoryBufferRef *buffer) {
 
 static uint64_t now_ns(void) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    timespec_get(&t, TIME_UTC);
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+/* The loader knows no code that the linker would have to shorten, and no data relative to the instruction on PowerPC. */
+#if defined(__riscv)
+#define EXTRA_FEATURES "+m,+a,+f,+d,+c,-relax"
+#elif defined(__powerpc64__)
+#define EXTRA_FEATURES "-pcrelative-memops,-prefix-instrs"
+#elif defined(__arm__)
+#define EXTRA_FEATURES "+neon,+vfp3,+d32"
+#else
+#define EXTRA_FEATURES ""
+#endif
+/* PowerPC counts from one place in the program, which is further away than its small model reaches. */
+#if defined(__powerpc64__)
+#define CODE_MODEL LLVMCodeModelMedium
+#else
+#define CODE_MODEL LLVMCodeModelSmall
+#endif
+
 static bool compile(Builder *b) {
-    const char *triple = "x86_64-pc-linux-gnu";
+    const char *triple = TRIPLE;
     LLVMTargetRef target;
     char *error = NULL;
     if (LLVMGetTargetFromTriple(triple, &target, &error)) {
@@ -2142,7 +2268,7 @@ static bool compile(Builder *b) {
     int level = b->r->root_count && b->r->instrument ? 1 : b->r->opt_level >= 3 ? 3 : 2;
     b->machine = LLVMCreateTargetMachine(target, triple, cpu, features,
         level == 1 ? LLVMCodeGenLevelLess : level == 3 ? LLVMCodeGenLevelAggressive : LLVMCodeGenLevelDefault,
-        LLVMRelocStatic, LLVMCodeModelSmall);
+        LLVMRelocStatic, CODE_MODEL);
     if (!b->machine) return fail(b, "cannot create target machine");
     b->ctx = LLVMContextCreate();
     LLVMContextSetDiscardValueNames(b->ctx, true);
@@ -2167,47 +2293,179 @@ static bool compile(Builder *b) {
     uint64_t optimized = now_ns();
     b->result->ms[1] = (optimized - read) / 1000000;
     LLVMMemoryBufferRef buffer;
-    if (b->r->instrument) FUNCTIONS(f, b->out) LLVMGlobalEraseMetadata(f, b->prof);
-    if (!(b->r->instrument ? emit(b, b->out, LLVMObjectFile, &buffer) : emit_split(b, &buffer))) return false;
+    if (b->r->instrument) FUNCTIONS(f, b->out) {
+        LLVMGlobalEraseMetadata(f, b->prof);
+#ifdef _WIN32
+        /* Only the way over text below brings a table of null checks: this code keeps its comparisons. */
+        BLOCKS(block, f) {
+            Value branch = LLVMGetBasicBlockTerminator(block);
+            if (branch) LLVMSetMetadata(branch, KIND(b->ctx, "make.implicit"), NULL);
+        }
+#endif
+    }
+    if (!(b->r->instrument || WINDOWS_COMPARES ? emit(b, b->out, LLVMObjectFile, &buffer) : emit_split(b, &buffer))) return false;
     bool ok = copy_buffer(b, buffer, &b->result->object, &b->result->object_size);
     b->result->ms[2] = (now_ns() - optimized) / 1000000;
     return ok;
 }
 
+#ifdef JN_LLVM_LIBRARY
+#ifdef _WIN32
+/* At exit Windows stops all threads wherever they are, and then tells each library. LLVM would destroy what a compile
+ * has left half done: its entry only says yes from now on. An exit before this line waits until the library is loaded. */
+static void *without_cleanup(HMODULE library) {
+#if defined(__aarch64__)
+    static const unsigned char yes[] = {0x20, 0, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};    /* mov w0, #1; ret */
+#elif defined(__i386__)
+    static const unsigned char yes[] = {0xb8, 1, 0, 0, 0, 0xc2, 12, 0};                  /* mov $1, %eax; ret $12 */
+#else
+    static const unsigned char yes[] = {0xb8, 1, 0, 0, 0, 0xc3};                         /* mov $1, %eax; ret */
+#endif
+    if (!library) return NULL;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)library + ((const IMAGE_DOS_HEADER *)library)->e_lfanew);
+    void *entry = (char *)library + nt->OptionalHeader.AddressOfEntryPoint;
+    DWORD before;
+    if (nt->OptionalHeader.AddressOfEntryPoint && VirtualProtect(entry, sizeof yes, PAGE_EXECUTE_READWRITE, &before)) {
+        memcpy(entry, yes, sizeof yes);
+        VirtualProtect(entry, sizeof yes, before, &before);
+        FlushInstructionCache(GetCurrentProcess(), entry, sizeof yes);
+    }
+    return library;
+}
+
+static void *open_library(void) {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"JN_LLVM_LIBRARY", path, MAX_PATH);
+    if (n == 0) {
+        n = GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH && wcscat_s(path, MAX_PATH, L"\\LLVM\\bin\\LLVM-C.dll")) n = 0;
+    }
+    for (DWORD i = 0; i < n && n < MAX_PATH; i++) if (path[i] == '/') path[i] = '\\';    /* the loader takes only this form */
+    /* A full path only: the folder of the program and the current one could hold somebody else's file. */
+    bool full = n > 3 && n < MAX_PATH && ((path[1] == ':' && path[2] == '\\') || (path[0] == '\\' && path[1] == '\\'));
+    return full ? without_cleanup(LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) : NULL;
+}
+#define find_symbol(library, name) (void *)GetProcAddress((HMODULE)(library), name)
+#define LIBRARY_NAME "LLVM-C.dll"
+#else
+static void *open_library(void) {
+    const char *own = getenv("JN_LLVM_LIBRARY");
+    if (own && *own) return *own == '/' ? dlopen(own, RTLD_NOW | RTLD_LOCAL) : NULL;
+    void *library = NULL;
+    for (int k = 0; !library && k < 8; ++k) {
+        int major = LLVM_VERSION_MAJOR + k;
+#ifdef __APPLE__
+        static const char *const forms[] = {"/opt/homebrew/opt/llvm@%d/lib/libLLVM.dylib", "/usr/local/opt/llvm@%d/lib/libLLVM.dylib"};
+#else
+        static const char *const forms[] = {"libLLVM.so.%d.1", "libLLVM-%d.so.1", "libLLVM-%d.so"};
+#endif
+        for (size_t i = 0; !library && i < sizeof forms / sizeof *forms; ++i) {
+            char name[64];
+            snprintf(name, sizeof name, forms[i], major);
+            library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        }
+    }
+#ifdef __APPLE__
+    if (!library) library = dlopen("/opt/homebrew/opt/llvm/lib/libLLVM.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!library) library = dlopen("/usr/local/opt/llvm/lib/libLLVM.dylib", RTLD_NOW | RTLD_LOCAL);
+#endif
+    return library;
+}
+#define find_symbol(library, name) dlsym(library, name)
+#define LIBRARY_NAME "libLLVM"
+#endif
+
+static bool load_llvm(char *problem, size_t size) {
+    void *library = open_library();
+    if (!library) {
+        snprintf(problem, size, "no LLVM library was found (LLVM %d or later, or JN_LLVM_LIBRARY with the full path of " LIBRARY_NAME ")", LLVM_VERSION_MAJOR);
+        return false;
+    }
+    for (size_t i = 0; i < sizeof llvm_functions / sizeof *llvm_functions; ++i) {
+        *llvm_functions[i].to = find_symbol(library, llvm_functions[i].name);
+        if (*llvm_functions[i].to) continue;
+        snprintf(problem, size, "the LLVM library has no %s", llvm_functions[i].name);
+        return false;
+    }
+    unsigned major = 0;
+    LLVMGetVersion(&major, NULL, NULL);
+    if (major >= LLVM_VERSION_MAJOR) return true;    /* an older one cannot read the bitcode */
+    snprintf(problem, size, "the program was built with LLVM %d, the library is %u", LLVM_VERSION_MAJOR, major);
+    return false;
+}
+#else
 extern void (*jnative_llvm_init_start[])(int, char **, char **) __attribute__((visibility("hidden")));
 extern void (*jnative_llvm_init_end[])(int, char **, char **) __attribute__((visibility("hidden")));
 
-int jn_llvm_start(const JnLlvmHost *callbacks, size_t limit) {
+static bool load_llvm(char *problem, size_t size) {
+    (void)problem, (void)size;
     static char name[] = "jnative";
     char *args[] = {name, NULL};
     for (void (**init)(int, char **, char **) = jnative_llvm_init_start; init < jnative_llvm_init_end; ++init)
         (*init)(1, args, NULL);
+    return true;
+}
+#endif
+
+int jn_llvm_start(const JnLlvmHost *callbacks, size_t limit, char *problem, size_t problem_size) {
+    if (!load_llvm(problem, problem_size)) return 0;
     host = callbacks;
     cache_limit = limit;
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86Target();
-    LLVMInitializeX86TargetMC();
-    LLVMInitializeX86AsmPrinter();
-    LLVMInitializeX86AsmParser();
-    /* Only what ran less than once in a while goes away from the rest: a jump there and back costs more than it saves. */
-    const char *flags[] = {name, "-disable-lsr", "-enable-implicit-null-checks", "-disable-basic-aa",
-                           "-enable-split-machine-functions", "-mfs-psi-cutoff=0", "-mfs-count-threshold=50"};
+    INITIALIZE(TargetInfo);
+    INITIALIZE(Target);
+    INITIALIZE(TargetMC);
+    INITIALIZE(AsmPrinter);
+    INITIALIZE(AsmParser);
+    const char *flags[] = {"jnative", "-disable-lsr", "-disable-basic-aa",
+#if !defined(__i386__) && !WINDOWS_COMPARES
+                           "-enable-implicit-null-checks",    /* its table has only room for addresses of 8 bytes */
+#endif
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+                           /* Only what ran less than once in a while goes away from the rest: a jump there and back costs more than it saves. */
+                           "-enable-split-machine-functions", "-mfs-psi-cutoff=0", "-mfs-count-threshold=50",
+#endif
+    };
     LLVMInstallFatalErrorHandler(failed);
     LLVMParseCommandLineOptions(sizeof flags / sizeof *flags, flags, NULL);
     cpu = LLVMGetHostCPUName();
-    features = LLVMGetHostCPUFeatures();
-    return asprintf(&cpu_text, "%s %s", cpu, features) >= 0;
+    char *own = LLVMGetHostCPUFeatures();
+#ifdef __riscv
+    /* The list has this one without the "experimental-" that LLVM itself knows it by, and LLVM complains. */
+    char *odd = strstr(own, ",-zicfiss");
+    if (odd) memmove(odd, odd + 9, strlen(odd + 9) + 1);
+#endif
+    features = own;
+    if (EXTRA_FEATURES[0]) {
+        size_t length = strlen(own) + sizeof EXTRA_FEATURES + 1;
+        char *all = malloc(length);
+        if (all) {
+            snprintf(all, length, "%s%s%s", EXTRA_FEATURES, own[0] ? "," : "", own);
+            features = all;
+        }
+        LLVMDisposeMessage(own);
+    }
+    size_t size = strlen(cpu) + strlen(features) + 2;
+    if (!(cpu_text = malloc(size))) {
+        snprintf(problem, problem_size, "out of memory");
+        return 0;
+    }
+    snprintf(cpu_text, size, "%s %s", cpu, features);
+    return 1;
 }
 
 const char *jn_llvm_cpu(void) { return cpu_text; }
 
-void jn_llvm_list_functions(uint32_t unit, void (*found)(const char *, uint32_t)) {
+void jn_llvm_list_functions(uint32_t unit, void (*found)(const char *, uint32_t, int)) {
     Raw *data = unit_data(unit);
     if (!data) return;
     LLVMContextRef ctx = LLVMContextCreate();
+    LLVMContextSetDiagnosticHandler(ctx, diagnostic, NULL);    /* without one LLVM ends the program */
     LLVMModuleRef module = lazy_module(ctx, data->data, data->size);
     if (module) {
-        FUNCTIONS(f, module) if (!LLVMIsDeclaration(f) && !local(f) && !interposable(f)) found(name_of(f), unit);
+        FUNCTIONS(f, module) if (!LLVMIsDeclaration(f) && !interposable(f) && !local(f)) found(name_of(f), unit, 0);
+#ifdef _WIN32
+        GLOBALS(g, module) if (!LLVMIsDeclaration(g) && LLVMGetLinkage(g) == LLVMInternalLinkage) found(name_of(g), unit, 1);
+#endif
         LLVMDisposeModule(module);
     }
     LLVMContextDispose(ctx);

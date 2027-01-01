@@ -273,7 +273,9 @@
 #endif
 
 /* Linkage of a slow path: code that the JIT builds calls it in the program instead of copying it. */
-#ifdef JN_JIT
+#if defined(JN_JIT) && defined(_WIN32)
+#define JN_SLOW __attribute__((used))    /* otherwise the linker makes it static and may change how it is called */
+#elif defined(JN_JIT)
 #define JN_SLOW
 #else
 #define JN_SLOW static
@@ -1114,6 +1116,7 @@ extern void __jnative_free_plain(void* p);
 extern int32_t __jnative_release_owner(void* p);
 extern int32_t __jnative_release_owner_object(void* p);
 extern void    __jnative_main_exit(void);
+extern void    __jnative_process_ends(void);    /* right before exit() */
 extern void    __jnative_rc_store_fresh(void* slot, void* value, void* self);
 extern void    __jnative_require_box_flag(int32_t flag);
 extern int32_t __jnative_nonnull_flag(void* p);

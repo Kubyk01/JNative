@@ -10,8 +10,15 @@ typedef struct {
     void*    entry;
 } JnLoopRecord;
 
+#ifdef _WIN32
+/* The linker sorts by what follows the "$"; the build uses "jn_loops$m". */
+__attribute__((section("jn_loops$a"))) JnLoopRecord jn_loops_before[1] = {{0}};
+#define __start_jn_loops (jn_loops_before + 1)
+__attribute__((section("jn_loops$z"))) JnLoopRecord __stop_jn_loops[1] = {{0}};
+#else
 extern JnLoopRecord __start_jn_loops[] __attribute__((weak, visibility("hidden")));
 extern JnLoopRecord __stop_jn_loops[] __attribute__((weak, visibility("hidden")));
+#endif
 
 typedef struct {
     JnLoopRecord* record;
@@ -103,7 +110,7 @@ static void jn_loop_owners_build(void) {
 
 /* The method that a loop entry of the image belongs to, or 0. */
 static uintptr_t jn_loop_method(uintptr_t entry) {
-    if (__start_jn_loops == __stop_jn_loops || entry > UINT32_MAX) return 0;
+    if (entry > UINT32_MAX) return 0;
     pthread_once(&jn_loop_owners_once, jn_loop_owners_build);
     JnLoopOwner key = {(uint32_t)entry, 0};
     const JnLoopOwner* o = jn_loop_owner_count == 0 ? NULL
@@ -135,12 +142,17 @@ static void jn_husk_note(uintptr_t pc) {
 
 /* ---------------------------------------------------------------- called by generated code */
 
+#ifndef JN_FRAME_ABOVE
+#define JN_FRAME_ABOVE(frame) ((const uintptr_t*)*jn_frame_up(frame))
+#endif
+
 /* First thing in a loop entry, with the address it returns to. */
 __attribute__((noinline)) void __jnative_osr_entered(void* back) {
-    const uintptr_t* entry = *(const uintptr_t* const*)__builtin_frame_address(0);
+    const uintptr_t* entry = JN_FRAME_OF_CALLER();
     JnReloadThread* t = &jn_reload_thread;
-    const uintptr_t* husk = (const uintptr_t*)entry[0];
-    if (entry[1] != (uintptr_t)back || husk <= entry) return;
+    if (entry == NULL || *jn_frame_back(entry) != (uintptr_t)back) return;
+    const uintptr_t* husk = JN_FRAME_ABOVE(entry);
+    if (husk <= entry) return;
     jn_husk_note((uintptr_t)back);
     if (t->husk_count == t->husk_cap) {
         uint32_t cap = t->husk_cap ? t->husk_cap * 2 : 8;
@@ -149,11 +161,12 @@ __attribute__((noinline)) void __jnative_osr_entered(void* back) {
         t->husks = grown;
         t->husk_cap = cap;
     }
-    t->husks[t->husk_count++] = (JnHusk){entry + 1, husk};
+    t->husks[t->husk_count++] = (JnHusk){jn_frame_back(entry), jn_frame_back(husk)};
     t->blocked_at = NULL;
 }
 
 /* The loop entry has returned to the husk. */
-void __jnative_osr_left(void) {
-    jn_husks_cut(__builtin_frame_address(0));
+__attribute__((noinline)) void __jnative_osr_left(void) {
+    const uintptr_t* husk = JN_FRAME_OF_CALLER();
+    if (husk != NULL) jn_husks_cut(jn_frame_back(husk));
 }

@@ -51,6 +51,7 @@
  * which matters because Java callers expect halt0 never to return.
  */
 void __jnative_fn_java_lang_Shutdown_halt0__I_V(int32_t status) {
+    __jnative_process_ends();
     exit((int)status);
     abort();
 }

@@ -9,6 +9,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -22,7 +23,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 
-import static io.github.kubyk01.application.service.reload.ElfFile.*;
+import static io.github.kubyk01.application.service.reload.ObjectFile.*;
 import static io.github.kubyk01.application.service.reload.ProgramObjects.*;
 
 /**
@@ -39,7 +40,7 @@ final class PatchBuilder {
 
     /** Tables that only describe the program: the running one keeps its own, rows for new functions travel in the patch. */
     private static final Pattern DESCRIPTIVE = Pattern.compile("jnative_function_index(_size)?|jnative_function_info(_strings)?"
-        + "|__jnative_ref_fixups(_count)?|__jnative_literal_pool(_size)?|jnative_symbol_class_map(_size)?"
+        + "|__jnative_ref_fixups(_count)?|__jnative_ref_rvas|__jnative_literal_pool(_size)?|jnative_symbol_class_map(_size)?"
         + "|__jnative_annot_[a-z]+_\\d+|jnative_annotation_classes(_size)?"
         + "|jnative_caller_sensitive_symbols(_size)?|jnative_package_locations(_size)?|jnative_package_manifest_\\d+"
         + "|jnative_bitcode.*|jnative_runtime_.*|jnative_embedded_.*");
@@ -67,13 +68,14 @@ final class PatchBuilder {
     /** {@code symbol} is an entry of {@link #symbols}, or a shipped piece when {@code out} is set. */
     private record Reference(Out out, int symbol, long addend) {}
 
-    private record OutRelocation(long offset, int type, Reference to) {}
+    private record OutRelocation(long offset, int type, int bias, int size, Reference to) {}
 
     private record Row(String method, String descriptor, int access, Target mirror) {}
 
     private record Fixup(long offset, Target target) {}
 
     private final Input in;
+    private final boolean coff;
     private final Map<Piece, Out> shipped = new LinkedHashMap<>();
     private final Deque<Out> pending = new ArrayDeque<>();
     private final Map<Out, List<OutRelocation>> relocations = new HashMap<>();
@@ -86,6 +88,7 @@ final class PatchBuilder {
 
     private PatchBuilder(Input in) {
         this.in = in;
+        this.coff = in.image().coff();
     }
 
     static Patch build(Input in) {
@@ -102,7 +105,7 @@ final class PatchBuilder {
                 Out out = pending.poll();
                 List<OutRelocation> list = new ArrayList<>();
                 for (Relocation r : out.piece.elf().relocations(out.piece.section(), out.piece.start(), out.piece.end())) {
-                    list.add(new OutRelocation(r.offset() - out.piece.start(), r.type(), reference(out.piece, r)));
+                    list.add(new OutRelocation(r.offset() - out.piece.start(), r.type(), r.bias(), r.size(), reference(out.piece, r)));
                 }
                 relocations.put(out, list);
                 done.add(out);
@@ -138,7 +141,7 @@ final class PatchBuilder {
             } else if (loopRecord(p)) {
                 if (!in.next().fingerprint(p).equals(in.base().fingerprint(before))) changedLoops.add(methodOf(p));
             } else if (!constant(p) && !DESCRIPTIVE.matcher(baseName(p.name())).matches()
-                && !in.next().fingerprint(p).equals(in.base().fingerprint(before)) && image(p) != null) {
+                && !(in.next().fingerprint(p).equals(in.base().fingerprint(before)) && ProgramObjects.sameSize(p, before)) && image(p) != null) {
                 data.add(p.name());
             }
         }
@@ -218,11 +221,7 @@ final class PatchBuilder {
 
     private Reference reference(Piece from, Relocation r) {
         Target t = in.next().target(from.elf(), r);
-        long entry = t.offset() + switch (r.type()) {
-            case R_PC32, R_PLT32, R_GOTPCREL, R_GOTPCRELX, R_REX_GOTPCRELX -> 4;
-            default -> 0;
-        };
-        return resolve(t, entry == 0);
+        return resolve(t, t.offset() + r.bias() == 0);
     }
 
     /** {@code whole}: the reference means the function itself and not a place inside its code. */
@@ -235,6 +234,7 @@ final class PatchBuilder {
         }
         if (p.function() && !whole) return new Reference(ship(p), 0, t.offset());
         if (constant(p) || loopRecord(p)) return new Reference(ship(p), 0, t.offset());
+        if (p.symbol() == null) throw new ReloadRefusedException("the change uses data without a name in " + in.next().source(p) + ". Rebuild and restart the program");
         Symbol s = image(p);
         if (p.function() && s != null && !replaceable(p)) {
             Piece before = in.base().counterpart(p, in.next().source(p));
@@ -256,14 +256,25 @@ final class PatchBuilder {
 
     // ------------------------------------------------------------------ tables of the new program
 
+    private int pointer() {
+        return in.image().wide() ? 8 : 4;
+    }
+
     private Map<Piece, List<Fixup>> fixups() {
         if (fixups != null) return fixups;
         fixups = new HashMap<>();
         Piece table = in.next().global("__jnative_ref_fixups");
+        int first = 0, row = 2 * pointer();
+        if (table == null) {
+            // The form for COFF: the count, then pairs of 32-bit addresses.
+            table = in.next().global("__jnative_ref_rvas");
+            first = 8;
+            row = 8;
+        }
         if (table == null) return fixups;
         Relocation slot = null;
         for (Relocation r : table.elf().relocations(table.section(), table.start(), table.end())) {
-            if ((r.offset() - table.start()) % 16 == 0) {
+            if ((r.offset() - table.start() - first) % row == 0) {
                 slot = r;
             } else if (slot != null) {
                 Target to = in.next().target(table.elf(), slot);
@@ -288,7 +299,7 @@ final class PatchBuilder {
         for (Relocation r : strings.elf().relocations(strings.section(), strings.start(), strings.end())) {
             Target t = in.next().target(strings.elf(), r);
             if (t.piece() != null) {
-                texts.put((r.offset() - strings.start()) / 8,
+                texts.put((r.offset() - strings.start()) / pointer(),
                     t.piece().elf().string(t.piece().in().offset() + t.piece().start() + t.offset()));
             }
         }
@@ -297,8 +308,9 @@ final class PatchBuilder {
         for (Relocation r : index.elf().relocations(index.section(), index.start(), index.end())) {
             long at = r.offset() - index.start();
             Target t = in.next().target(index.elf(), r);
-            if (at % 24 == 0) names.put(at / 24, t.name());
-            else if (at % 24 == 16) mirrors.put(at / 24, t);
+            int row = 3 * pointer();
+            if (at % row == 0) names.put(at / row, t.name());
+            else if (at % row == 2 * pointer()) mirrors.put(at / row, t);
         }
         names.forEach((row, name) -> {
             long at = info.in().offset() + info.start() + 12 * row;
@@ -310,16 +322,21 @@ final class PatchBuilder {
 
     // ------------------------------------------------------------------ the patch
 
-    private static final class Bytes {
+    private final class Bytes {
         private final ByteArrayOutputStream out = new ByteArrayOutputStream();
 
         Bytes u32(long v) {
-            for (int i = 0; i < 4; i++) out.write((int) (v >>> (8 * i)));
+            for (int i = 0; i < 4; i++) out.write((int) (v >>> (order() == ByteOrder.BIG_ENDIAN ? 24 - 8 * i : 8 * i)));
             return this;
         }
 
         Bytes u64(long v) {
-            return u32(v).u32(v >>> 32);
+            return order() == ByteOrder.BIG_ENDIAN ? u32(v >>> 32).u32(v) : u32(v).u32(v >>> 32);
+        }
+
+        /** As long as an address of the program. */
+        Bytes word(long v) {
+            return in.image().wide() ? u64(v) : u32(v);
         }
 
         Bytes put(byte[] data) {
@@ -341,7 +358,12 @@ final class PatchBuilder {
         }
     }
 
-    private static final class Strings {
+    /** The program reads the patch with its own processor. */
+    private ByteOrder order() {
+        return in.image().bigEndian() ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+    }
+
+    private final class Strings {
         private final Bytes bytes = new Bytes().put(new byte[1]);
         private final Map<String, Integer> known = new HashMap<>();
 
@@ -365,7 +387,7 @@ final class PatchBuilder {
             Out out = pending.poll();
             List<OutRelocation> list = new ArrayList<>();
             for (Relocation r : out.piece.elf().relocations(out.piece.section(), out.piece.start(), out.piece.end())) {
-                list.add(new OutRelocation(r.offset() - out.piece.start(), r.type(), reference(out.piece, r)));
+                list.add(new OutRelocation(r.offset() - out.piece.start(), r.type(), r.bias(), r.size(), reference(out.piece, r)));
             }
             relocations.put(out, list);
             pieces.add(out);
@@ -396,7 +418,7 @@ final class PatchBuilder {
             table.add(symbols.get(i));
         }
 
-        byte[] object = object(pieces, frames, faults, table, firstGlobal, numbers);
+        byte[] object = coff ? coffObject(pieces, frames, table, numbers) : object(pieces, frames, faults, table, firstGlobal, numbers);
         Strings names = new Strings();
         List<byte[]> units = new ArrayList<>();
         Map<byte[], Integer> unitNumbers = new IdentityHashMap<>();
@@ -434,12 +456,13 @@ final class PatchBuilder {
         boolean contract = replaced.keySet().stream().map(PatchBuilder::methodOf).distinct().count() > 1;
         int header = JNativeLayout.get("JN_PATCH_HEADER_SIZE");
         Bytes body = new Bytes();
-        ByteBuffer head = ByteBuffer.allocate(header).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer head = ByteBuffer.allocate(header).order(order());
         head.putInt(0, JNativeLayout.get("JN_PATCH_MAGIC")).putInt(4, JNativeLayout.get("JN_PATCH_VERSION"));
         byte[] id = in.image().buildId().getBytes(StandardCharsets.US_ASCII);
         for (int i = 0; i < Math.min(id.length, 40); i++) head.put(JNativeLayout.get("JN_PATCH_BUILD_ID") + i, id[i]);
         head.putInt(JNativeLayout.get("JN_PATCH_CONTRACT"), contract ? 1 : 0);
         head.putInt(JNativeLayout.get("JN_PATCH_VERIFIED"), in.verified() ? 1 : 0);
+        head.putLong(JNativeLayout.get("JN_PATCH_IMAGE_BASE"), in.image().imageBase());
         section(head, body, header, "REPLACED", replaced.size(), replacedRows.get());
         section(head, body, header, "ADDED", added.size(), addedRows.get());
         section(head, body, header, "FIXUP", fixupCount, fixupRows.get());
@@ -498,12 +521,14 @@ final class PatchBuilder {
     // ------------------------------------------------------------------ unwind and null-check tables
 
     private Extra frames(List<Out> pieces) {
+        if (coff) return functionTable(pieces);
+        if (in.image().machine() == EM_ARM) return functionIndex(pieces);
         Bytes data = new Bytes();
         List<OutRelocation> list = new ArrayList<>();
-        Map<ElfFile, Map<Long, Integer>> common = new HashMap<>();
-        Map<ElfFile, List<Out>> byFile = byFile(pieces);
-        for (Map.Entry<ElfFile, List<Out>> e : byFile.entrySet()) {
-            ElfFile elf = e.getKey();
+        Map<ObjectFile, Map<Long, Integer>> common = new HashMap<>();
+        Map<ObjectFile, List<Out>> byFile = byFile(pieces);
+        for (Map.Entry<ObjectFile, List<Out>> e : byFile.entrySet()) {
+            ObjectFile elf = e.getKey();
             Section s = elf.section(".eh_frame");
             if (s == null) continue;
             Map<Piece, Out> wanted = new HashMap<>();
@@ -538,10 +563,80 @@ final class PatchBuilder {
         return new Extra(".eh_frame", data, list);
     }
 
-    private void copyFrame(ElfFile elf, Section s, long from, long to, int id, Out function, Bytes data, List<OutRelocation> list) {
+    /** On 32-bit ARM each function has an entry of two words: its start, and what to undo or where that is written. */
+    private Extra functionIndex(List<Out> pieces) {
+        Bytes data = new Bytes();
+        List<OutRelocation> list = new ArrayList<>();
+        for (Map.Entry<ObjectFile, List<Out>> e : byFile(pieces).entrySet()) {
+            ObjectFile file = e.getKey();
+            Map<Piece, Out> wanted = new HashMap<>();
+            for (Out out : e.getValue()) wanted.put(out.piece, out);
+            for (Section s : file.sections()) {
+                if (!s.name().startsWith(".ARM.exidx")) continue;
+                for (long at = 0; at + 8 <= s.size(); at += 8) {
+                    List<Relocation> own = file.relocations(s.index(), at, at + 8).stream().filter(r -> r.type() == ElfFile.R_ARM_PREL31).toList();
+                    if (own.isEmpty()) continue;
+                    Target start = in.next().target(file, own.getFirst());
+                    Out function = wanted.get(start.piece());
+                    if (function == null) continue;
+                    int to = data.size();
+                    data.put(file.bytes(s.offset() + at, 8));
+                    list.add(new OutRelocation(to, ElfFile.R_ARM_PREL31, 0, 4, new Reference(function, 0, start.offset())));
+                    if (own.size() > 1) {
+                        list.add(new OutRelocation(to + 4, ElfFile.R_ARM_PREL31, 0, 4, reference(new Piece(file, null, s.index(), 0, s.size()), own.get(1))));
+                    }
+                }
+            }
+        }
+        return new Extra(".ARM.exidx", data, list);
+    }
+
+    /** Each function has its own entry of three addresses: start, end and what to undo. ARM64 has no end, and often the rule itself. */
+    private Extra functionTable(List<Out> pieces) {
+        int machine = in.image().machine(), relative = CoffFile.imageRelative(machine);
+        Bytes data = new Bytes();
+        List<OutRelocation> list = new ArrayList<>();
+        for (Map.Entry<ObjectFile, List<Out>> e : byFile(pieces).entrySet()) {
+            ObjectFile file = e.getKey();
+            Map<Piece, Out> wanted = new HashMap<>();
+            for (Out out : e.getValue()) wanted.put(out.piece, out);
+            for (Section s : file.sections()) {
+                if (!s.name().startsWith(".pdata")) continue;
+                if (machine == CoffFile.MACHINE_ARM64) {
+                    for (long from = 0; from + 8 <= s.size(); from += 8) {
+                        List<Relocation> own = file.relocations(s.index(), from, from + 8);
+                        Target start = in.next().target(file, own.getFirst());
+                        Out function = wanted.get(start.piece());
+                        if (function == null) continue;
+                        int at = data.size();
+                        data.put(file.bytes(s.offset() + from, 8));
+                        list.add(new OutRelocation(at, relative, 0, 4, new Reference(function, 0, start.offset())));
+                        if (own.size() > 1) list.add(new OutRelocation(at + 4, relative, 0, 4, reference(new Piece(file, null, s.index(), 0, s.size()), own.get(1))));
+                    }
+                    continue;
+                }
+                List<Relocation> own = file.relocations(s.index(), 0, s.size());
+                for (int i = 0; i + 2 < own.size(); i += 3) {
+                    Target start = in.next().target(file, own.get(i));
+                    Out function = wanted.get(start.piece());
+                    if (function == null) continue;
+                    long end = start.offset() + own.get(i + 1).addend() - own.get(i).addend();
+                    int at = data.size();
+                    data.put(new byte[12]);
+                    list.add(new OutRelocation(at, relative, 0, 4, new Reference(function, 0, start.offset())));
+                    list.add(new OutRelocation(at + 4, relative, 0, 4, new Reference(function, 0, end)));
+                    list.add(new OutRelocation(at + 8, relative, 0, 4,
+                        reference(new Piece(file, null, s.index(), 0, s.size()), own.get(i + 2))));
+                }
+            }
+        }
+        return new Extra(".pdata", data, list);
+    }
+
+    private void copyFrame(ObjectFile elf, Section s, long from, long to, int id, Out function, Bytes data, List<OutRelocation> list) {
         int start = data.size();
         byte[] record = elf.bytes(s.offset() + from, to - from);
-        ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN).putInt(4, id);
+        ByteBuffer.wrap(record).order(order()).putInt(4, id);
         data.put(record);
         boolean first = function != null;
         for (Relocation r : elf.relocations(s.index(), from, to)) {
@@ -552,7 +647,7 @@ final class PatchBuilder {
             } else {
                 target = reference(new Piece(elf, null, s.index(), from, to), r);
             }
-            list.add(new OutRelocation(start + r.offset() - from, r.type(), target));
+            list.add(new OutRelocation(start + r.offset() - from, r.type(), r.bias(), r.size(), target));
         }
     }
 
@@ -560,8 +655,8 @@ final class PatchBuilder {
         Bytes records = new Bytes();
         List<OutRelocation> list = new ArrayList<>();
         int count = 0;
-        for (Map.Entry<ElfFile, List<Out>> e : byFile(pieces).entrySet()) {
-            ElfFile elf = e.getKey();
+        for (Map.Entry<ObjectFile, List<Out>> e : byFile(pieces).entrySet()) {
+            ObjectFile elf = e.getKey();
             Section s = elf.section(".llvm_faultmaps");
             if (s == null) continue;
             Map<Piece, Out> wanted = new HashMap<>();
@@ -573,7 +668,7 @@ final class PatchBuilder {
                 Target t = own.isEmpty() ? null : in.next().target(elf, own.getFirst());
                 Out function = t == null ? null : wanted.get(t.piece());
                 if (function != null) {
-                    list.add(new OutRelocation(8 + records.size(), R_64, new Reference(function, 0, t.offset())));
+                    list.add(new OutRelocation(8 + records.size(), own.getFirst().type(), 0, 8, new Reference(function, 0, t.offset())));
                     records.put(elf.bytes(s.offset() + at, end - at));
                     count++;
                 }
@@ -583,8 +678,8 @@ final class PatchBuilder {
         return new Extra(".llvm_faultmaps", new Bytes().u32(1).u32(count).put(records.get()), count == 0 ? List.of() : list);
     }
 
-    private static Map<ElfFile, List<Out>> byFile(List<Out> pieces) {
-        Map<ElfFile, List<Out>> out = new LinkedHashMap<>();
+    private static Map<ObjectFile, List<Out>> byFile(List<Out> pieces) {
+        Map<ObjectFile, List<Out>> out = new LinkedHashMap<>();
         for (Out p : pieces) if (p.piece.function()) out.computeIfAbsent(p.piece.elf(), k -> new ArrayList<>()).add(p);
         return out;
     }
@@ -617,19 +712,24 @@ final class PatchBuilder {
             relocated.add(Map.entry(count++, extra.relocations()));
         }
         int symbolSection = count + relocated.size();
+        boolean wide = in.image().wide();
+        long relocationSize = wide ? 24 : 12, symbolSize = wide ? 24 : 16;
         for (Map.Entry<Integer, List<OutRelocation>> e : relocated) {
             file.align(8);
-            headers.put(count++, new long[]{sectionNames.add(".rela"), SHT_RELA, 0, 0, file.size(), 24L * e.getValue().size(),
-                symbolSection, e.getKey(), 8, 24});
+            headers.put(count++, new long[]{sectionNames.add(".rela"), SHT_RELA, 0, 0, file.size(), relocationSize * e.getValue().size(),
+                symbolSection, e.getKey(), 8, relocationSize});
             for (OutRelocation r : e.getValue()) {
-                file.u64(r.offset()).u64((long) number(r.to(), numbers) << 32 | r.type()).u64(r.to().addend());
+                file.word(r.offset()).word((long) number(r.to(), numbers) << (wide ? 32 : 8) | r.type()).word(r.to().addend());
             }
         }
         file.align(8);
-        headers.put(count++, new long[]{sectionNames.add(".symtab"), SHT_SYMTAB, 0, 0, file.size(), 24L * table.size(),
-            symbolSection + 1, firstGlobal, 8, 24});
+        headers.put(count++, new long[]{sectionNames.add(".symtab"), SHT_SYMTAB, 0, 0, file.size(), symbolSize * table.size(),
+            symbolSection + 1, firstGlobal, 8, symbolSize});
         for (OutSymbol s : table) {
-            file.u32(names.add(s.name())).u32((s.binding() << 4 | s.type()) | (long) s.section() << 16).u64(s.value()).u64(s.size());
+            ByteBuffer kind = ByteBuffer.allocate(4).order(order()).put((byte) (s.binding() << 4 | s.type())).put((byte) 0).putShort((short) s.section());
+            file.u32(names.add(s.name()));
+            if (wide) file.put(kind.array()).u64(s.value()).u64(s.size());
+            else file.u32(s.value()).u32(s.size()).put(kind.array());
         }
         byte[] text = names.bytes.get();
         headers.put(count++, new long[]{sectionNames.add(".strtab"), SHT_STRTAB, 0, 0, file.size(), text.length, 0, 0, 1, 0});
@@ -640,14 +740,59 @@ final class PatchBuilder {
         file.put(sectionText).align(8);
         if (count >= SHN_LORESERVE) throw new ReloadRefusedException("the change touches too much of the program; restart it");
         long sectionTable = file.size();
-        file.put(new byte[64]);
-        headers.forEach((i, h) -> file.u32(h[0]).u32(h[1]).u64(h[2]).u64(h[3]).u64(h[4]).u64(h[5]).u32(h[6]).u32(h[7]).u64(h[8]).u64(h[9]));
+        file.put(new byte[wide ? 64 : 40]);
+        headers.forEach((i, h) -> file.u32(h[0]).u32(h[1]).word(h[2]).word(h[3]).word(h[4]).word(h[5]).u32(h[6]).u32(h[7]).word(h[8]).word(h[9]));
 
         byte[] out = file.get();
-        ByteBuffer eh = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
-        eh.putInt(0, 0x464C457F).put(4, (byte) 2).put(5, (byte) 1).put(6, (byte) 1);
-        eh.putShort(16, (short) 1).putShort(18, (short) 62).putInt(20, 1).putLong(40, sectionTable);
-        eh.putShort(52, (short) 64).putShort(58, (short) 64).putShort(60, (short) count).putShort(62, (short) (count - 1));
+        ByteBuffer eh = ByteBuffer.wrap(out).order(order());
+        eh.put(0, new byte[]{0x7f, 'E', 'L', 'F', (byte) (wide ? 2 : 1), (byte) (order() == ByteOrder.BIG_ENDIAN ? 2 : 1), 1});
+        eh.putShort(16, (short) 1).putShort(18, (short) in.image().machine()).putInt(20, 1);
+        if (wide) eh.putLong(40, sectionTable).putShort(52, (short) 64).putShort(58, (short) 64).putShort(60, (short) count).putShort(62, (short) (count - 1));
+        else eh.putInt(32, (int) sectionTable).putShort(40, (short) 52).putShort(46, (short) 40).putShort(48, (short) count).putShort(50, (short) (count - 1));
         return out;
+    }
+
+    private byte[] coffObject(List<Out> pieces, Extra frames, List<OutSymbol> table, Map<Integer, Integer> numbers) {
+        record Part(String name, long flags, byte[] data, long size, List<OutRelocation> relocations) {}
+        List<Part> parts = new ArrayList<>();
+        for (Out out : pieces) {
+            Section s = out.piece.in();
+            boolean code = s.is(SHF_EXECINSTR), empty = s.type() == SHT_NOBITS;
+            long align = Math.max(1, Math.min(8192, Math.min(s.align(), out.piece.start() == 0 ? s.align() : Long.lowestOneBit(out.piece.start()))));
+            // Code: execute and read; other sections: initialized or not, read and write.
+            long flags = (code ? 0x60000020L : empty ? 0xC0000080L : 0xC0000040L) | (Long.numberOfTrailingZeros(align) + 1L) << 20;
+            parts.add(new Part(code ? ".text" : empty ? ".bss" : ".data", flags, out.data, out.piece.end() - out.piece.start(), relocations.get(out)));
+        }
+        if (frames.data().size() > 0) parts.add(new Part(".pdata", 0x40300040L, frames.data().get(), frames.data().size(), frames.relocations()));
+        if (parts.size() >= 0xff00) throw new ReloadRefusedException("the change touches too much of the program; restart it");
+        int start = 20 + 40 * parts.size();
+        Bytes headers = new Bytes(), body = new Bytes(), names = new Bytes(), symbolTable = new Bytes();
+        for (Part part : parts) {
+            byte[] data = part.data().clone();
+            for (OutRelocation r : part.relocations()) {
+                ByteBuffer place = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                long content = r.to().addend() + r.bias();
+                if (r.size() == 8) place.putLong((int) r.offset(), content);
+                else if (r.size() == 4) place.putInt((int) r.offset(), (int) content);
+                else place.putInt((int) r.offset(), CoffFile.instruction(r.type(), place.getInt((int) r.offset()), content));
+            }
+            int count = part.relocations().size();
+            if (count >= 0xffff) throw new ReloadRefusedException("the change needs a table with " + count + " addresses; restart the program");
+            long at = start + body.size();
+            body.put(data);
+            long relocated = start + body.size();
+            for (OutRelocation r : part.relocations()) body.u32(r.offset()).u32(number(r.to(), numbers)).put(new byte[]{(byte) r.type(), (byte) (r.type() >> 8)});
+            headers.put(Arrays.copyOf(part.name().getBytes(StandardCharsets.US_ASCII), 8)).u32(0).u32(0).u32(part.size())
+                .u32(data.length == 0 ? 0 : at).u32(count == 0 ? 0 : relocated).u32(0).u32(count).u32(part.flags());
+        }
+        for (OutSymbol s : table) {
+            symbolTable.u32(0).u32(4 + names.size()).u32(s.value());
+            names.put(((in.image().wide() ? "" : "_") + s.name()).getBytes(StandardCharsets.UTF_8)).put(new byte[1]);
+            int section = s.section() == SHN_ABS || symbolTable.size() == 12 ? 0xffff : s.section();
+            symbolTable.u32(section | (s.type() == STT_FUNC ? (long) CoffFile.TYPE_FUNCTION << 16 : 0))
+                .put(new byte[]{(byte) (s.binding() == STB_LOCAL ? CoffFile.CLASS_STATIC : CoffFile.CLASS_EXTERNAL), 0});
+        }
+        return new Bytes().u32(in.image().machine() | (long) parts.size() << 16).u32(0).u32(start + body.size()).u32(table.size()).u32(0)
+            .put(headers.get()).put(body.get()).put(symbolTable.get()).u32(4 + names.size()).put(names.get()).get();
     }
 }

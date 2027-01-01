@@ -56,12 +56,12 @@ The target is selected with `--target` and/or `--data-layout`, or auto-detected 
 
 These triples select LLVM data layouts. Building an executable also requires a matching LLVM backend, target JDK, system libraries and linker. Use `--data-layout` to override the default layout.
 
-Every glibc Linux, MSVC Windows and macOS target in the table is built with JIT and hot reload. x86-64 glibc Linux optimizes groups of methods from the whole program. The other targets optimize the methods of the application with the LLVM library of the machine that runs the program.
+Every glibc Linux, MSVC Windows and macOS target in the table is built with JIT and hot reload. All but three optimize groups of methods from the whole program. macOS, big-endian POWER and 32-bit Windows only optimize the methods of the application.
 
 | Target | Needs |
 | --- | --- |
-| Linux | LLVM 19 or newer as `libLLVM` at run time, except on x86-64, where the program contains it |
-| Windows x64 and ARM64 | `%ProgramFiles%\LLVM\bin\LLVM-C.dll` at run time |
+| Linux | nothing on x86-64, AArch64 and s390x, where the program contains LLVM; elsewhere LLVM 23 or newer as `libLLVM` at run time, or LLVM 19 or newer when built with `-Djnative.jit=application` |
+| Windows x64 and ARM64 | `%ProgramFiles%\LLVM\bin\LLVM-C.dll` of LLVM 23 or newer at run time |
 | Windows i686 | a 32-bit LLVM library, named by `JN_LLVM_LIBRARY`; the official installation has none |
 | macOS | an SDK in `JNATIVE_SYSROOT` when you build on another system; Homebrew's `llvm` at run time |
 | POWER and s390x | a Clang with these backends, which the official Windows installation lacks |
@@ -220,13 +220,9 @@ Use the same JNative JAR for both commands. A reload can change method bodies, w
 
 The CLI checks the executable against its snapshot and sends the update over a local channel that only the same user can open: a named pipe on Windows, otherwise a Unix socket (`JN_RELOAD_SOCKET` sets its path). Run one reload-enabled instance per snapshot. Only enable reload for trusted development builds. To update a program on another machine, write the patch to a file with `--output`.
 
-#### x86-64 Linux
+`JN_JIT_CACHE` keeps the code of methods that are compiled one by one (`JN_JIT_REGIONS=off`), groups are not stored. `JN_JIT=cache-only` loads only this code. `reload --verify` compares the patched program with a full build.
 
-The program contains LLVM and needs no library. `JN_JIT=cache-only` loads only previously compiled code from `JN_JIT_CACHE`. `reload --verify` compares the patched program with a full build. Both exist only here.
-
-#### All other targets
-
-Once an application method reaches 10,000 calls, a background worker optimizes all methods of the application at O3. Library methods keep their ahead-of-time code. With `--reachability-enable`, reflection cannot call a library method that only the changed code uses.
+Pass `-Djnative.jit=application` before `-jar` at build time for a smaller program whose JIT leaves out the libraries. macOS, big-endian POWER and 32-bit Windows always work this way: once an application method reaches 10,000 calls, a background worker optimizes all methods of the application at O3. Library methods keep their ahead-of-time code. With `--reachability-enable`, reflection cannot call a library method that only the changed code uses.
 
 In PowerShell, build and run the original application.
 

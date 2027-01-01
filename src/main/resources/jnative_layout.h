@@ -60,7 +60,11 @@
 #define JN_PATCH_ENTRY_SIZE                  5
 #define JN_BITCODE_MAGIC                     0x43424e4a
 #define JN_BITCODE_VERSION                   1
+#if __SIZEOF_POINTER__ == 4
+#define JN_CODE_ARENA_SIZE                   0x4000000     /* the program needs the addresses, too */
+#else
 #define JN_CODE_ARENA_SIZE                   0x10000000
+#endif
 
 /* Hot-reload patch: written by "jnative reload" (PatchBuilder), applied by jnative_runtime/jit/reload.c.
  * Offsets into the header; tables, names, bitcode and an ELF object follow it at the offsets it gives.
@@ -92,7 +96,9 @@
 #define JN_PATCH_OBJECT                      144
 #define JN_PATCH_OBJECT_SIZE                 152
 #define JN_PATCH_VERIFIED                    160
-#define JN_PATCH_HEADER_SIZE                 168
+/* Where the addresses count from if the system can move the program, or 0. */
+#define JN_PATCH_IMAGE_BASE                  168
+#define JN_PATCH_HEADER_SIZE                 176
 
 #define JN_EXCEPTION_FALLBACK_SIZE           64
 #define JN_STRING_FALLBACK_SIZE              24

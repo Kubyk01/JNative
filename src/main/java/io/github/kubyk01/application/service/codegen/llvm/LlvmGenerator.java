@@ -238,7 +238,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
         Path moduleSpool = spoolDir.resolve(".module.body");
         Map<String, Path> classSpools = new LinkedHashMap<>();
         Map<String, Long> classBytes = new HashMap<>();
-        globalEmitter.setPatchable(HotCode.linux(targetPlatform));
+        globalEmitter.setPatchable(HotCode.regions(targetPlatform) ? HotCode.patchable(targetPlatform) : "");
         globalEmitter.setTarget(targetPlatform);
         globalEmitter.receivers().setClassSymbols(!targetPlatform.isWindows() && !targetPlatform.isDarwin());
         globalEmitter.setAdaptorSink((className, text) -> {
@@ -320,8 +320,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                         LlvmFunctionEmitter emitter = new LlvmFunctionEmitter(
                             module, globalEmitter, polymorphicResolverRef, resolver);
                         emitter.setUnwinding(!NativeAbi.jumpsToHandlers(targetPlatform));
-                        emitter.setPatchable(HotCode.linux(targetPlatform));
-                        emitter.setLoopEntries(loopEntries && HotCode.linux(targetPlatform));
+                        emitter.setPatchable(HotCode.regions(targetPlatform) ? HotCode.patchable(targetPlatform) : "");
+                        emitter.setLoopSection(loopEntries && HotCode.regions(targetPlatform) ? HotCode.loopSection(targetPlatform) : null);
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -1428,8 +1428,20 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             w.write(abi.adapt(prelude));
             w.write(abi.adapt(externs));
             w.write(abi.adapt(body));
+            if (targetPlatform.isWindows() && targetPlatform.arch().equals("aarch64") && HotCode.regions(targetPlatform)) w.write(COMPILE_UNIT);
         }
     }
+
+    /** The linker leaves room in front of functions only in objects with the record that LLVM writes for a compile unit. */
+    private static final String COMPILE_UNIT = """
+
+            !llvm.dbg.cu = !{!0}
+            !llvm.module.flags = !{!2, !3}
+            !0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, emissionKind: NoDebug)
+            !1 = !DIFile(filename: "jnative", directory: "")
+            !2 = !{i32 2, !"CodeView", i32 1}
+            !3 = !{i32 2, !"Debug Info Version", i32 3}
+            """;
 
     private static String weakNativeStub(String name, String body) {
         String key = " @" + name + "(";
