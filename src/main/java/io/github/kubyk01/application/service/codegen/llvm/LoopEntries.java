@@ -52,12 +52,12 @@ public final class LoopEntries {
     private static final Pattern TOKEN = Pattern.compile("%[\\w.$-]+");
     private static final Pattern TARGET = Pattern.compile("label %([\\w.$-]+)");
     private static final Pattern INCOMING = Pattern.compile("\\[ ([^\\[\\]]*?), %([\\w.$-]+) \\](, )?");
-    private static final Pattern REAL_CALL = Pattern.compile("^  (?:%\\S+ = )?(?:tail )?(?:call|invoke) (?!.*@(?:llvm\\.|__jnative_throw_)).*$");
+    static final Pattern REAL_CALL = Pattern.compile("^  (?:%\\S+ = )?(?:tail )?(?:call|invoke) (?!.*@(?:llvm\\.|__jnative_throw_)).*$");
     private static final Pattern RUNTIME_CALL = Pattern.compile("@(__jnative_\\w+|fn_\\w*(?:destroy|destructor)\\w*)\\((.*)");
     private static final Pattern LITERAL = Pattern.compile("@(?:jstr_|\\.str\\.)[0-9a-f]+");
     private static final Pattern NUMBERED = Pattern.compile("%local_\\d+");
 
-    private static final class Block {
+    static final class Block {
         final String label;
         final List<String> lines = new ArrayList<>();
         final List<Integer> next = new ArrayList<>(), previous = new ArrayList<>();
@@ -77,7 +77,7 @@ public final class LoopEntries {
         }
     }
 
-    private static final class Graph {
+    static final class Graph {
         final List<Block> blocks = new ArrayList<>();
         final Map<String, Integer> index = new HashMap<>();
         int[] order, position, dominator;
@@ -211,17 +211,17 @@ public final class LoopEntries {
 
     private record Loop(int head, int number, List<Live> live, long state) {}
 
-    private record Definition(int block, int line, String type) {}
+    record Definition(int block, int line, String type) {}
 
-    private final String name, header, result;
-    private final Map<String, String> parameters = new LinkedHashMap<>();
+    final String name, header, result;
+    final Map<String, String> parameters = new LinkedHashMap<>();
     private final String section;    // where the records of the program lie together
-    private final Graph graph;
-    private final Map<String, Definition> definitions = new HashMap<>();
+    final Graph graph;
+    final Map<String, Definition> definitions = new HashMap<>();
     /** Promotable stack slots with the type of the allocation, and the pointers derived from them. */
-    private final Map<String, String> slots = new LinkedHashMap<>();
+    final Map<String, String> slots = new LinkedHashMap<>();
     private final Map<String, String> aliases = new HashMap<>();
-    private final Map<String, Set<String>> slotTypes = new HashMap<>();
+    final Map<String, Set<String>> slotTypes = new HashMap<>();
     private final Set<String> allocations = new HashSet<>();
 
     private LoopEntries(String name, String header, String result, Graph graph, String section) {
@@ -234,19 +234,25 @@ public final class LoopEntries {
 
     /** Returns the function with polls and its loop entries, or the text itself when it has no suitable loop. */
     static String add(String name, String text, String section) {
+        LoopEntries entries = parse(name, text, section);
+        if (entries == null) return text;
+        entries.graph.dominators();
+        List<Loop> loops = entries.loops();
+        return loops.isEmpty() ? text : entries.emit(loops) + text.substring(text.lastIndexOf("\n}") + 2);
+    }
+
+    /** The parts of a function, or null when its text has something that cannot be moved. */
+    static LoopEntries parse(String name, String text, String section) {
         int open = text.indexOf(" {\n"), close = text.lastIndexOf("\n}");
-        if (!text.startsWith("define ") || open < 0 || close < 0 || text.contains("blockaddress(") || text.contains("  indirectbr ")) return text;
+        if (!text.startsWith("define ") || open < 0 || close < 0 || text.contains("blockaddress(") || text.contains("  indirectbr ")) return null;
         String header = text.substring(0, open);
         List<String> lines = Arrays.asList(text.substring(open + 3, close).split("\n"));
-        if (lines.size() > MAX_LINES) return text;
+        if (lines.size() > MAX_LINES) return null;
         Graph graph = Graph.parse(lines);
-        if (graph == null) return text;
-        graph.dominators();
+        if (graph == null) return null;
         String result = header.substring("define ".length(), header.indexOf(" @" + name + "("));
         LoopEntries entries = new LoopEntries(name, header, result, graph, section);
-        if (!entries.collect()) return text;
-        List<Loop> loops = entries.loops();
-        return loops.isEmpty() ? text : entries.emit(loops) + text.substring(close + 2);
+        return entries.collect() ? entries : null;
     }
 
     private boolean collect() {
@@ -308,14 +314,14 @@ public final class LoopEntries {
         return line.startsWith("  store i64 0, i64* %local_") && line.indexOf(',', 15) < 0;
     }
 
-    private String slot(String token) {
+    String slot(String token) {
         return slots.containsKey(token) ? token : aliases.get(token);
     }
 
     private record Access(boolean store, String type, String value, String pointer) {}
 
-    private static final Pattern LOAD = Pattern.compile("^load ([^,%@]+|%\\S+), \\S+ (%[\\w.$-]+)(?:,.*)?$");
-    private static final Pattern STORE = Pattern.compile("^store ([^%@,]+?|%\\S+) (\\S+|bitcast \\(.*\\)), \\S+ (%[\\w.$-]+)(?:,.*)?$");
+    private static final Pattern LOAD = Pattern.compile("^load ([^,%@]+|%\\S+), (?:<[^>]+>\\*|\\S+) (%[\\w.$-]+)(?:,.*)?$");
+    private static final Pattern STORE = Pattern.compile("^store ([^%@,]+?|%\\S+) (\\S+|bitcast \\(.*\\)), (?:<[^>]+>\\*|\\S+) (%[\\w.$-]+)(?:,.*)?$");
 
     private static Access access(String body) {
         Matcher m = LOAD.matcher(body);
@@ -353,10 +359,14 @@ public final class LoopEntries {
                 return comma < 0 ? null : first(rest.substring(comma + 2));
             }
             case "load", "phi", "call", "invoke", "add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "and", "or", "xor", "shl",
-                 "lshr", "ashr", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "freeze", "atomicrmw" -> {
+                 "lshr", "ashr", "insertelement", "shufflevector", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "freeze", "atomicrmw" -> {
                 String t = rest;
                 for (String word : List.of("volatile ", "atomic ", "nsw ", "nuw ", "exact ", "disjoint ")) if (t.startsWith(word)) t = t.substring(word.length());
                 return op.equals("atomicrmw") ? null : first(t);
+            }
+            case "extractelement" -> {
+                String t = first(rest);
+                return t == null ? null : t.substring(t.indexOf(" x ") + 3, t.length() - 1);
             }
             default -> {
                 return null;
@@ -364,14 +374,19 @@ public final class LoopEntries {
         }
     }
 
+    /** A vector lies at a multiple of its size. */
+    private static String place(String type) {
+        return "alloca " + type + (type.startsWith("<") ? ", align 32" : ", align 8");
+    }
+
     private static String first(String text) {
-        Matcher m = Pattern.compile("^(i\\d+|double|float|%[\\w.$-]+)(\\*+)?(?:[ ,].*)?$").matcher(text);
+        Matcher m = Pattern.compile("^(i\\d+|double|float|<\\d+ x \\w+>|%[\\w.$-]+)(\\*+)?(?:[ ,].*)?$").matcher(text);
         if (!m.matches()) return null;
         return m.group(2) != null ? "i8*" : scalar(m.group(1));
     }
 
     private static String scalar(String type) {
-        return type.matches("i\\d+|double|float") ? type : null;
+        return type.matches("i\\d+|double|float|<\\d+ x \\w+>") ? type : null;
     }
 
     // ------------------------------------------------------------------ choosing loops
@@ -479,7 +494,7 @@ public final class LoopEntries {
         return in.get(head);
     }
 
-    private static List<String> operands(String line) {
+    static List<String> operands(String line) {
         Matcher m = DEFINITION.matcher(line);
         Matcher t = TOKEN.matcher(m.matches() ? m.group(2) : line);
         List<String> out = new ArrayList<>();
@@ -704,11 +719,11 @@ public final class LoopEntries {
             separator = ", ";
         }
         out.append(")").append(attributes).append(" {\nentry:\n");
-        for (String slot : storage) out.append("  ").append(slot).append(" = alloca ").append(slots.get(slot)).append(", align 8\n");
+        for (String slot : storage) out.append("  ").append(slot).append(" = ").append(place(slots.get(slot))).append('\n');
         for (Live l : loop.live()) {
             if (l.slot()) out.append("  store ").append(l.type()).append(' ').append(l.argument()).append(", ").append(l.type()).append("* ").append(l.name()).append('\n');
         }
-        changing.forEach((v, type) -> out.append("  ").append(v).append(".at = alloca ").append(type).append(", align 8\n  store ")
+        changing.forEach((v, type) -> out.append("  ").append(v).append(".at = ").append(place(type)).append("\n  store ")
             .append(type).append(' ').append(v).append(".in, ").append(type).append("* ").append(v).append(".at\n"));
         out.append("  %caller.osr = call i8* @llvm.returnaddress(i32 0)\n  call void @__jnative_osr_entered(i8* %caller.osr)\n  br label %")
             .append(g.blocks.get(head).label).append('\n');

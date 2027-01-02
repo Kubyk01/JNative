@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.reload;
 
 import io.github.kubyk01.application.service.codegen.llvm.JNativeLayout;
+import io.github.kubyk01.application.service.codegen.llvm.LlvmFunctionEmitter;
 import io.github.kubyk01.application.service.codegen.llvm.LoopEntries;
 
 import java.io.ByteArrayOutputStream;
@@ -178,9 +179,8 @@ final class PatchBuilder {
     /** Name of the method that a function, a loop entry or the record of a loop belongs to. */
     private static String methodOf(Piece p) {
         String name = baseName(p.name());
-        if (loopRecord(p)) return name.substring(LoopEntries.RECORD.length(), name.lastIndexOf('$'));
-        int mark = name.indexOf(LoopEntries.MARK);
-        return mark > 0 ? name.substring(0, mark) : name;
+        if (loopRecord(p)) name = name.substring(LoopEntries.RECORD.length(), name.lastIndexOf('$'));
+        return LlvmFunctionEmitter.methodOf(name);
     }
 
     /** The symbol of the running program that a piece of the new objects stands for, or null when it is new. */

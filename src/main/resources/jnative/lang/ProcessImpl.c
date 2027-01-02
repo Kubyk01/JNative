@@ -208,6 +208,7 @@ int32_t __jnative_fn_java_lang_ProcessImpl_forkAndExec__I_B_B_BI_BI_B_IZ_I(
     (void)helperpath;
     if (prog == NULL || fds == NULL) __jnative_throw_null_pointer_exception();
     pthread_once(&pi_path_once, pi_load_path);
+    __jnative_runtime_use_all();
 
     int32_t* f = (int32_t*)jnative_array_data(fds);
     char* prog_path = (char*)jnative_array_data(prog);

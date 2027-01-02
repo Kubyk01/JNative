@@ -10,6 +10,12 @@ int jn_cpu_count(void) {
     return (n > 0) ? (int)n : 1;
 }
 
+uint64_t jn_memory_size(void) {
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? st.ullTotalPhys : 0;
+}
+
 int jn_now_realtime_win(struct timespec* ts) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);

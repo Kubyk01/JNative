@@ -38,6 +38,7 @@ public class LlvmTypeMapper {
             if (type == Type.LONG) return "i64";
             if (type == Type.FLOAT) return "float";
             if (type == Type.DOUBLE) return "double";
+            if (type == Type.LANES) return LaneOperations.TYPE;
         }
         if (type.isReference() || type.isArray() || type.isNull() || type.isBlock()) {
             return "i8*";

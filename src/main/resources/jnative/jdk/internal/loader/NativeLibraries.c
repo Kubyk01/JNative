@@ -135,6 +135,7 @@ int32_t __jnative_fn_jdk_internal_loader_NativeLibraries_load__Ljdk_internal_loa
         char path[PATH_MAX];
         int32_t len = __jnative_read_string_into(name_str, path, (int32_t)sizeof(path));
         if (len <= 0) return 0;
+        __jnative_runtime_use_all();
         handle = dlopen(path, RTLD_LAZY);
         if (handle == NULL) return 0;
         if (!__jnative_jni_register_library(handle, is_jni)) return 0;

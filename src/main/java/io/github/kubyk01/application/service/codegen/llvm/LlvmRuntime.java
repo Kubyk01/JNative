@@ -196,6 +196,7 @@ public class LlvmRuntime {
             declare void @abort() noreturn
             declare i32 @atexit(void ()*)
             declare i64 @llvm.objectsize.i64.p0i8(i8*, i1)
+            declare void @llvm.assume(i1)
             declare void @llvm.memset.p0i8.i64(i8* nocapture writeonly, i8, i64, i1 immarg)
             declare i32 @llvm.fptosi.sat.i32.f32(float)
             declare i32 @llvm.fptosi.sat.i32.f64(double)

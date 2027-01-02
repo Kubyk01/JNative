@@ -450,6 +450,9 @@ static struct {
     int       null_rounds, null_windows;
     int32_t   replaced_last;  /* the versions before it go when their successors are there */
     int       widened;        /* how often the counters showed functions that the samples missed */
+    int       hurry;          /* short windows, see jn_region_hurry, */
+    uint32_t  looked;         /* how many of them found nothing new, */
+    int       restarts;       /* and how often all was built again */
 } jn_region;
 static uint8_t*  jn_meets_null;   /* by position: functions whose code keeps its tests for null */
 static uint32_t* jn_newest;   /* by position: the newest code in the arena, for calls from regions */
@@ -1357,6 +1360,70 @@ static void jn_region_reset(uint32_t rest) {
     jn_region.widened = 0;
 }
 
+/* After a round that brought nothing. A program that is at its first hot places soon comes to others. */
+static void jn_region_rest(void) { jn_region_reset(jn_region.hurry ? 15 : 30); }
+
+/* Whether nearly all of the last samples are in a few places. Then few of them are enough to know what to build. */
+#define JN_FEW_SAMPLES 80
+
+static int jn_few_places(const uint32_t* at, uint32_t n) {
+    uint32_t often = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t same = 0;
+        for (uint32_t k = 0; k < n && same < 4; k++) same += at[i] == at[k];
+        often += at[i] != 0 && same == 4;
+    }
+    return often * 10 >= n * 9;
+}
+
+static int jn_region_few(void) {
+    uint32_t at[JN_FEW_SAMPLES];
+    if (jn_region.samples < JN_FEW_SAMPLES || jn_trace_count < JN_FEW_SAMPLES) return 0;
+    for (uint32_t i = 0; i < JN_FEW_SAMPLES; i++) {
+        const JnTrace* t = &jn_traces[(jn_trace_count - 1 - i) % JN_TRACES];
+        at[i] = (uint32_t)((t->n > 0 && t->at[0] >= 0 ? t->at[0] : t->n > 1 ? t->at[1] : -1) + 1);
+    }
+    return jn_few_places(at, JN_FEW_SAMPLES);
+}
+
+/* Short windows while such a program is at its first hot places, later and for all others the normal ones. */
+static void jn_region_hurry(int on) {
+    static uint64_t window, region_time;
+    if (window == 0) {
+        window = jn_jit_config.window;
+        region_time = jn_jit_config.region_time;
+    }
+    jn_region.hurry = on;
+    jn_jit_config.window = on && window > 20000000u ? 20000000u : window;
+    jn_jit_config.region_time = on && region_time > 60000000u ? 60000000u : region_time;
+}
+
+/* New code calls other new code directly and has it inside, so what is built later stays apart from it: a part of
+ * two lines that no caller takes in. While the whole set is small, it is built again together instead. */
+#define JN_RESTARTS 4
+
+static void jn_region_restart(void) {
+    pthread_mutex_lock(&jn_code_lock);
+    for (int32_t k = 0; k < jn_version_count; k++) {
+        JnVersion* v = &jn_versions[k];
+        if (v->roots != NULL && v->state == JN_V_ACTIVE) jn_version_drop(v, "the program went on to other places");
+    }
+    jn_loops_update();
+    pthread_mutex_unlock(&jn_code_lock);
+    jn_region.restarts++;
+}
+
+/* Whether much of the time goes into code that the new code knows nothing about. */
+static int jn_region_moved(void) {
+    uint64_t have = 0, wanted = 0;
+    for (uint32_t i = 0; i < jn_sym_function_count; i++) {
+        uint32_t size;
+        if (jn_newest[i] != 0) have += jn_region.seen[i];
+        else if (jn_region.seen[i] >= 2 && jn_region_can((int32_t)i, &size)) wanted += jn_region.seen[i];
+    }
+    return have > 0 && wanted * 3 > have;
+}
+
 static void jn_region_look(void) {
     uint64_t window = jn_region.samples - jn_region.before;
     jn_region.before = jn_region.samples;
@@ -1365,11 +1432,19 @@ static void jn_region_look(void) {
         return;
     }
     /* A quarter of a processor: timers of the kernel tick at least every 10 ms. */
-    if (window < (jn_jit_config.window / 1000000u) / 40 + 10) return jn_region_reset(0);
-    if (++jn_region.busy < 4 || jn_region.samples < 3000) return;
+    if (jn_region.hurry && ++jn_region.looked > 150) {
+        jn_region_hurry(0);
+        return jn_region_reset(0);
+    }
+    if (window < (jn_jit_config.window / 1000000u) / 40 + (jn_region.hurry ? 1 : 10)) return jn_region_reset(0);
+    if ((++jn_region.busy < 4 || jn_region.samples < 3000) && !jn_region_few()) return;
     size_t n = 0, cap = 8192;
     JnRegionItem* items = malloc(cap * sizeof(*items));
     uint64_t have = 0, wanted = 0;
+    if (jn_region.hurry && jn_region_moved()) {
+        if (jn_region.restarts < JN_RESTARTS) jn_region_restart();
+        else jn_region_hurry(0);
+    }
     for (uint32_t i = 0; items != NULL && i < jn_sym_function_count && n < cap; i++) {
         uint32_t size;
         if (jn_newest[i] != 0) have += jn_region.seen[i];
@@ -1381,7 +1456,7 @@ static void jn_region_look(void) {
                100.0 * (double)wanted / (double)(wanted + have + 1));
     /* In the order of the program, so that neighbours come from the same unit. */
     /* What the first round missed is old code in many places of the program: rarely run, but slow to fetch. */
-    int worth = n > 0 && wanted * 30 > have;
+    int worth = n > 0 && wanted * (jn_region.hurry ? 3 : 30) > have;
     if (worth && jn_code_free() < jn_region.space + jn_region.space / 4) {
         /* Nothing in the arena is ever freed, and every reload can start a new round. */
         jn_jit_log(1, "the code arena is nearly full (JN_JIT_ARENA): no new code before a restart");
@@ -1395,7 +1470,7 @@ static void jn_region_look(void) {
         jn_region.counting_first = jn_region.first;
         jn_region.counting_last = jn_region.last;
     } else {
-        jn_region_reset(30);
+        jn_region_rest();
     }
     free(items);
 }
@@ -1511,7 +1586,7 @@ static void jn_region_finish_counting(void) {
     else {
         jn_region.known = jn_region.profile;
         jn_region.profile = NULL;
-        jn_region_reset(30);
+        jn_region_rest();
     }
     free(items);
 }
@@ -1572,7 +1647,7 @@ static int jn_region_counted_enough(void) {
         for (size_t i = 0; v->state == JN_V_COUNTING && i < v->count_words && sum < 20000000; i++) sum += v->counters[i] >> 48 ? 0 : v->counters[i];
     }
     /* Or it works, but never comes here: the loop of a thread, which it entered long ago. */
-    return sum >= 20000000 || (sum == 0 && jn_process_work() - jn_region.work_before > 3 * jn_jit_config.region_time);
+    return sum >= 20000000 || (sum == 0 && jn_process_work() - jn_region.work_before > (jn_region.hurry ? 1 : 3) * jn_jit_config.region_time);
 }
 
 /* Where the counters never saw null, the code reads without a test, and a null there is found by a fault. When nulls are
@@ -1655,7 +1730,7 @@ static void jn_region_step(void) {
         case JN_REGION_BUILD_COUNTING:
             if (!jn_region_done()) break;
             if (jn_region_install(jn_region.first, jn_region.last, 0) <= 0 && jn_region.widened == 0) {
-                jn_region_reset(30);
+                jn_region_rest();
                 break;
             }
             /* All of them count the same time. */
@@ -1689,7 +1764,8 @@ static void jn_region_step(void) {
             // Learning read far more of the program than its new code needs.
             __jnative_release_startup_memory();
             jn_region.rounds++;
-            jn_region_reset(10);
+            jn_region.looked = 0;
+            jn_region_reset(jn_region.hurry ? 15 : 10);
             break;
     }
 }
@@ -1741,6 +1817,9 @@ static void jn_jit_wait_for_work(void) {
 }
 
 static int jn_prof_begin(void) {
+    static int begun;
+    if (begun) return 1;
+    begun = 1;
     if (jn_jit_config.prof == JN_PROF_LBR) {
         if (jn_prof_has_branches()) return jn_get_text_range(&jn_prof_text_low, &jn_prof_text_high);
         jn_jit_log(0, "JN_PROF=lbr: no branch records here (%s), using sample", strerror(errno));
@@ -1749,21 +1828,67 @@ static int jn_prof_begin(void) {
     return jn_prof_start(jn_env_duration("JN_PROF_INTERVAL", 1));
 }
 
+static struct {
+    JnSample* kept;
+    uint32_t  n;
+} jn_early;
+
+static void jn_early_take(JnRing* ring, const JnSample* s) {
+    (void)ring;
+    jn_early.kept[jn_early.n++ % JN_TRACES] = *s;
+}
+
+static void jn_early_drop(JnRing* ring, const JnSample* s) {
+    (void)ring;
+    (void)s;
+}
+
+/* A program that has worked for some time in a few places will go on, and needs no further windows: 1 when the last
+ * samples are in a few pages of the code. Earlier is no use: the tables and the version that counts cost a program
+ * that soon ends more than it gains. */
+static int jn_jit_look_early(void) {
+    uint64_t step = 50000000u, until = jn_jit_epoch_ns + jn_jit_config.delay;
+    if (!jn_jit_config.regions || jn_jit_config.prof != JN_PROF_SAMPLE || jn_jit_config.delay < 4 * step) return 0;
+    jn_early.kept = malloc(JN_TRACES * sizeof(JnSample));
+    jn_jit_sleep(jn_jit_config.delay / 4 * 3);
+    if (jn_early.kept == NULL || !jn_prof_begin()) return 0;
+    while (jn_jit_now() < until) {
+        uint64_t before = jn_process_work();
+        uint32_t had = jn_early.n, at[JN_FEW_SAMPLES];
+        jn_prof_threads(0);
+        jn_jit_sleep(step);
+        jn_prof_drain(jn_early_take);
+        if (jn_process_work() - before < step / 2) jn_early.n = 0;
+        if (jn_early.n < JN_FEW_SAMPLES || jn_early.n == had) continue;
+        for (uint32_t i = 0; i < JN_FEW_SAMPLES; i++) {
+            const JnSample* s = &jn_early.kept[(jn_early.n - 1 - i) % JN_TRACES];
+            at[i] = (s->pc[0] == 0 && s->n > 1 ? s->pc[1] : s->pc[0]) >> 12;
+        }
+        if (jn_few_places(at, JN_FEW_SAMPLES)) return 1;
+    }
+    return 0;
+}
+
 static void* jn_jit_main(void* unused) {
     (void)unused;
     jn_jit_thread = 1;
     jn_thread_name("jn-jit");
     jn_jit_epoch_ns = jn_jit_now();
     int cached = jn_jit_config.cache[0] != '\0';
-    if (!cached) {
-        jn_jit_sleep(jn_jit_config.delay);
+    int early = !cached && jn_jit_look_early();
+    if (!cached && !early) {
+        uint64_t passed = jn_jit_now() - jn_jit_epoch_ns;
+        if (passed < jn_jit_config.delay) jn_jit_sleep(jn_jit_config.delay - passed);
         jn_jit_wait_for_work();
     }
     const char* asked = getenv("JN_JIT");
     pthread_mutex_lock(&jn_code_lock);
     int ready = jn_code_start((asked != NULL && asked[0] != '\0') || jn_jit_config.log > 0);
     pthread_mutex_unlock(&jn_code_lock);
-    if (!ready) return NULL;
+    if (!ready) {
+        jn_prof_stop();
+        return NULL;
+    }
     size_t functions = jn_sym_function_count + 1;
     jn_version_of = calloc(functions, sizeof(int32_t));
     jn_attempts = calloc(functions, 1);
@@ -1785,8 +1910,20 @@ static void* jn_jit_main(void* unused) {
     for (int i = 0; i < jn_jit_config.threads; i++) if (!jn_service_thread(jn_jit_worker)) break;
 
     int lbr = jn_jit_config.prof == JN_PROF_LBR, quiet = 0;
-    uint64_t step = jn_jit_config.window < 200000000u ? jn_jit_config.window : 200000000u;
+    if (early) {
+        JnRing none = {.fd = -1, .last_patch = -1};
+        uint32_t n = jn_early.n < JN_TRACES ? jn_early.n : JN_TRACES;
+        for (uint32_t i = jn_early.n - n; i != jn_early.n; i++) jn_profile_take(&none, &jn_early.kept[i % JN_TRACES]);
+        jn_jit_log(1, "early      %u samples are in a few places", n);
+        jn_region_hurry(1);
+        jn_region_look();
+    } else {
+        /* What ran while the program started says nothing about its work. */
+        jn_prof_drain(jn_early_drop);
+    }
+    free(jn_early.kept);
     for (;;) {
+        uint64_t step = jn_jit_config.window < 200000000u ? jn_jit_config.window : 200000000u;
         for (uint64_t slept = 0; slept < jn_jit_config.window; slept += step) {
             jn_prof_threads(lbr);
             jn_jit_sleep(step);

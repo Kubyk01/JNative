@@ -53,6 +53,10 @@ final class FieldWriteSummary {
         "java/lang/Math.sqrt(D)D");
     private static final String ARRAYCOPY = "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V";
 
+    private static boolean pure(String callee) {
+        return PURE_NATIVES.contains(callee) || callee.startsWith(VectorLanes.PREFIX);
+    }
+
     interface FieldKeys {
         String keyOf(Instruction inst);
     }
@@ -196,7 +200,7 @@ final class FieldWriteSummary {
                             fl |= ARRAYS;
                             break;
                         }
-                        if (PURE_NATIVES.contains(callee)) break;
+                        if (pure(callee)) break;
                         for (int t : targets(inst, callee)) {
                             if (t == OPAQUE) fl |= ALL;
                             else callees.add(t);
@@ -272,7 +276,7 @@ final class FieldWriteSummary {
         Object[] args = info.bootstrapArgs();
         if (args == null || args.length < 2 || !(args[1] instanceof Handle h)) return new int[] { OPAQUE };
         String key = h.getOwner() + "." + h.getName() + h.getDesc();
-        if (PURE_NATIVES.contains(key)) return NONE;
+        if (pure(key)) return NONE;
         if (ARRAYCOPY.equals(key)) return new int[] { OPAQUE };
         return switch (h.getTag()) {
             case Opcodes.H_INVOKEVIRTUAL, Opcodes.H_INVOKEINTERFACE -> resolveVirtual(h.getOwner(), h.getName(), h.getDesc());
@@ -289,7 +293,7 @@ final class FieldWriteSummary {
         String callee = LlvmUtil.analysisCalleeName(call);
         if (callee == null) return true;
         if (ARRAYCOPY.equals(callee)) return arrayLoad;
-        if (PURE_NATIVES.contains(callee)) return false;
+        if (pure(callee)) return false;
         Integer fid = fieldKey == null ? null : fieldIds.get(fieldKey);
         for (int t : targets(call, callee)) {
             if (t == OPAQUE || hits(t, fid, fieldKey, arrayLoad)) return true;
@@ -301,7 +305,7 @@ final class FieldWriteSummary {
         String callee = LlvmUtil.analysisCalleeName(call);
         if (callee == null) return true;
         if (ARRAYCOPY.equals(callee)) return arrays;
-        if (PURE_NATIVES.contains(callee)) return false;
+        if (pure(callee)) return false;
         for (int t : targets(call, callee)) {
             if (t == OPAQUE || hitsAny(t, fieldKeys, arrays)) return true;
         }

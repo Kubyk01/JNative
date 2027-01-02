@@ -31,7 +31,7 @@ import java.util.TreeSet;
 
 public final class FieldLoadHoister {
 
-    private static final int MAX_BLOCKS = 4000;
+    static final int MAX_BLOCKS = 4000;
 
     private final DependencyResolver resolver;
 
@@ -50,7 +50,7 @@ public final class FieldLoadHoister {
         return hoisted;
     }
 
-    private record Loop(BasicBlock header, BasicBlock preheader, Set<BasicBlock> blocks) {}
+    record Loop(BasicBlock header, BasicBlock preheader, Set<BasicBlock> blocks) {}
 
     private int hoist(Function f) {
         List<BasicBlock> blocks = f.getBlocks();
@@ -89,7 +89,7 @@ public final class FieldLoadHoister {
         return null;
     }
 
-    private List<Loop> loops(Function f) {
+    static List<Loop> loops(Function f) {
         List<BasicBlock> blocks = f.getBlocks();
         int n = blocks.size();
         Map<BasicBlock, Integer> index = new IdentityHashMap<>();

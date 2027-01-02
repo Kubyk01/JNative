@@ -826,6 +826,8 @@ extern const char* __jnative_runtime_java_home(void);
 extern char* __jnative_runtime_path(const char* name);
 extern char* __jnative_runtime_class_path(void);
 extern const unsigned char* __jnative_runtime_file_data(const char* path, uint64_t* size);
+extern const char* __jnative_runtime_use(const char* path);
+extern void __jnative_runtime_use_all(void);
 extern void __jnative_runtime_materialize(const char* path);
 extern void __jnative_runtime_materialize_at(int dir_fd, const char* path);
 
@@ -1476,6 +1478,17 @@ extern void* __jnative_make_bootstrap_props(
         int32_t chm_basecount_off,
         int32_t chm_sizectl_off);
 
+/* ---- Stacks of virtual threads: jnative_runtime/fiber/fiber.c ------ */
+
+int    __jnative_fiber_usable(void);
+void*  __jnative_fiber_take(void);
+void** __jnative_fiber_local(void* fiber);
+int    __jnative_fiber_run(void* fiber, void (*body)(void*), void* argument);
+int    __jnative_fiber_yield(void);
+void   __jnative_fiber_pin(int n);
+void*  __jnative_virtual_woken(void);
+int    __jnative_monitor_held(void* obj);
+
 /* ---- Thread layout (compile-time) --------------------------------- */
 
 extern const int32_t THREAD_OBJECT_SIZE;
@@ -1484,6 +1497,13 @@ extern const int32_t THREAD_TID_OFFSET;
 extern const int32_t THREAD_NAME_OFFSET;
 extern const int32_t THREAD_INTERRUPTLOCK_OFFSET;
 extern const int32_t THREAD_EETOP_OFFSET;
+extern const int32_t THREAD_INTERRUPTED_OFFSET;
+extern const int32_t VTHREAD_STATE_OFFSET;
+extern const int32_t VTHREAD_TIMEOUT_OFFSET;
+extern const int32_t VTHREAD_NOTIFIED_OFFSET;
+extern const int32_t VECTOR_PAYLOAD_OFFSET;
+extern const int32_t CONTINUATION_TARGET_OFFSET;
+extern const int32_t CONTINUATION_DONE_OFFSET;
 extern const int32_t FH_OBJECT_SIZE;
 extern const int32_t FH_GROUP_OFFSET;
 extern const int32_t FH_PRIORITY_OFFSET;
@@ -1555,6 +1575,9 @@ extern void* __jnative_obj_alloc(uint64_t size);
 // References go in with __jnative_rc_store_fresh.
 extern void* __jnative_native_new(size_t size, void* vtable);
 extern void* __jnative_native_array(void* mirror, int32_t length, int32_t elem_size);
+extern void* __jnative_vector_array(void* mirror, int32_t length, int32_t elem_size);
+extern void* __jnative_vector_like(void* vector, void* lanes);
+extern void* __jnative_lanes_new(void* vtable, void* mirror, int32_t length, int32_t elem_size);
 
 static inline void* jnative_alloc_object_at_least(ReflectionClass* cls,
                                                   size_t min_size)

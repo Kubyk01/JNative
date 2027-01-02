@@ -1241,6 +1241,13 @@ public class LlvmGlobalEmitter {
         sb.append("@THREAD_NAME_OFFSET          = constant i32 ").append(threadName).append("\n");
         sb.append("@THREAD_INTERRUPTLOCK_OFFSET = constant i32 ").append(threadInterruptLock).append("\n");
         sb.append("@THREAD_EETOP_OFFSET         = constant i32 ").append(threadEetop).append("\n");
+        sb.append("@THREAD_INTERRUPTED_OFFSET   = constant i32 ").append(safeGlobalFieldOffsetAllowMissing("java/lang/Thread", "interrupted")).append("\n");
+        sb.append("@VTHREAD_STATE_OFFSET        = constant i32 ").append(declaredFieldOffsetOrMissing("java/lang/VirtualThread", "state")).append("\n");
+        sb.append("@VTHREAD_TIMEOUT_OFFSET      = constant i32 ").append(declaredFieldOffsetOrMissing("java/lang/VirtualThread", "timeout")).append("\n");
+        sb.append("@VTHREAD_NOTIFIED_OFFSET     = constant i32 ").append(declaredFieldOffsetOrMissing("java/lang/VirtualThread", "notified")).append("\n");
+        sb.append("@VECTOR_PAYLOAD_OFFSET       = constant i32 ").append(declaredFieldOffsetOrMissing("jdk/internal/vm/vector/VectorSupport$VectorPayload", "payload")).append("\n");
+        sb.append("@CONTINUATION_TARGET_OFFSET  = constant i32 ").append(declaredFieldOffsetOrMissing("jdk/internal/vm/Continuation", "target")).append("\n");
+        sb.append("@CONTINUATION_DONE_OFFSET    = constant i32 ").append(declaredFieldOffsetOrMissing("jdk/internal/vm/Continuation", "done")).append("\n");
         sb.append("@FH_OBJECT_SIZE              = constant i32 ").append(fhSize).append("\n");
         sb.append("@FH_GROUP_OFFSET             = constant i32 ").append(fhGroup).append("\n");
         sb.append("@FH_PRIORITY_OFFSET          = constant i32 ").append(fhPriority).append("\n");
@@ -2571,69 +2578,56 @@ public class LlvmGlobalEmitter {
         return sb.toString();
     }
 
+    /** The instance fields in the order of their offsets, those of the superclass first. */
     private List<FieldNode> collectInstanceFields(ClassNode cls) {
-        List<FieldNode> result = collectDeclaredInstanceFields(cls);
-        RefCountPlan plan = module.getRefCountPlan();
-        if (plan != null && hasArbSlot(plan, cls.getName())) result.add(arbField(cls.getName()));
-        return result;
+        return collectInstanceFields(cls, true);
     }
 
-    private List<FieldNode> collectDeclaredInstanceFields(ClassNode cls) {
+    private List<FieldNode> collectInstanceFields(ClassNode cls, boolean byOffset) {
         List<FieldNode> result = new ArrayList<>();
         if (cls.getSuperName() != null && !cls.getSuperName().equals("java/lang/Object")) {
             ClassNode superNode = resolver.getClassNode(cls.getSuperName());
             if (superNode != null && !superNode.isExternal()) {
-                result.addAll(collectDeclaredInstanceFields(superNode));
+                result.addAll(collectInstanceFields(superNode, byOffset));
             } else {
                 result.addAll(phantomFields().getOrDefault(cls.getSuperName(), List.of()));
             }
         }
         List<? extends FieldNode> jnLoop29 = cls.getFields();
+        // Native code knows the order of some classes of the JDK, and only of those.
+        boolean packed = byOffset && !LlvmUtil.isSystemClassName(cls.getName());
+        List<FieldNode> own = packed ? new ArrayList<>() : result;
         for (FieldNode f : jnLoop29) {
-            if ((f.getAccess() & Opcodes.ACC_STATIC) == 0) {
-                result.add(f);
+            if ((f.getAccess() & Opcodes.ACC_STATIC) == 0 && !f.isUnboxed()) {
+                own.add(f);
             }
         }
+        if (packed) pack(own, result);
         return result;
     }
 
-    private final Map<String, FieldNode> arbFields = new ConcurrentHashMap<>();
-
-    private final Map<String, Boolean> arbSlots = new ConcurrentHashMap<>();
-
-    private boolean hasArbSlot(RefCountPlan plan, String cls) {
-        if (!plan.declaresCount(cls) || !plan.isCounted(cls)) return false;
-        return arbSlots.computeIfAbsent(cls, c -> {
-            if (plan.getCyclicClasses().contains(c)) return true;
-            for (String sub : resolver.getSubclasses(c)) {
-                if (plan.getCyclicClasses().contains(sub)) return true;
+    /** Appends the fields so that the largest one which needs no gap comes next. */
+    private static void pack(List<FieldNode> fields, List<FieldNode> to) {
+        int offset = OBJECT_HEADER_SIZE;
+        for (FieldNode f : to) offset = endOf(f, offset);
+        while (!fields.isEmpty()) {
+            int best = 0;
+            for (int i = 1; i < fields.size(); i++) {
+                int gap = gapBefore(fields.get(i), offset) - gapBefore(fields.get(best), offset);
+                if (gap < 0 || gap == 0 && fieldSize(fields.get(i).getType()) > fieldSize(fields.get(best).getType())) best = i;
             }
-            return false;
-        });
-    }
-
-    private String arbSlotOwner(RefCountPlan plan, String cls) {
-        Set<String> seen = new HashSet<>();
-        for (String c = cls; c != null && !c.equals("java/lang/Object") && seen.add(c); ) {
-            if (plan.declaresCount(c)) return hasArbSlot(plan, c) ? c : null;
-            ClassNode node = resolver.getClassNode(c);
-            c = node == null ? null : node.getSuperName();
+            FieldNode next = fields.remove(best);
+            offset = endOf(next, offset);
+            to.add(next);
         }
-        return null;
     }
 
-    private FieldNode arbField(String owner) {
-        return arbFields.computeIfAbsent(owner, o -> {
-            FieldNode f = FieldNode.builder()
-                .name(RefCountPlan.ARB_FIELD)
-                .descriptor("I")
-                .type(Type.INT)
-                .access(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC)
-                .owner(o)
-                .build();
-            phantomNodes.add(f);
-            return f;
-        });
+    private static int gapBefore(FieldNode f, int offset) {
+        return -offset & fieldAlignment(f.getType()) - 1;
+    }
+
+    private static int endOf(FieldNode f, int offset) {
+        return offset + gapBefore(f, offset) + fieldSize(f.getType());
     }
 
     private String generateRefCountTables() {
@@ -2655,7 +2649,9 @@ public class LlvmGlobalEmitter {
                 int dot = key.lastIndexOf('.');
                 ClassNode owner = resolver.getClassNode(key.substring(0, dot));
                 if (owner == null || owner.isExternal()) continue;
-                offsets.add(getFieldOffset(key.substring(0, dot), key.substring(dot + 1)));
+                String name = key.substring(dot + 1);
+                if (owner.getFields().stream().anyMatch(f -> f.isUnboxed() && f.getName().equals(name))) continue;
+                offsets.add(getFieldOffset(key.substring(0, dot), name));
             }
             if (offsets.isEmpty()) continue;
             StringBuilder arr = new StringBuilder();
@@ -2674,12 +2670,6 @@ public class LlvmGlobalEmitter {
             if (node == null || node.isExternal() || !plan.isCounted(cls)) continue;
             String sym = "__jnative_arb_" + RefCountPlan.symbolName(cls);
             lines.computeIfAbsent(sym, k -> new ArrayList<>()).add("@" + sym + " = constant i32 1");
-            String slotOwner = arbSlotOwner(plan, cls);
-            if (slotOwner != null) {
-                String slot = "__jnative_arbslot_" + RefCountPlan.symbolName(cls);
-                lines.computeIfAbsent(slot, k -> new ArrayList<>())
-                    .add("@" + slot + " = constant i32 " + getFieldOffset(slotOwner, RefCountPlan.ARB_FIELD));
-            }
         }
         for (String desc : plan.getTrackedArrays()) {
             String sym = "__jnative_arbarray_" + RefCountPlan.symbolName(desc);
@@ -2696,7 +2686,7 @@ public class LlvmGlobalEmitter {
                     if (cn == null) break;
                     if (cn.getFields() != null) {
                         for (FieldNode f : cn.getFields()) {
-                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0 || f.isUnboxed()) continue;
                             if (plan.getWeakFields().contains(c + "." + f.getName())) offsets.add(getFieldOffset(c, f.getName()));
                         }
                     }
@@ -2722,7 +2712,7 @@ public class LlvmGlobalEmitter {
                     if (cn == null) break;
                     if (cn.getFields() != null) {
                         for (FieldNode f : cn.getFields()) {
-                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
+                            if ((f.getAccess() & Opcodes.ACC_STATIC) != 0 || f.isUnboxed()) continue;
                             String key = c + "." + f.getName();
                             if (plan.getAcyclicFields().contains(key) && counted.contains(key)) {
                                 offsets.add(getFieldOffset(c, f.getName()));
@@ -2831,13 +2821,13 @@ public class LlvmGlobalEmitter {
             if (t == null || t.isUnknown()) return true;
             if (t.isArray()) {
                 String desc = RefCountPlan.arrayDescriptorOf(t);
-                if (desc != null && plan.getTrackedArrays().contains(desc)) return true;
+                if (desc != null && plan.isTrackedArray(desc)) return true;
                 continue;
             }
             if (!t.isReference()) continue;
             String name = t.getClassName();
             if (name == null || plan.getTrackedSupertypes().contains(name) || plan.getCyclicClasses().contains(name)
-                    || plan.getTrackedArrays().contains(name)) return true;
+                    || plan.isTrackedArray(name)) return true;
         }
         return false;
     }
@@ -3048,6 +3038,7 @@ public class LlvmGlobalEmitter {
         // which is not what the C side allocates.
         // ------------------------------------------------------------------
         sb.append("@gv_jnative_in_shutdown = external dso_local global i32, align 4\n");
+        sb.append("@").append(WideLoops.FLAG).append(" = external dso_local global i32, align 4\n");
 
         for (String fullName : allFields) {
             // --------------------------------------------------------------
@@ -4316,7 +4307,7 @@ public class LlvmGlobalEmitter {
                 info = reflectInfo.getClassInfoMap().get(className);
                 if (classNode != null && !classNode.isExternal() && !isArrayPseudoClass) {
                     Map<String, FieldNode> mostDerivedByName = new LinkedHashMap<>();
-                    List<? extends FieldNode> jnLoop70 = collectInstanceFields(classNode);
+                    List<? extends FieldNode> jnLoop70 = collectInstanceFields(classNode, false);
                     for (FieldNode f : jnLoop70) {
                         if ((f.getAccess() & Opcodes.ACC_STATIC) != 0) continue;
                         if (phantomNodes.contains(f)) continue;
@@ -4627,6 +4618,8 @@ public class LlvmGlobalEmitter {
                 String desc = field.getDescriptor();
                 int modifiers = 0;
                 FieldNode fn = resolver.getField(className, fieldName);
+                // Nothing in this program looks for it.
+                if (fn != null && fn.isUnboxed()) continue;
                 if (fn != null) {
                     modifiers = fn.getAccess();
                     // The resolver's FieldNode is authoritative for the

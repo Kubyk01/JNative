@@ -1472,6 +1472,7 @@ extern const char* const __jnative_bundled_jni_libraries[];
 
 void __jnative_jni_preload_bundled(void) {
     if (__jnative_bundled_jni_libraries[0] == NULL) return;
+    __jnative_runtime_use_all();
     for (size_t i = 0; __jnative_bundled_jni_libraries[i] != NULL; i++) {
         const char* name = __jnative_bundled_jni_libraries[i];
         char* path = __jnative_runtime_path(name);

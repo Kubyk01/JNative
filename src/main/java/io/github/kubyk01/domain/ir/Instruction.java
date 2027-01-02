@@ -51,6 +51,8 @@ public class Instruction {
     private boolean rcFresh;
     @Setter
     private int rcHold = -1;
+    @Setter
+    private RangeGuard rangeGuard;
 
     public Instruction(Opcode opcode) {
         this.opcode = opcode;

@@ -39,6 +39,40 @@ struct JnCcGraph {
     int       full;
 };
 
+/* A table that grows by doubling; new entries are zero. A large one gets memory of its own in large pages: the heap of
+ * the C library takes a page fault for every 4 KB of it and keeps the smaller copies. */
+#define JN_TABLE_LARGE ((size_t)2 << 20)
+
+static void jn_table_free(void* table, size_t size) {
+#if defined(__linux__)
+    if (size >= JN_TABLE_LARGE) {
+        munmap(table, size);
+        return;
+    }
+#endif
+    (void)size;
+    free(table);
+}
+
+static void* jn_table_grow(void* table, size_t had, size_t want) {
+#if defined(__linux__)
+    if (want >= JN_TABLE_LARGE) {
+        char* raw = (char*)mmap(NULL, want + JN_TABLE_LARGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == (char*)MAP_FAILED) return NULL;
+        char* grown = (char*)(((uintptr_t)raw + JN_TABLE_LARGE - 1) & ~(uintptr_t)(JN_TABLE_LARGE - 1));
+        if (grown > raw) munmap(raw, (size_t)(grown - raw));
+        if (grown < raw + JN_TABLE_LARGE) munmap(grown + want, (size_t)(raw + JN_TABLE_LARGE - grown));
+        jn_huge_heap((uintptr_t)grown, want);
+        if (had != 0) memcpy(grown, table, had);
+        jn_table_free(table, had);
+        return grown;
+    }
+#endif
+    char* grown = (char*)realloc(table, want);
+    if (grown != NULL) memset(grown + had, 0, want - had);
+    return grown;
+}
+
 static jn_mutex_t        jn_cc_lock = JN_MUTEX_INITIALIZER;
 static JnCcList          jn_cc_young;
 static JnCcList          jn_cc_next;
@@ -133,12 +167,20 @@ static uint32_t jn_cc_add(JnCcGraph* g, void* p, JnRcRef* r) {
     if (g->n == g->cap) {
         size_t cap = g->cap == 0 ? 4096 : g->cap * 2;
         if (cap > UINT32_MAX / 2) return 0;
-        JnCcNode* nodes = (JnCcNode*)realloc(g->nodes, cap * sizeof(JnCcNode));
+        JnCcNode* nodes = (JnCcNode*)jn_table_grow(g->nodes, g->cap * sizeof(JnCcNode), cap * sizeof(JnCcNode));
         if (nodes == NULL) return 0;
         g->nodes = nodes;
-        JnCcSlot* index = (JnCcSlot*)calloc(cap * 2, sizeof(JnCcSlot));
-        if (index == NULL) return 0;
-        free(g->index);
+        JnCcSlot* index = (JnCcSlot*)jn_table_grow(NULL, 0, cap * 2 * sizeof(JnCcSlot));
+        if (index == NULL) {
+            // The nodes have grown already, and their size follows from g->cap.
+            jn_table_free(nodes, cap * sizeof(JnCcNode));
+            jn_table_free(g->index, g->cap * 2 * sizeof(JnCcSlot));
+            g->nodes = NULL;
+            g->index = NULL;
+            g->cap = g->n = 0;
+            return 0;
+        }
+        jn_table_free(g->index, g->cap * 2 * sizeof(JnCcSlot));
         g->index = index;
         g->mask = cap * 2 - 1;
         g->cap = cap;
@@ -173,7 +215,7 @@ static int jn_cc_visit(JnCcGraph* g, void* v) {
     if (g->edges_n == g->edges_cap) {
         size_t cap = g->edges_cap == 0 ? 8192 : g->edges_cap * 2;
         if (cap > UINT32_MAX) return 0;
-        uint32_t* grown = (uint32_t*)realloc(g->edges, cap * sizeof(uint32_t));
+        uint32_t* grown = (uint32_t*)jn_table_grow(g->edges, g->edges_cap * sizeof(uint32_t), cap * sizeof(uint32_t));
         if (grown == NULL) return 0;
         g->edges = grown;
         g->edges_cap = cap;

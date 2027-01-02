@@ -14,6 +14,8 @@ public abstract class Type {
     public static final PrimitiveType LONG    = new PrimitiveType("long");
     public static final PrimitiveType FLOAT   = new PrimitiveType("float");
     public static final PrimitiveType DOUBLE  = new PrimitiveType("double");
+    /** The 32 bytes of a vector in a register. Java has no name for it, so it never leaves a method. */
+    public static final PrimitiveType LANES   = new PrimitiveType("lanes");
     public static final NullType NULL         = new NullType();
     public static final BlockType BLOCK       = new BlockType();
     public static final UnknownType UNKNOWN   = new UnknownType();

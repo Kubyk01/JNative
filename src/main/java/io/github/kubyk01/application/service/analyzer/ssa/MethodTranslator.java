@@ -626,7 +626,11 @@ public class MethodTranslator extends MethodVisitor {
                 handlers.putField(owner, name);
                 break;
             case Opcodes.GETSTATIC:
-                handlers.getStatic(owner, name, desc);
+                // desiredAssertionStatus() is always false, see visitMethodInsn.
+                if (name.equals("$assertionsDisabled")) handlers.pushInt(1);
+                // The first thing that String does is to set it, and nothing changes it.
+                else if (owner.equals("java/lang/String") && name.equals("COMPACT_STRINGS")) handlers.pushInt(1);
+                else handlers.getStatic(owner, name, desc);
                 break;
             case Opcodes.PUTSTATIC:
                 handlers.putStatic(owner, name);

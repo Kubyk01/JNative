@@ -1387,7 +1387,7 @@ final class RefCountPlanner {
         if (t.isArray()) {
             if (managesArrays) return true;
             String desc = arrayDescriptor(t);
-            return desc != null && plan.getTrackedArrays().contains(desc);
+            return desc != null && plan.isTrackedArray(desc);
         }
         if (t.isNull() || !t.isReference()) return false;
         String cls = t.getClassName();
@@ -2478,7 +2478,7 @@ final class RefCountPlanner {
                 && owner.getValue() instanceof String name && plan.getCyclicClasses().contains(name);
         }
         String desc = siteArrayDescriptor(inst.getResult().getType());
-        return desc != null && plan.getTrackedArrays().contains(desc);
+        return desc != null && plan.isTrackedArray(desc);
     }
 
     private void markCyclicAllocations(int n, BitSet stored, BitSet returned, BitSet cyclic) {
@@ -2585,7 +2585,7 @@ final class RefCountPlanner {
                         // Array elements can be published by native bulk copies and CAS
                         // without an explicit array store in the points-to graph.
                         String desc = siteArrayDescriptor(array);
-                        if (!mark && desc != null && plan.getTrackedArrays().contains(desc)) {
+                        if (!mark && desc != null && plan.isTrackedArray(desc)) {
                             for (long c = pts.cursor(); pts.has(c); c = pts.next(c)) {
                                 int id = pts.id(c);
                                 if (stored.get(id) || returned.get(id) || dispatched.get(id)
@@ -3032,7 +3032,7 @@ final class RefCountPlanner {
         for (int id = 0; id < n; id++) {
             Type type = AllocationSite.byId(id).getType();
             String desc = siteArrayDescriptor(type);
-            if (desc != null ? arrays.contains(desc) : unknownReferenceArray(type)) counted.set(id);
+            if (desc != null ? plan.isTrackedArray(desc) : unknownReferenceArray(type)) counted.set(id);
         }
         List<Function> functions = new ArrayList<>();
         for (Function f : module.getFunctions()) {
@@ -3043,7 +3043,7 @@ final class RefCountPlanner {
                 for (Instruction inst : block.getInstructions()) {
                     if (inst.getOpcode() != Opcode.NEW_ARRAY || inst.getResult() == null || inst.isStackAllocated()) continue;
                     String desc = siteArrayDescriptor(inst.getResult().getType());
-                    if (desc != null && arrays.contains(desc)) inst.setRcManagedArray(true);
+                    if (desc != null && plan.isTrackedArray(desc)) inst.setRcManagedArray(true);
                 }
             }
             return null;

@@ -80,9 +80,10 @@ static int jn_read_quota(const char* dir, int v2, long long* quota, long long* p
     return *quota > 0 && *period > 0;
 }
 
-static int jn_quota_cpus(int cpus) {
+/* Shows look() every directory of a control group that the process is in, from its own up to the root. */
+static void jn_cgroup_dirs(const char* controller, void (*look)(const char* dir, int v2, void* to), void* to) {
     FILE* f = fopen("/proc/self/cgroup", "r");
-    if (f == NULL) return cpus;
+    if (f == NULL) return;
     char line[4200];
     while (fgets(line, sizeof(line), f) != NULL) {
         char* controllers = strchr(line, ':');
@@ -92,20 +93,16 @@ static int jn_quota_cpus(int cpus) {
         controllers++;
         group[strcspn(group, "\n")] = '\0';
         int v2 = *controllers == '\0';
-        int cpu = v2;
+        int wanted = v2;
         for (char* save = NULL, *c = strtok_r(controllers, ",", &save); c != NULL; c = strtok_r(NULL, ",", &save))
-            if (strcmp(c, "cpu") == 0) cpu = 1;
-        if (!cpu) continue;
-        char dir[4300];
-        const char* root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+            if (strcmp(c, controller) == 0) wanted = 1;
+        if (!wanted) continue;
+        char dir[4300], root[64];
+        snprintf(root, sizeof(root), v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/%s", controller);
         size_t base = strlen(root);
         snprintf(dir, sizeof(dir), "%s%s", root, group);
         for (;;) {
-            long long quota = 0, period = 0;
-            if (jn_read_quota(dir, v2, &quota, &period)) {
-                long long limit = (quota + period - 1) / period;
-                if (limit < cpus) cpus = (int)limit;
-            }
+            look(dir, v2, to);
             char* slash = strrchr(dir, '/');
             if (strlen(dir) <= base || slash == NULL) break;
             *slash = '\0';
@@ -113,7 +110,29 @@ static int jn_quota_cpus(int cpus) {
         }
     }
     fclose(f);
+}
+
+static void jn_look_cpus(const char* dir, int v2, void* to) {
+    long long quota = 0, period = 0;
+    if (!jn_read_quota(dir, v2, &quota, &period)) return;
+    long long limit = (quota + period - 1) / period;
+    if (limit < *(int*)to) *(int*)to = (int)limit;
+}
+
+static int jn_quota_cpus(int cpus) {
+    jn_cgroup_dirs("cpu", jn_look_cpus, &cpus);
     return cpus > 0 ? cpus : 1;
+}
+
+static void jn_look_memory(const char* dir, int v2, void* to) {
+    char path[4400];
+    snprintf(path, sizeof(path), "%s/%s", dir, v2 ? "memory.max" : "memory.limit_in_bytes");
+    FILE* f = fopen(path, "r");
+    if (f == NULL) return;
+    unsigned long long limit;
+    // "max" is no number.
+    if (fscanf(f, "%llu", &limit) == 1 && limit > 0 && limit < *(uint64_t*)to) *(uint64_t*)to = limit;
+    fclose(f);
 }
 #endif
 
@@ -131,6 +150,15 @@ int jn_cpu_count(void) {
     __atomic_store_n(&checked, now, __ATOMIC_RELAXED);
     __atomic_store_n(&cached, n, __ATOMIC_RELEASE);
     return n;
+}
+
+uint64_t jn_memory_size(void) {
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    uint64_t size = pages > 0 && page > 0 ? (uint64_t)pages * (uint64_t)page : 0;
+#if defined(__linux__)
+    if (size != 0) jn_cgroup_dirs("memory", jn_look_memory, &size);
+#endif
+    return size;
 }
 
 /* ==================================================================

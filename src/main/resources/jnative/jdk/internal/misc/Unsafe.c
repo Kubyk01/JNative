@@ -52,6 +52,39 @@ static inline void unsafe_store_ref(void* obj, int64_t offset, void* x) {
 }
 
 /* ---- Plain loads ---- */
+/* In Java these read the parts one by one where the address is not a multiple of the size. */
+int64_t __jnative_override_jdk_internal_misc_Unsafe_getLongUnaligned__Ljava_lang_Object_J_J(void* this_unsafe, void* obj, int64_t offset) {
+    (void)this_unsafe;
+    int64_t x;
+    memcpy(&x, effective_address(obj, offset), sizeof(x));
+    return x;
+}
+int32_t __jnative_override_jdk_internal_misc_Unsafe_getIntUnaligned__Ljava_lang_Object_J_I(void* this_unsafe, void* obj, int64_t offset) {
+    (void)this_unsafe;
+    int32_t x;
+    memcpy(&x, effective_address(obj, offset), sizeof(x));
+    return x;
+}
+int16_t __jnative_override_jdk_internal_misc_Unsafe_getShortUnaligned__Ljava_lang_Object_J_S(void* this_unsafe, void* obj, int64_t offset) {
+    (void)this_unsafe;
+    int16_t x;
+    memcpy(&x, effective_address(obj, offset), sizeof(x));
+    return x;
+}
+uint16_t __jnative_override_jdk_internal_misc_Unsafe_getCharUnaligned__Ljava_lang_Object_J_C(void* this_unsafe, void* obj, int64_t offset) {
+    (void)this_unsafe;
+    uint16_t x;
+    memcpy(&x, effective_address(obj, offset), sizeof(x));
+    return x;
+}
+void __jnative_override_jdk_internal_misc_Unsafe_putLongUnaligned__Ljava_lang_Object_JJ_V(void* this_unsafe, void* obj, int64_t offset, int64_t x) {
+    (void)this_unsafe;
+    memcpy(effective_address(obj, offset), &x, sizeof(x));
+}
+void __jnative_override_jdk_internal_misc_Unsafe_putIntUnaligned__Ljava_lang_Object_JI_V(void* this_unsafe, void* obj, int64_t offset, int32_t x) {
+    (void)this_unsafe;
+    memcpy(effective_address(obj, offset), &x, sizeof(x));
+}
 int32_t __jnative_fn_jdk_internal_misc_Unsafe_getInt__Ljava_lang_Object_J_I(void* this_unsafe, void* obj, int64_t offset) {
     (void)this_unsafe;
     return *(int32_t*)effective_address(obj, offset);
@@ -584,7 +617,7 @@ static jn_mutex_t park_table_lock = JN_MUTEX_INITIALIZER;
 static ParkEntry* park_table[PARK_BUCKETS];
 static JN_TLS ParkEntry* park_self;
 
-extern void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void);
+extern void* __jnative_fn_java_lang_Thread_currentCarrierThread___Ljava_lang_Thread_(void);
 
 static inline size_t park_bucket(void* t) {
     uintptr_t a = (uintptr_t)t;
@@ -613,8 +646,9 @@ static ParkEntry* get_park_entry(void* t) {
     return e;
 }
 
+/* A virtual thread that keeps its carrier parks that one. */
 static inline ParkEntry* park_entry_self(void) {
-    void* t = __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_();
+    void* t = __jnative_fn_java_lang_Thread_currentCarrierThread___Ljava_lang_Thread_();
     ParkEntry* e = park_self;
     if (e != NULL && e->thread == t) return e;
     e = get_park_entry(t);

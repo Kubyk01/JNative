@@ -11,6 +11,9 @@ public class CondBranchTerminator extends Terminator {
     private Value condition;
     private final BasicBlock trueTarget;
     private final BasicBlock falseTarget;
+    /** True if the other target is hardly ever taken. */
+    @Setter
+    private boolean likely;
 
     public CondBranchTerminator(Value condition, BasicBlock trueTarget, BasicBlock falseTarget) {
         this.condition = condition;

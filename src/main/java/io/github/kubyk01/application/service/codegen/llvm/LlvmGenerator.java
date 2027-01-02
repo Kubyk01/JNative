@@ -322,6 +322,7 @@ public class LlvmGenerator implements LlvmGeneratorPort {
                         emitter.setUnwinding(!NativeAbi.jumpsToHandlers(targetPlatform));
                         emitter.setPatchable(HotCode.regions(targetPlatform) ? HotCode.patchable(targetPlatform) : "");
                         emitter.setLoopSection(loopEntries && HotCode.regions(targetPlatform) ? HotCode.loopSection(targetPlatform) : null);
+                        emitter.setWide(targetPlatform.triple().startsWith("x86_64-"));
                         String body = emitter.emitFunction(toEmit.get(i));
                         w.write(body);
                         bytes[i - group.start()] = body.length();
@@ -1196,7 +1197,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             + "|java_lang_Class_isAssignableFrom__Ljava_lang_Class__Z"
             + "|java_lang_Object_getClass___Ljava_lang_Class_"
             + "|java_lang_Object_hashCode___I"
-            + "|java_lang_System_identityHashCode__Ljava_lang_Object__I)");
+            + "|java_lang_System_identityHashCode__Ljava_lang_Object__I"
+            + "|jdk_internal_vm_vector_VectorSupport_[a-zA-Z]+0__.*)");
 
     private static String[] wrapNativeCalls(String body, String externs) {
         Map<String, String[]> sigs = new HashMap<>();
@@ -1428,6 +1430,8 @@ public class LlvmGenerator implements LlvmGeneratorPort {
             w.write(abi.adapt(prelude));
             w.write(abi.adapt(externs));
             w.write(abi.adapt(body));
+            if (body.contains(LaneOperations.TYPE)) w.write(abi.adapt(LaneOperations.DECLARATIONS));
+            if (body.contains("!llvm.loop !")) w.write(LlvmFunctionEmitter.LOOP_METADATA);
             if (targetPlatform.isWindows() && targetPlatform.arch().equals("aarch64") && HotCode.regions(targetPlatform)) w.write(COMPILE_UNIT);
         }
     }

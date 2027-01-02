@@ -12,7 +12,11 @@
 
 static jn_once_t runtime_once = JN_ONCE_INIT;
 static char* runtime_home;
-static uint64_t runtime_files_written;
+/* The files are written when somebody asks for them: most programs need none. */
+static unsigned char* runtime_written;
+static uint64_t runtime_unwritten;
+static int runtime_directories;
+static jn_mutex_t runtime_files_lock = JN_MUTEX_INITIALIZER;
 
 #define RUNTIME_DEFERRED "lib/modules"
 static int runtime_deferred_pending;
@@ -20,7 +24,6 @@ static uint64_t runtime_deferred_index;
 #if !defined(_WIN32)
 static dev_t runtime_deferred_dev;
 static ino_t runtime_deferred_ino;
-static jn_mutex_t runtime_deferred_lock = JN_MUTEX_INITIALIZER;
 #endif
 
 #if defined(_WIN32)
@@ -217,13 +220,17 @@ static char* runtime_file_path(const char* name) {
 
 static void cleanup_runtime_directory(void) {
     if (runtime_home == NULL) return;
+    /* Threads that still run get nothing new. */
+    __atomic_store_n(&runtime_unwritten, 0, __ATOMIC_RELEASE);
     size_t base = strlen(runtime_home);
-    for (uint64_t i = runtime_files_written; i > 0; i--) {
+    for (uint64_t i = jnative_runtime_files_count; i > 0; i--) {
+        int written = runtime_written != NULL && runtime_written[i - 1];
+        if (!written && !runtime_directories) continue;
         const char* name = jnative_runtime_files[i - 1].path;
         if (!valid_runtime_path(name)) continue;
         char* path = runtime_file_path(name);
         if (path == NULL) continue;
-        runtime_remove(path, 0);
+        if (written) runtime_remove(path, 0);
         char* slash;
         while ((slash = strrchr(path, '/')) != NULL && (size_t)(slash - path) > base) {
             *slash = '\0';
@@ -235,8 +242,6 @@ static void cleanup_runtime_directory(void) {
     remove_runtime_lock();
 #endif
     runtime_remove(runtime_home, 1);
-    free(runtime_home);
-    runtime_home = NULL;
 }
 
 static JN_NORETURN void runtime_failure(const char* path) {
@@ -273,7 +278,7 @@ static int defer_runtime_file(int fd, uint64_t index, uint64_t size) {
 }
 
 static void materialize_deferred(void) {
-    jn_mutex_lock(&runtime_deferred_lock);
+    jn_mutex_lock(&runtime_files_lock);
     if (__atomic_load_n(&runtime_deferred_pending, __ATOMIC_ACQUIRE)) {
         const JNativeRuntimeFile* file = &jnative_runtime_files[runtime_deferred_index];
         char* path = runtime_file_path(file->path);
@@ -289,11 +294,121 @@ static void materialize_deferred(void) {
         free(path);
         __atomic_store_n(&runtime_deferred_pending, 0, __ATOMIC_RELEASE);
     }
-    jn_mutex_unlock(&runtime_deferred_lock);
+    jn_mutex_unlock(&runtime_files_lock);
 }
 #endif
 
+/* Creates the directories above a file in java.home. */
+static int make_runtime_directories(char* path) {
+    runtime_directories = 1;
+    for (char* p = path + strlen(runtime_home) + 1; *p != '\0'; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        int failed = runtime_mkdir(path);
+        *p = '/';
+        if (failed) return -1;
+    }
+    return 0;
+}
+
+static int write_runtime_file(uint64_t i) {
+    if (runtime_written[i]) return 0;
+    const JNativeRuntimeFile* file = &jnative_runtime_files[i];
+    char* path = runtime_file_path(file->path);
+    if (path == NULL || make_runtime_directories(path) != 0) {
+        free(path);
+        return -1;
+    }
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#if defined(_WIN32)
+    flags |= O_BINARY;
+#endif
+    int fd = jn_open_utf8(path, flags, 0600), failed = fd < 0;
+    if (!failed) {
+#if !defined(_WIN32)
+        if (strcmp(file->path, RUNTIME_DEFERRED) == 0) failed = defer_runtime_file(fd, i, file->size);
+        else
+#endif
+        failed = write_runtime_data(fd, jnative_runtime_data + (size_t)file->offset, file->size);
+        int error = errno;
+        if (close(fd) != 0 && !failed) failed = 1;
+        else if (failed) errno = error;
+        if (failed) {
+            error = errno;
+            runtime_remove(path, 0);
+            errno = error;
+        }
+    }
+    if (failed) {
+        fprintf(stderr, "jnative: cannot write %s: %s\n", path, strerror(errno));
+        free(path);
+        return -1;
+    }
+    free(path);
+    runtime_written[i] = 1;
+    __atomic_sub_fetch(&runtime_unwritten, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* All files below a directory of java.home; its whole content for "". */
+static int write_runtime_files(const char* directory, size_t length) {
+    int found = 0;
+    for (uint64_t i = 0; i < jnative_runtime_files_count; i++) {
+        const char* name = jnative_runtime_files[i].path;
+        if (length != 0 && (strncmp(name, directory, length) != 0 || name[length] != '/')) continue;
+        found = 1;
+        write_runtime_file(i);
+    }
+    return found;
+}
+
+/* Somebody is about to use a path: what it means in java.home gets there first. */
+const char* __jnative_runtime_use(const char* path) {
+    if (path == NULL || __atomic_load_n(&runtime_unwritten, __ATOMIC_ACQUIRE) == 0) return path;
+    /* The last name of java.home is found in no other path, however the caller got there. */
+    const char* own = strrchr(runtime_home, '/') + 1;
+    const char* name = strstr(path, own);
+    if (name == NULL) return path;
+    int error = errno;
+    name += strlen(own);
+    while (*name == '/') name++;
+    jn_mutex_lock(&runtime_files_lock);
+    if (!valid_runtime_path(name)) {
+        write_runtime_files("", 0);
+    } else {
+        uint64_t i = 0;
+        while (i < jnative_runtime_files_count && strcmp(jnative_runtime_files[i].path, name) != 0) i++;
+        if (i < jnative_runtime_files_count) {
+            write_runtime_file(i);
+        } else if (!write_runtime_files(name, strlen(name))) {
+            /* There is no such file, but the caller may want to create it. */
+            const char* end = strrchr(name, '/');
+            for (i = 0; end != NULL && i < jnative_runtime_files_count; i++) {
+                if (strncmp(jnative_runtime_files[i].path, name, (size_t)(end - name) + 1) != 0) continue;
+                char* full = runtime_file_path(name);
+                if (full != NULL) make_runtime_directories(full);
+                free(full);
+                break;
+            }
+        }
+    }
+    jn_mutex_unlock(&runtime_files_lock);
+    errno = error;
+    return path;
+}
+
+/* For code that we do not see: native libraries and other programs. */
+void __jnative_runtime_use_all(void) {
+    if (__atomic_load_n(&runtime_unwritten, __ATOMIC_ACQUIRE) == 0) return;
+    int error = errno;
+    jn_mutex_lock(&runtime_files_lock);
+    write_runtime_files("", 0);
+    jn_mutex_unlock(&runtime_files_lock);
+    errno = error;
+}
+
 void __jnative_runtime_materialize_at(int dir_fd, const char* path) {
+    __jnative_runtime_use(path);
 #if defined(_WIN32)
     (void)dir_fd;
     (void)path;
@@ -325,49 +440,13 @@ static void initialize_runtime_directory(void) {
             errno = EINVAL;
             runtime_failure("file table");
         }
-        runtime_files_written = i + 1;
-        char* path = runtime_file_path(file->path);
-        if (path == NULL) runtime_failure(file->path);
-        for (char* p = path + strlen(runtime_home) + 1; *p != '\0'; p++) {
-            if (*p != '/') continue;
-            *p = '\0';
-            if (runtime_mkdir(path) != 0) runtime_failure(path);
-            *p = '/';
-        }
-        int flags = O_WRONLY | O_CREAT | O_EXCL;
+    }
+    runtime_written = calloc((size_t)jnative_runtime_files_count + 1, 1);
+    if (runtime_written == NULL) runtime_failure("file table");
+    __atomic_store_n(&runtime_unwritten, jnative_runtime_files_count, __ATOMIC_RELEASE);
 #if defined(_WIN32)
-        flags |= O_BINARY;
-#endif
-        int fd = jn_open_utf8(path, flags, 0600);
-        if (fd < 0) runtime_failure(path);
-        int failed;
-#if !defined(_WIN32)
-        if (strcmp(file->path, RUNTIME_DEFERRED) == 0) failed = defer_runtime_file(fd, i, file->size);
-        else
-#endif
-        failed = write_runtime_data(fd, jnative_runtime_data + (size_t)file->offset, file->size);
-        if (failed != 0) {
-            int error = errno;
-            close(fd);
-            errno = error;
-            runtime_failure(path);
-        }
-        if (close(fd) != 0) runtime_failure(path);
-        free(path);
-    }
-#if defined(__linux__)
-    // Drop only whole pages of the read-only, file-backed payload. Later
-    // resource lookups can still fault them in from the executable.
-    long page = sysconf(_SC_PAGESIZE);
-    if (page > 0) {
-        uintptr_t base = (uintptr_t)jnative_runtime_data;
-        size_t skip = ((size_t)page - base % page) % page;
-        if (jnative_runtime_data_size > skip) {
-            size_t bytes = (size_t)jnative_runtime_data_size - skip;
-            bytes -= bytes % page;
-            if (bytes) (void)madvise((void*)(base + skip), bytes, MADV_DONTNEED);
-        }
-    }
+    /* Paths have many forms there. */
+    for (uint64_t i = 0; i < jnative_runtime_files_count; i++) if (write_runtime_file(i) != 0) runtime_failure(jnative_runtime_files[i].path);
 #endif
 }
 

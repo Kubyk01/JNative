@@ -136,7 +136,7 @@ public final class NativeOverrideScanner {
             List<Type> paramTypes = new ArrayList<>();
             {
                 for (int jnIdx1 = 0; jnIdx1 < cTypes.size(); jnIdx1++) { String cType = ((List<? extends String>) cTypes).get(jnIdx1);
-                paramTypes.add(cParamType(cType));
+                paramTypes.add(cParamType(withoutName(cType)));
             } }
 
             out.add(new NativeOverride(className, methodName, descriptor,
@@ -217,6 +217,10 @@ public final class NativeOverrideScanner {
         return out;
     }
 
+    private static String withoutName(String parameter) {
+        return parameter.replaceFirst("(?<=[\\s*])\\w+$", "").trim();
+    }
+
     private static Type cReturnType(String c) {
         if (c.contains("void") && !c.contains("*")) return Type.VOID;
         return cParamType(c);
@@ -227,8 +231,8 @@ public final class NativeOverrideScanner {
         if (t.endsWith("*") || t.contains("*")) return Type.reference("java/lang/Object");
         return switch (t) {
             case "void" -> Type.VOID;
-            case "jboolean", "boolean", "bool", "int", "int32_t", "jint" -> Type.INT;
-            case "jlong", "long", "int64_t" -> Type.LONG;
+            case "jboolean", "boolean", "bool", "int", "int32_t", "uint32_t", "jint" -> Type.INT;
+            case "jlong", "long", "int64_t", "uint64_t" -> Type.LONG;
             case "jshort", "short", "int16_t" -> Type.SHORT;
             case "jchar", "char", "uint16_t" -> Type.CHAR;
             case "jbyte", "byte", "int8_t", "uint8_t" -> Type.BYTE;

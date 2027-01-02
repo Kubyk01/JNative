@@ -109,6 +109,7 @@ static _Alignas(8) int64_t jnative_next_tid = 1;
  */
 typedef struct ThreadState {
     void* java_thread;
+    void* current;             /* what currentThread() says: on a carrier the virtual thread for a moment */
     void* carrier_thread;
     jn_thread_t pthread;
     jn_mutex_t mutex;
@@ -126,6 +127,8 @@ typedef struct ThreadState {
     void* runnable;
     void* target;
     void* scoped_value_cache;
+    jn_cond_t*  waits_at;      /* in Object.wait; under the mutex here */
+    jn_mutex_t* waits_with;
     struct ThreadState* next;
 } ThreadState;
 
@@ -341,7 +344,7 @@ static ThreadState* get_or_create_thread_state(void* java_thread) {
         return NULL;
     }
     __jnative_rc_inc(java_thread);
-    s->java_thread = java_thread;
+    s->java_thread = s->current = java_thread;
     s->priority = 5;
     /* Guard: if the runtime has not received its layout yet, do not
      * fabricate a tid. The Java caller would read garbage from a
@@ -393,7 +396,7 @@ static ThreadState* ensure_main_thread(void) {
     s->java_thread = create_thread_object();
     __jnative_rc_inc(s->java_thread);
     __jnative_rc_inc(s->java_thread);
-    s->carrier_thread = s->java_thread;
+    s->carrier_thread = s->current = s->java_thread;
     s->pthread = pthread_self();
     s->running = 1;
     s->started = 1;
@@ -534,19 +537,78 @@ static __attribute__((noinline)) void* first_current_thread(void) {
 
 void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void) {
     ThreadState* s = tls_state;
-    if (__builtin_expect(s != NULL, 1)) return s->java_thread;
+    if (__builtin_expect(s != NULL, 1)) return s->current;
     return first_current_thread();
 }
 
-void __jnative_fn_java_lang_Thread_setCurrentThread__Ljava_lang_Thread__V(void* t) {
-    ThreadState* s = get_or_create_thread_state(t);
-    if (s) {
-        tls_state = s;
-        if (!s->carrier_thread) {
-            __jnative_rc_inc(t);
-            s->carrier_thread = t;
-        }
+void __jnative_fn_java_lang_Thread_setCurrentThread__Ljava_lang_Thread__V(void* carrier, void* t) {
+    (void)carrier;
+    ThreadState* s = tls_state ? tls_state : ensure_main_thread();
+    if (s) s->current = t;
+}
+
+/* A virtual thread has a state as long as it has a stack. Its carrier fills it in before it runs there. */
+void __jnative_virtual_mount(void** local, void* thread) {
+    ThreadState* s = *local;
+    ThreadState* carrier = tls_state;
+    if (s == NULL) {
+        s = calloc(1, sizeof(ThreadState));
+        if (s == NULL) __jnative_throw_out_of_memory_error_ctx("virtual thread");
+        jn_mutex_init(&s->mutex, NULL);
+        jn_cond_init(&s->cond, NULL);
+        s->started = s->running = s->is_daemon = 1;
+        s->priority = JNATIVE_THREAD_NORM_PRIORITY;
+        *local = s;
     }
+    if (THREAD_TID_OFFSET >= 0) s->tid = *(int64_t*)((char*)thread + THREAD_TID_OFFSET);
+    s->java_thread = s->current = thread;
+    s->carrier_thread = carrier->java_thread;
+    s->scoped_value_cache = carrier->scoped_value_cache;
+    carrier->scoped_value_cache = NULL;
+}
+
+void __jnative_virtual_unmount(void* local) {
+    ThreadState* s = local;
+    tls_state->scoped_value_cache = s->scoped_value_cache;
+    s->scoped_value_cache = NULL;
+}
+
+/* On the stack of the virtual thread. */
+void __jnative_virtual_enter(void* local) {
+    tls_state = local;
+}
+
+/* NULL as well while a virtual thread acts as its carrier. */
+void* __jnative_virtual_current(void) {
+    ThreadState* s = tls_state;
+    return s != NULL && s->current == s->java_thread && s->carrier_thread != NULL && s->carrier_thread != s->java_thread ? s->java_thread : NULL;
+}
+
+static uint8_t* interrupted_flag(void* java_thread) {
+    return java_thread != NULL && THREAD_INTERRUPTED_OFFSET >= 0 ? (uint8_t*)java_thread + THREAD_INTERRUPTED_OFFSET : NULL;
+}
+
+/* The VM clears the flag when it throws; a virtual thread does it itself (Object.wait). */
+int __jnative_thread_interrupted(int clear) {
+    ThreadState* s = tls_state;
+    uint8_t* flag = s != NULL ? interrupted_flag(s->current) : NULL;
+    if (flag == NULL || !__atomic_load_n(flag, __ATOMIC_SEQ_CST)) return 0;
+    if (clear && s->current == s->java_thread && (s->carrier_thread == NULL || s->carrier_thread == s->java_thread)) {
+        __atomic_store_n(flag, 0, __ATOMIC_SEQ_CST);
+        s->interrupted = 0;
+    }
+    return 1;
+}
+
+/* An interrupt of a virtual thread that keeps its carrier goes to the carrier. */
+void __jnative_thread_waits_at(jn_cond_t* cond, jn_mutex_t* mutex) {
+    ThreadState* s = tls_state;
+    if (s != NULL && s->carrier_thread != NULL && s->carrier_thread != s->java_thread) s = find_thread_state(s->carrier_thread);
+    if (s == NULL) return;
+    jn_mutex_lock(&s->mutex);
+    s->waits_at = cond;
+    s->waits_with = mutex;
+    jn_mutex_unlock(&s->mutex);
 }
 
 void* __jnative_fn_java_lang_Thread_currentCarrierThread___Ljava_lang_Thread_(void) {
@@ -596,6 +658,8 @@ void __jnative_fn_java_lang_Thread_sleep0__J_V(int64_t nanos) {
 __attribute__((noreturn))
 static void throw_sleep_interrupted(ThreadState* s) {
     s->interrupted = 0;
+    uint8_t* flag = interrupted_flag(s->java_thread);
+    if (flag != NULL) __atomic_store_n(flag, 0, __ATOMIC_SEQ_CST);
     jn_mutex_unlock(&s->mutex);
     void* exc = __jnative_construct_exception(
         "vtable_java_lang_InterruptedException", "sleep interrupted");
@@ -722,6 +786,17 @@ void __jnative_fn_java_lang_Thread_interrupt0___V(void* this_thread) {
     jn_mutex_lock(&s->mutex);
     s->interrupted = 1;
     jn_cond_broadcast(&s->cond);
+    /* The waiter takes the two locks the other way round. */
+    while (s->waits_at != NULL) {
+        if (pthread_mutex_trylock(s->waits_with) == 0) {
+            jn_cond_signal(s->waits_at);
+            jn_mutex_unlock(s->waits_with);
+            break;
+        }
+        jn_mutex_unlock(&s->mutex);
+        jn_yield();
+        jn_mutex_lock(&s->mutex);
+    }
     jn_mutex_unlock(&s->mutex);
     if (__jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V)
         __jnative_fn_jdk_internal_misc_Unsafe_unpark__Ljava_lang_Object__V(NULL, this_thread);
@@ -919,8 +994,7 @@ void __jnative_fn_java_lang_Thread_join__J_V(void* this_thread, int64_t millis) 
  */
 
 int __jnative_fn_java_lang_Thread_holdsLock__Ljava_lang_Object__Z(void* obj) {
-    (void)obj;
-    return 0;
+    return __jnative_monitor_held(obj);
 }
 
 void __jnative_fn_java_lang_Thread_onSpinWait___V(void) {
@@ -951,15 +1025,12 @@ void __jnative_fn_java_lang_Thread_exit__V(void* this_thread) {
  * =========================================================================
  */
 
-void* __jnative_fn_java_lang_Thread_scopedValueCache____Ljava_lang_Object_(void* this_thread) {
-    if (!this_thread) return NULL;
-    ThreadState* s = find_thread_state(this_thread);
-    return s ? s->scoped_value_cache : NULL;
+void* __jnative_fn_java_lang_Thread_scopedValueCache____Ljava_lang_Object_(void) {
+    return tls_state ? tls_state->scoped_value_cache : NULL;
 }
 
-void __jnative_fn_java_lang_Thread_setScopedValueCache___Ljava_lang_Object__V(void* this_thread, void* cache) {
-    if (!this_thread) return;
-    ThreadState* s = find_thread_state(this_thread);
+void __jnative_fn_java_lang_Thread_setScopedValueCache___Ljava_lang_Object__V(void* cache) {
+    ThreadState* s = tls_state;
     if (s) {
         __jnative_rc_inc(cache);
         __jnative_rc_dec(__atomic_exchange_n(&s->scoped_value_cache, cache, __ATOMIC_ACQ_REL));

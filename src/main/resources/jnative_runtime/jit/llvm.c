@@ -2424,6 +2424,9 @@ int jn_llvm_start(const JnLlvmHost *callbacks, size_t limit, char *problem, size
                            /* Only what ran less than once in a while goes away from the rest: a jump there and back costs more than it saves. */
                            "-enable-split-machine-functions", "-mfs-psi-cutoff=0", "-mfs-count-threshold=50",
 #endif
+#ifdef __x86_64__
+                           "-regalloc-csr-first-time-cost=32768",    /* as in Compiler.STACK_BEFORE_REGISTERS */
+#endif
     };
     LLVMInstallFatalErrorHandler(failed);
     LLVMParseCommandLineOptions(sizeof flags / sizeof *flags, flags, NULL);

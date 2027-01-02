@@ -75,16 +75,6 @@ static void ptr_map_insert(PtrToClassMap* m, const void* key,
 }
 
 /*
- * Resolves the vtable of the class described by cls. Delegates to the
- * runtime's canonical __jnative_own_class_vtable(), which relies on the
- * generator-side invariant that __type_info_X[0] is X's own vtable.
- */
-static void *get_class_vtable(struct ReflectionClass *cls) {
-    if (cls == NULL || cls->cname == NULL) return NULL;
-    return __jnative_own_class_vtable(cls->cname);
-}
-
-/*
  * The table is sized to the next power of two not less than twice the number of
  * classes, so the expected probe length is below 2. If its allocation fails,
  * capacity stays 0 and lookups walk the registry.
@@ -104,7 +94,7 @@ static void build_vtable_map(void) {
 
     for (size_t i = 0; i < class_count; i++) {
         struct ReflectionClass* cls = reflect_all_classes[i];
-        void* vtable = get_class_vtable(cls);
+        void* vtable = cls->vtable;
         if (vtable != NULL) ptr_map_insert(&vtable_to_class_map, vtable, cls);
     }
 }
@@ -124,7 +114,7 @@ void* __jnative_class_of_vtable(void *vtable) {
     struct ReflectionClass **pp = reflect_all_classes;
     while (pp != NULL && *pp != NULL) {
         struct ReflectionClass *cls = *pp++;
-        void *cls_vtable = get_class_vtable(cls);
+        void *cls_vtable = cls->vtable;
         if (cls_vtable == vtable) return cls;
     }
     return NULL;

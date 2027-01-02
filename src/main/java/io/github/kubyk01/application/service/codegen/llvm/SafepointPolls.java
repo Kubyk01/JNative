@@ -1,6 +1,7 @@
 package io.github.kubyk01.application.service.codegen.llvm;
 
 import io.github.kubyk01.application.service.analyzer.dependencyresolver.DependencyResolver;
+import io.github.kubyk01.application.service.optimizer.VectorLanes;
 import io.github.kubyk01.domain.ir.BasicBlock;
 import io.github.kubyk01.domain.ir.CondBranchTerminator;
 import io.github.kubyk01.domain.ir.Constant;
@@ -177,7 +178,7 @@ final class SafepointPolls {
                 } else if (!LlvmUtil.isLazyClinitWrapper(callee)) {
                     // An initializer runs once, so a cycle through one ends.
                     Function g = target(callee);
-                    if (g == null) opaque |= !QUIET_RUNTIME.contains(callee);
+                    if (g == null) opaque |= !QUIET_RUNTIME.contains(callee) && !callee.startsWith(VectorLanes.PREFIX);
                     else if (g.getEntryBlock() != null) direct.add(index.get(g.getName()));
                 }
             }

@@ -51,6 +51,11 @@
 
 #include "jnative_runtime.h"
 
+/* A path that Java keeps in memory of its own. */
+static inline const char* path_at(int64_t address) {
+    return __jnative_runtime_use((const char*)(intptr_t)address);
+}
+
 /* -------------------------------------------------------------------------
  *  Linux open(2) / access(2) / at(2) constants. These mirror the
  *  compiled bytecode's view of the POSIX ABI; the compiled bytecode
@@ -275,7 +280,7 @@ HANDLE jn_win_fd_to_handle(int fd) {
  * ------------------------------------------------------------------------- */
 static int win_path_from_addr(int64_t pathAddress, wchar_t* out, int cap) {
     if (pathAddress == 0 || cap <= 0) return -1;
-    const char* utf8 = (const char*)(intptr_t)pathAddress;
+    const char* utf8 = path_at(pathAddress);
     int w = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, cap);
     return (w > 0) ? w - 1 : -1;
 }
@@ -1225,9 +1230,9 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_open0__JII_I(
         int64_t pathAddress, int32_t flags, int32_t mode)
 {
     int r;
-    __jnative_runtime_materialize((const char*)(intptr_t)pathAddress);
+    __jnative_runtime_materialize(path_at(pathAddress));
     do {
-        r = open((const char*)(intptr_t)pathAddress, flags, (mode_t)mode);
+        r = open(path_at(pathAddress), flags, (mode_t)mode);
     } while (r < 0 && errno == EINTR);
     if (r < 0) throw_unix_exception_from_errno();
     return r;
@@ -1237,9 +1242,9 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_openat0__IJII_I(
         int32_t dfd, int64_t pathAddress, int32_t flags, int32_t mode)
 {
     int r;
-    __jnative_runtime_materialize_at(dfd, (const char*)(intptr_t)pathAddress);
+    __jnative_runtime_materialize_at(dfd, path_at(pathAddress));
     do {
-        r = openat(dfd, (const char*)(intptr_t)pathAddress, flags, (mode_t)mode);
+        r = openat(dfd, path_at(pathAddress), flags, (mode_t)mode);
     } while (r < 0 && errno == EINTR);
     if (r < 0) throw_unix_exception_from_errno();
     return r;
@@ -1318,57 +1323,57 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fdatasync__I_V(int32_t fd) {
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_access0__JI_V(
         int64_t pathAddress, int32_t amode)
 {
-    if (access((const char*)(intptr_t)pathAddress, amode) < 0)
+    if (access(path_at(pathAddress), amode) < 0)
         throw_unix_exception_from_errno();
 }
 
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_exists0__J_Z(
         int64_t pathAddress)
 {
-    return (access((const char*)(intptr_t)pathAddress, F_OK) == 0) ? 1 : 0;
+    return (access(path_at(pathAddress), F_OK) == 0) ? 1 : 0;
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_mkdir0__JI_V(
         int64_t pathAddress, int32_t mode)
 {
-    if (mkdir((const char*)(intptr_t)pathAddress, (mode_t)mode) < 0)
+    if (mkdir(path_at(pathAddress), (mode_t)mode) < 0)
         throw_unix_exception_from_errno();
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_rmdir0__J_V(
         int64_t pathAddress)
 {
-    if (rmdir((const char*)(intptr_t)pathAddress) < 0)
+    if (rmdir(path_at(pathAddress)) < 0)
         throw_unix_exception_from_errno();
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_unlink0__J_V(
         int64_t pathAddress)
 {
-    if (unlink((const char*)(intptr_t)pathAddress) < 0)
+    if (unlink(path_at(pathAddress)) < 0)
         throw_unix_exception_from_errno();
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_unlinkat0__IJI_V(
         int32_t dfd, int64_t pathAddress, int32_t flags)
 {
-    if (unlinkat(dfd, (const char*)(intptr_t)pathAddress, flags) < 0)
+    if (unlinkat(dfd, path_at(pathAddress), flags) < 0)
         throw_unix_exception_from_errno();
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_rename0__JJ_V(
         int64_t fromAddress, int64_t toAddress)
 {
-    if (rename((const char*)(intptr_t)fromAddress,
-               (const char*)(intptr_t)toAddress) < 0)
+    if (rename(path_at(fromAddress),
+               path_at(toAddress)) < 0)
         throw_unix_exception_from_errno();
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_renameat0__IJIJ_V(
         int32_t olddfd, int64_t oldAddress, int32_t newdfd, int64_t newAddress)
 {
-    if (renameat(olddfd, (const char*)(intptr_t)oldAddress,
-                 newdfd, (const char*)(intptr_t)newAddress) < 0)
+    if (renameat(olddfd, path_at(oldAddress),
+                 newdfd, path_at(newAddress)) < 0)
         throw_unix_exception_from_errno();
 }
 
@@ -1410,7 +1415,7 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_stat0__JLsun_nio_fs_UnixFil
         int64_t pathAddress, void* attrs)
 {
     struct stat st;
-    if (stat((const char*)(intptr_t)pathAddress, &st) == 0) {
+    if (stat(path_at(pathAddress), &st) == 0) {
         fill_unix_file_attrs_from_posix_stat(attrs, &st);
         return 0;
     }
@@ -1421,7 +1426,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lstat0__JLsun_nio_fs_UnixFileA
         int64_t pathAddress, void* attrs)
 {
     struct stat st;
-    if (lstat((const char*)(intptr_t)pathAddress, &st) < 0)
+    if (lstat(path_at(pathAddress), &st) < 0)
         throw_unix_exception_from_errno();
     fill_unix_file_attrs_from_posix_stat(attrs, &st);
 }
@@ -1438,7 +1443,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fstatat0__IJILsun_nio_fs_UnixF
         int32_t dfd, int64_t pathAddress, int32_t flag, void* attrs)
 {
     struct stat st;
-    if (fstatat(dfd, (const char*)(intptr_t)pathAddress, &st, flag) < 0)
+    if (fstatat(dfd, path_at(pathAddress), &st, flag) < 0)
         throw_unix_exception_from_errno();
     fill_unix_file_attrs_from_posix_stat(attrs, &st);
 }
@@ -1446,7 +1451,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fstatat0__IJILsun_nio_fs_UnixF
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_chmod0__JI_V(
         int64_t pathAddress, int32_t mode)
 {
-    if (chmod((const char*)(intptr_t)pathAddress, (mode_t)mode) < 0)
+    if (chmod(path_at(pathAddress), (mode_t)mode) < 0)
         throw_unix_exception_from_errno();
 }
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fchmod0__II_V(
@@ -1457,13 +1462,13 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fchmod0__II_V(
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_chown0__JII_V(
         int64_t pathAddress, int32_t uid, int32_t gid)
 {
-    if (chown((const char*)(intptr_t)pathAddress, (uid_t)uid, (gid_t)gid) < 0)
+    if (chown(path_at(pathAddress), (uid_t)uid, (gid_t)gid) < 0)
         throw_unix_exception_from_errno();
 }
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lchown0__JII_V(
         int64_t pathAddress, int32_t uid, int32_t gid)
 {
-    if (lchown((const char*)(intptr_t)pathAddress, (uid_t)uid, (gid_t)gid) < 0)
+    if (lchown(path_at(pathAddress), (uid_t)uid, (gid_t)gid) < 0)
         throw_unix_exception_from_errno();
 }
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fchown0__III_V(
@@ -1485,11 +1490,11 @@ static void posix_set_times(const char* path, int64_t atime, int64_t mtime,
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_utimes0__JJJ_V(
         int64_t p, int64_t a, int64_t m)
-{ posix_set_times((const char*)(intptr_t)p, a, m, 1); }
+{ posix_set_times(path_at(p), a, m, 1); }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lutimes0__JJJ_V(
         int64_t p, int64_t a, int64_t m)
-{ posix_set_times((const char*)(intptr_t)p, a, m, 0); }
+{ posix_set_times(path_at(p), a, m, 0); }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_futimes0__IJJ_V(
         int32_t fd, int64_t a, int64_t m)
@@ -1512,7 +1517,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_futimens0__IJJ_V(
 int64_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_opendir0__J_J(
         int64_t pathAddress)
 {
-    DIR* d = opendir((const char*)(intptr_t)pathAddress);
+    DIR* d = opendir(path_at(pathAddress));
     if (d == NULL) throw_unix_exception_from_errno();
     return (int64_t)(intptr_t)d;
 }
@@ -1546,7 +1551,7 @@ void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getcwd____B(void) {
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_symlink0__JJ_V(
         int64_t t, int64_t l)
 {
-    if (symlink((const char*)(intptr_t)t, (const char*)(intptr_t)l) < 0)
+    if (symlink(path_at(t), path_at(l)) < 0)
         throw_unix_exception_from_errno();
 }
 
@@ -1554,7 +1559,7 @@ void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_readlink0__J__B(
         int64_t pathAddress)
 {
     char buf[PATH_MAX];
-    ssize_t n = readlink((const char*)(intptr_t)pathAddress, buf, sizeof(buf));
+    ssize_t n = readlink(path_at(pathAddress), buf, sizeof(buf));
     if (n < 0) throw_unix_exception_from_errno();
     return jnative_byte_array(buf, (int32_t)n);
 }
@@ -1563,7 +1568,7 @@ void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_realpath0__J__B(
         int64_t pathAddress)
 {
     char resolved[PATH_MAX];
-    if (realpath((const char*)(intptr_t)pathAddress, resolved) == NULL)
+    if (realpath(path_at(pathAddress), resolved) == NULL)
         throw_unix_exception_from_errno();
     return jnative_byte_array(resolved, (int32_t)strlen(resolved));
 }
@@ -1571,14 +1576,14 @@ void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_realpath0__J__B(
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_link0__JJ_V(
         int64_t e, int64_t n)
 {
-    if (link((const char*)(intptr_t)e, (const char*)(intptr_t)n) < 0)
+    if (link(path_at(e), path_at(n)) < 0)
         throw_unix_exception_from_errno();
 }
 
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fgetxattr0__IJJI_I(
         int32_t fd, int64_t n, int64_t v, int32_t l)
 {
-    ssize_t r = fgetxattr(fd, (const char*)(intptr_t)n,
+    ssize_t r = fgetxattr(fd, path_at(n),
                           (void*)(intptr_t)v, (size_t)l);
     if (r < 0) throw_unix_exception_from_errno();
     return (int32_t)r;
@@ -1586,21 +1591,21 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fgetxattr0__IJJI_I(
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getxattr0__JJJI_I(
         int64_t p, int64_t n, int64_t v, int32_t l)
 {
-    ssize_t r = getxattr((const char*)(intptr_t)p, (const char*)(intptr_t)n,
+    ssize_t r = getxattr(path_at(p), path_at(n),
                          (void*)(intptr_t)v, (size_t)l);
     return (r < 0) ? -errno : (int32_t)r;
 }
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lgetxattr0__JJJI_I(
         int64_t p, int64_t n, int64_t v, int32_t l)
 {
-    ssize_t r = lgetxattr((const char*)(intptr_t)p, (const char*)(intptr_t)n,
+    ssize_t r = lgetxattr(path_at(p), path_at(n),
                           (void*)(intptr_t)v, (size_t)l);
     return (r < 0) ? -errno : (int32_t)r;
 }
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fsetxattr0__IJJI_V(
         int32_t fd, int64_t n, int64_t v, int32_t l)
 {
-    if (fsetxattr(fd, (const char*)(intptr_t)n,
+    if (fsetxattr(fd, path_at(n),
                   (void*)(intptr_t)v, (size_t)l, 0) < 0)
         throw_unix_exception_from_errno();
     return 0;
@@ -1608,7 +1613,7 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fsetxattr0__IJJI_V(
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_setxattr0__JJJI_V(
         int64_t p, int64_t n, int64_t v, int32_t l)
 {
-    if (setxattr((const char*)(intptr_t)p, (const char*)(intptr_t)n,
+    if (setxattr(path_at(p), path_at(n),
                  (void*)(intptr_t)v, (size_t)l, 0) < 0)
         throw_unix_exception_from_errno();
     return 0;
@@ -1616,7 +1621,7 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_setxattr0__JJJI_V(
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lsetxattr0__JJJI_V(
         int64_t p, int64_t n, int64_t v, int32_t l)
 {
-    if (lsetxattr((const char*)(intptr_t)p, (const char*)(intptr_t)n,
+    if (lsetxattr(path_at(p), path_at(n),
                   (void*)(intptr_t)v, (size_t)l, 0) < 0)
         throw_unix_exception_from_errno();
     return 0;
@@ -1624,19 +1629,19 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lsetxattr0__JJJI_V(
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fremovexattr0__IJ_V(
         int32_t fd, int64_t n)
 {
-    if (fremovexattr(fd, (const char*)(intptr_t)n) < 0)
+    if (fremovexattr(fd, path_at(n)) < 0)
         throw_unix_exception_from_errno();
 }
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_removexattr0__JJ_V(
         int64_t p, int64_t n)
 {
-    if (removexattr((const char*)(intptr_t)p, (const char*)(intptr_t)n) < 0)
+    if (removexattr(path_at(p), path_at(n)) < 0)
         throw_unix_exception_from_errno();
 }
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_lremovexattr0__JJ_V(
         int64_t p, int64_t n)
 {
-    if (lremovexattr((const char*)(intptr_t)p, (const char*)(intptr_t)n) < 0)
+    if (lremovexattr(path_at(p), path_at(n)) < 0)
         throw_unix_exception_from_errno();
 }
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_flistxattr__IJI_I(
@@ -1649,14 +1654,14 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_flistxattr__IJI_I(
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_listxattr0__JJI_I(
         int64_t p, int64_t v, int32_t l)
 {
-    ssize_t r = listxattr((const char*)(intptr_t)p,
+    ssize_t r = listxattr(path_at(p),
                           (char*)(intptr_t)v, (size_t)l);
     return (r < 0) ? -errno : (int32_t)r;
 }
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_llistxattr0__JJI_I(
         int64_t p, int64_t v, int32_t l)
 {
-    ssize_t r = llistxattr((const char*)(intptr_t)p,
+    ssize_t r = llistxattr(path_at(p),
                            (char*)(intptr_t)v, (size_t)l);
     return (r < 0) ? -errno : (int32_t)r;
 }
@@ -1715,21 +1720,21 @@ int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getpwnam0__J_I(int64_t name
 {
     struct passwd entry, *found;
     char* memory;
-    int error = find_user((const char*)(intptr_t)name, 0, &entry, &memory, &found);
+    int error = find_user(path_at(name), 0, &entry, &memory, &found);
     return number_or_throw(error, found != NULL ? (int64_t)found->pw_uid : -1, memory);
 }
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrnam0__J_I(int64_t name)
 {
     struct group entry, *found;
     char* memory;
-    int error = find_group((const char*)(intptr_t)name, 0, &entry, &memory, &found);
+    int error = find_group(path_at(name), 0, &entry, &memory, &found);
     return number_or_throw(error, found != NULL ? (int64_t)found->gr_gid : -1, memory);
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_mknod0__JIJ_V(int64_t path, int32_t mode, int64_t device)
 {
     int result;
-    do result = mknod((const char*)(intptr_t)path, (mode_t)mode, (dev_t)device); while (result < 0 && errno == EINTR);
+    do result = mknod(path_at(path), (mode_t)mode, (dev_t)device); while (result < 0 && errno == EINTR);
     if (result < 0) throw_unix_exception_from_errno();
 }
 
@@ -1808,7 +1813,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_statvfs0__JLsun_nio_fs_UnixFil
 {
     if (attrs == NULL) throw_unix_exception(LINUX_EINVAL);
     struct statvfs sv;
-    if (statvfs((const char*)(intptr_t)pathAddress, &sv) < 0)
+    if (statvfs(path_at(pathAddress), &sv) < 0)
         throw_unix_exception_from_errno();
     char* base = (char*)attrs;
     *(int64_t*)(base + UFSAT_BSIZE_OFFSET)  = (int64_t)sv.f_bsize;
@@ -1882,13 +1887,13 @@ void* __jnative_fn_sun_nio_fs_UnixNativeDispatcher_getgrgid__I__B(int32_t gid) {
 int32_t __jnative_fn_sun_nio_fs_UnixNativeDispatcher_access0__JI_I(
         int64_t pathAddress, int32_t amode)
 {
-    return access((const char*)(intptr_t)pathAddress, amode) < 0 ? errno : 0;
+    return access(path_at(pathAddress), amode) < 0 ? errno : 0;
 }
 
 void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_fchmodat0__IJII_V(
         int32_t dfd, int64_t pathAddress, int32_t mode, int32_t flag)
 {
-    if (fchmodat(dfd, (const char*)(intptr_t)pathAddress, (mode_t)mode, flag) < 0)
+    if (fchmodat(dfd, path_at(pathAddress), (mode_t)mode, flag) < 0)
         throw_unix_exception_from_errno();
 }
 
@@ -1906,7 +1911,7 @@ void __jnative_fn_sun_nio_fs_UnixNativeDispatcher_utimensat0__IJJJI_V(
     struct timespec ts[2];
     ts[0].tv_sec = (time_t)(atime / 1000000000LL); ts[0].tv_nsec = (long)(atime % 1000000000LL);
     ts[1].tv_sec = (time_t)(mtime / 1000000000LL); ts[1].tv_nsec = (long)(mtime % 1000000000LL);
-    if (utimensat(dfd, (const char*)(intptr_t)pathAddress, ts, flags) < 0)
+    if (utimensat(dfd, path_at(pathAddress), ts, flags) < 0)
         throw_unix_exception_from_errno();
 }
 

@@ -40,8 +40,8 @@ public final class BoxedFieldUnboxer {
     static final String FLAG_SUFFIX = "$jnf";
     static final String VALUE_SUFFIX = "$jnv";
     private static final String HELPER_PREFIX = "__jnv_unbox_";
-    private static final String REQUIRE_FLAG = "__jnative_require_box_flag";
-    private static final String NONNULL_FLAG = "__jnative_nonnull_flag";
+    static final String REQUIRE_FLAG = "__jnative_require_box_flag";
+    static final String NONNULL_FLAG = "__jnative_nonnull_flag";
 
     private record Box(String cls, String desc, Type prim, String valueOf, String unbox) {}
 
@@ -117,6 +117,7 @@ public final class BoxedFieldUnboxer {
                         }
                     } else if (isCall(op) || op == Opcode.INVOKEDYNAMIC) {
                         String callee = LlvmUtil.extractCalleeName(inst);
+                        if (findsAnyField(f, inst, callee)) return 0;
                         boolean reflective = callee == null || callee.contains("Field") || callee.contains("VarHandle")
                             || callee.contains("Updater") || callee.contains("Offset");
                         if (!reflective) continue;
@@ -301,6 +302,7 @@ public final class BoxedFieldUnboxer {
         String name = key.substring(dot + 1);
         ClassNode node = resolver.getClassNode(owner);
         List<FieldNode> fields = new ArrayList<>(node.getFields());
+        for (FieldNode f : fields) if (f.getName().equals(name)) f.setUnboxed(true);
         fields.add(FieldNode.builder().name(name + FLAG_SUFFIX).descriptor("I").type(Type.INT)
             .access(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC).owner(owner).build());
         fields.add(FieldNode.builder().name(name + VALUE_SUFFIX).descriptor(box.desc()).type(box.prim())
@@ -558,6 +560,17 @@ public final class BoxedFieldUnboxer {
         if (t == Type.DOUBLE) return new Constant(Type.DOUBLE, 0.0);
         if (t == Type.FLOAT) return new Constant(Type.FLOAT, 0.0f);
         return new Constant(Type.INT, 0);
+    }
+
+    /** Code outside the JDK that asks a class for all its fields, or for one whose name is not known here, could use every field. */
+    private static boolean findsAnyField(Function f, Instruction call, String callee) {
+        if (callee == null || !callee.startsWith("java/lang/Class.get") || f.getOwnerClass() == null
+                || LlvmUtil.isSystemClassName(f.getOwnerClass())) return false;
+        String method = callee.substring("java/lang/Class.".length());
+        if (method.startsWith("getDeclaredFields(") || method.startsWith("getFields(")) return true;
+        return (method.startsWith("getDeclaredField(") || method.startsWith("getField("))
+            && call.getOperands().stream().noneMatch(v -> v instanceof Constant k && k.getValue() instanceof String
+                && !k.getValue().equals(callee) && !"java/lang/Class".equals(k.getType().getClassName()));
     }
 
     private static boolean isCall(Opcode op) {

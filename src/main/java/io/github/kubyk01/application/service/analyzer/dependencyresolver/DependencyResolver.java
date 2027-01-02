@@ -140,6 +140,9 @@ public class DependencyResolver {
     private static final String SERVICES_PREFIX = "META-INF/services/";
 
     private final Map<String, Set<String>> serviceProviders = new ConcurrentHashMap<>();
+
+    /** Class that gets the names of all service providers. */
+    public static final String PROVIDER_LOOKUP = ServiceLoaderRewriter.ITERATOR;
     private static final String DISCOVERABLE = "L" + Discoverable.class.getName().replace('.', '/') + ";";
     private final Set<String> discoverableContracts = ConcurrentHashMap.newKeySet();
 
@@ -178,6 +181,8 @@ public class DependencyResolver {
         if (SynchronizedMethodRewriter.needsRewrite(bytes)) bytes = SynchronizedMethodRewriter.rewrite(bytes);
         String className = new ClassReader(bytes).getClassName();
         if (ProxyRewriter.PROXY.equals(className)) return ProxyRewriter.rewrite(bytes);
+        if (VectorSupportRewriter.CLASS.equals(className)) return VectorSupportRewriter.rewrite(bytes);
+        if (VectorSupportRewriter.isVector(className)) return VectorSupportRewriter.rewriteVector(className, bytes);
         if (!ServiceLoaderRewriter.ITERATOR.equals(className)) return bytes;
         return ServiceLoaderRewriter.rewrite(bytes, getServiceProviders());
     }

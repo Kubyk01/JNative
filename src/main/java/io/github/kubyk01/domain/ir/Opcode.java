@@ -22,5 +22,6 @@ public enum Opcode {
     NOP,
     PHI,
     SELECT,          // branchless conditional selection
-    INVOKEDYNAMIC
+    INVOKEDYNAMIC,
+    RANGE_GUARD      // true if no array access of a loop can fail, see RangeGuard
 }

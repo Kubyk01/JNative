@@ -24,10 +24,12 @@ import io.github.kubyk01.application.service.optimizer.ArrayCoAllocator;
 import io.github.kubyk01.application.service.optimizer.BoxedFieldUnboxer;
 import io.github.kubyk01.application.service.optimizer.DefaultStoreEliminator;
 import io.github.kubyk01.application.service.optimizer.FieldLoadHoister;
+import io.github.kubyk01.application.service.optimizer.LoopGuardInserter;
 import io.github.kubyk01.application.service.optimizer.DestructorInserter;
 import io.github.kubyk01.application.service.optimizer.LocalSlotWidthValidator;
 import io.github.kubyk01.application.service.optimizer.Optimizer;
 import io.github.kubyk01.application.service.optimizer.ScalarReplacer;
+import io.github.kubyk01.application.service.optimizer.VectorLanes;
 import io.github.kubyk01.domain.analyzer.AnalyzerResult;
 import io.github.kubyk01.domain.analyzer.ClinitScheduleEntry;
 import io.github.kubyk01.domain.analyzer.aliasanalysis.AliasAnalysisResult;
@@ -372,6 +374,7 @@ public class Orchestrator implements OrchestratorPort {
         module.sortFunctions();
 
         transformSsa(module, effectiveCores, scheduler);
+        VectorLanes.apply(module, resolver);
         BoxedFieldUnboxer.apply(module, resolver, analysis.getReflectInfo());
         DefaultStoreEliminator.apply(module, resolver);
         FieldLoadHoister.apply(module, resolver);
@@ -417,6 +420,7 @@ public class Orchestrator implements OrchestratorPort {
 
         // --- 9. Post-analysis IR passes -----------------------------------
         analysis.registerClassLiterals(module);
+        LoopGuardInserter.apply(module, scheduler);
         OutOfSsaPass.transform(module, scheduler);
         LocalSlotWidthValidator.validate(module, scheduler);
         ScalarReplacer.planFrameAllocations(module, scheduler);

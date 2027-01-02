@@ -4,53 +4,75 @@
 
 #include "jnative_runtime.h"
 
+/* jdk.internal.vm.Continuation as virtual threads use it. HotSpot copies the frames of a continuation into the heap
+ * when it yields; here it has a stack of its own (jnative_runtime/fiber/fiber.c). Thread.eetop, which is free in a
+ * virtual thread, leads to it. */
+
+extern void* __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_(void);
+extern void  __jnative_virtual_mount(void** local, void* thread);
+extern void  __jnative_virtual_unmount(void* local);
+extern void  __jnative_virtual_enter(void* local);
+extern void  __jnative_invoke_runnable(void* runnable);
+
 int32_t __jnative_fn_jdk_internal_vm_ContinuationSupport_isSupported0___Z(void) {
-    return 0;
+    return __jnative_fiber_usable();
 }
 
 void __jnative_fn_jdk_internal_vm_Continuation_registerNatives___V(void) {
 }
 
-int32_t __jnative_fn_jdk_internal_vm_Continuation_doYield___I(int32_t mode) {
-    const char* op;
-    switch (mode) {
-        case 0:  op = "mount"; break;
-        case 1:  op = "yield"; break;
-        case 2:  op = "run";   break;
-        case 3:  op = "done";  break;
-        default: op = "unknown"; break;
+typedef struct {
+    void*  continuation;
+    void** local;
+} Entry;
+
+/* Continuation.enter */
+static void run_continuation(void* argument) {
+    Entry entry = *(Entry*)argument;
+    __jnative_virtual_enter(*entry.local);
+    __jnative_invoke_runnable(JN_FIELD_REF(entry.continuation, CONTINUATION_TARGET_OFFSET));
+    *(uint8_t*)((char*)entry.continuation + CONTINUATION_DONE_OFFSET) = 1;
+}
+
+void __jnative_fn_jdk_internal_vm_Continuation_enterSpecial__Ljdk_internal_vm_Continuation_ZZ_V(void* continuation, int32_t isContinue, int32_t isVirtualThread) {
+    (void)isContinue;
+    if (!isVirtualThread || THREAD_EETOP_OFFSET < 0 || CONTINUATION_TARGET_OFFSET < 0) {
+        __jnative_throw_exception(__jnative_construct_exception("vtable_java_lang_UnsupportedOperationException",
+            "only virtual threads can use continuations"));
+        return;
     }
+    void* thread = __jnative_fn_java_lang_Thread_currentThread___Ljava_lang_Thread_();
+    int64_t* place = (int64_t*)((char*)thread + THREAD_EETOP_OFFSET);
+    void* fiber = (void*)(uintptr_t)*place;
+    int first = fiber == NULL;
+    if (first) {
+        fiber = __jnative_fiber_take();
+        if (fiber == NULL) {
+            __jnative_throw_out_of_memory_error_ctx("unable to create the stack of a virtual thread");
+            return;
+        }
+        *place = (int64_t)(uintptr_t)fiber;
+    }
+    void** local = __jnative_fiber_local(fiber);
+    Entry entry = {continuation, local};
+    __jnative_virtual_mount(local, thread);
+    /* When it is done, somebody else may have the stack. */
+    if (__jnative_fiber_run(fiber, first ? run_continuation : NULL, &entry)) *place = 0;
+}
 
-    char msg[384];
-    snprintf(msg, sizeof(msg),
-        "jdk.internal.vm.Continuation.%s (mode=%d) is not implemented in "
-        "this runtime: JNative has no StackChunk freeze/thaw mechanism. "
-        "Virtual threads and structured-concurrency scopes require it and "
-        "cannot be used on this build.",
-        op, (int)mode);
+int32_t __jnative_fn_jdk_internal_vm_Continuation_doYield___I(void) {
+    return __jnative_fiber_yield();
+}
 
-    void* exc = __jnative_construct_exception(
-        "vtable_java_lang_UnsupportedOperationException", msg);
-
-    __jnative_throw_exception(exc);
-
+int32_t __jnative_fn_jdk_internal_vm_Continuation_isPinned0__Ljdk_internal_vm_ContinuationScope__I(void* scope) {
+    (void)scope;
     return 0;
 }
 
-int32_t Java_jdk_internal_vm_Continuation_doYield(void* jni_env, void* jclass) {
-    (void)jni_env;
-    (void)jclass;
-    return __jnative_fn_jdk_internal_vm_Continuation_doYield___I(0);
-}
 void __jnative_fn_jdk_internal_vm_Continuation_pin___V(void) {
+    __jnative_fiber_pin(1);
 }
 
 void __jnative_fn_jdk_internal_vm_Continuation_unpin___V(void) {
-}
-
-void __jnative_fn_jdk_internal_vm_Continuation_enterSpecial__Ljdk_internal_vm_Continuation_ZZ_V(void* cont, int32_t isContinue, int32_t isVirtualThread) {
-    (void)cont;
-    (void)isContinue;
-    (void)isVirtualThread;
-    __jnative_fn_jdk_internal_vm_Continuation_doYield___I(2);
+    __jnative_fiber_pin(-1);
 }

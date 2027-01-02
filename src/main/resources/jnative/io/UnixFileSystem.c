@@ -316,7 +316,9 @@ static int extract_file_path(void* file_obj, char* out, size_t out_cap) {
     void* path_str = JN_FIELD_REF(file_obj, JN_OFF(File_path));
     if (path_str == NULL) return -1;
     int32_t n = __jnative_read_string_into(path_str, out, (int32_t)out_cap);
-    return (n < 0) ? -1 : 0;
+    if (n < 0) return -1;
+    __jnative_runtime_use(out);
+    return 0;
 }
 
 /* Removes the names "." and ".." from an absolute path. */
@@ -606,7 +608,7 @@ int64_t __jnative_fn_java_io_UnixFileSystem_getNameMax0__Ljava_lang_String__J(vo
     (void)this_fs;
     if (path_str == NULL) __jnative_throw_null_pointer_exception();
     char path[PATH_MAX];
-    long length = __jnative_read_string_into(path_str, path, (int32_t)sizeof(path)) < 0 ? -1 : pathconf(path, _PC_NAME_MAX);
+    long length = __jnative_read_string_into(path_str, path, (int32_t)sizeof(path)) < 0 ? -1 : pathconf(__jnative_runtime_use(path), _PC_NAME_MAX);
     return length != -1 ? length : NAME_MAX;
 }
 

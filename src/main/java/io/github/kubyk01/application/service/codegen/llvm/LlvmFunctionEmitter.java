@@ -5,6 +5,7 @@ import io.github.kubyk01.application.service.analyzer.ssa.GraphUtils;
 import io.github.kubyk01.application.service.analyzer.ssa.TypeResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.PolymorphicResolver;
 import io.github.kubyk01.application.service.codegen.llvm.nativepolymorphicfunctionresolver.VarHandleTargetResolver;
+import io.github.kubyk01.application.service.optimizer.VectorLanes;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.MethodReference;
 import io.github.kubyk01.application.service.codegen.llvm.speculative_optimisation.SpeculativeOptimization;
 import io.github.kubyk01.domain.analyzer.dependencyresolver.ClassNode;
@@ -22,6 +23,7 @@ import io.github.kubyk01.domain.ir.LookupSwitchTerminator;
 import io.github.kubyk01.domain.ir.Module;
 import io.github.kubyk01.domain.ir.Opcode;
 import io.github.kubyk01.domain.ir.Parameter;
+import io.github.kubyk01.domain.ir.RangeGuard;
 import io.github.kubyk01.domain.ir.ResolvedCall;
 import io.github.kubyk01.domain.ir.ReturnTerminator;
 import io.github.kubyk01.domain.ir.TableSwitchTerminator;
@@ -57,6 +59,21 @@ public class LlvmFunctionEmitter {
     private static final String TBAA_LEN_TYPE = "!{!\"jnative array length\", " + TBAA_ROOT + ", i64 0}";
     private static final String TBAA_ELEM_TYPE = "!{!\"jnative array element\", " + TBAA_ROOT + ", i64 0}";
     private static final String TBAA_LEN = ", !tbaa !{" + TBAA_LEN_TYPE + ", " + TBAA_LEN_TYPE + ", i64 0}";
+    /**
+     * A length is never negative, which lets LLVM check an index with one unsigned comparison. It may only join two
+     * branches of Java code when the length is also known to be a defined value.
+     */
+    static final String LOADED_LENGTH = TBAA_LEN + ", !range !{i32 0, i32 -2147483648}, !noundef !{}";
+    private static final int SEPARATE_ACCESS = 10;
+    private static final int SEPARATE_LOOP = 11;
+    private static final int SHORT_LOOP = 12;
+    /** These refer to themselves, so they need a number, and with it a place in each file. */
+    static final String LOOP_METADATA = """
+
+        !10 = distinct !{}
+        !11 = distinct !{!11, !{!"llvm.loop.parallel_accesses", !10}}
+        !12 = distinct !{!12, !{!"llvm.loop.parallel_accesses", !10}, !{!"llvm.loop.unroll.disable"}, !{!"llvm.loop.vectorize.followup_vectorized", !{!"llvm.loop.isvectorized", i32 1}}}
+        """;
     private static final String TBAA_ELEM = ", !tbaa !{" + TBAA_ELEM_TYPE + ", " + TBAA_ELEM_TYPE + ", i64 0}";
 
 
@@ -111,6 +128,8 @@ public class LlvmFunctionEmitter {
     private String patchable = "";
     @lombok.Setter
     private String loopSection;
+    @lombok.Setter
+    private boolean wide;
     private int labelCounter = 0;
     private BasicBlock currentEntryBlock;
     private String currentFunctionName;
@@ -228,7 +247,14 @@ public class LlvmFunctionEmitter {
         sb.append("entry:\n");
 
         Set<Integer> usedLocals = collectUsedLocals(func);
+        Set<Integer> laneLocals = laneLocals(func);
         for (int idx : usedLocals) {
+            if (laneLocals.contains(idx)) {
+                sb.append("  %local_").append(idx).append(" = alloca ").append(LaneOperations.TYPE).append(", align 32\n  store ")
+                        .append(LaneOperations.TYPE).append(' ').append(LaneOperations.ZERO).append(", ").append(LaneOperations.TYPE)
+                        .append("* %local_").append(idx).append('\n');
+                continue;
+            }
             sb.append("  %local_").append(idx).append(" = alloca i64, align 8\n");
             sb.append("  store i64 0, i64* %local_").append(idx).append("\n");
         }
@@ -282,8 +308,22 @@ public class LlvmFunctionEmitter {
         sb.append("}\n\n");
         String text = unwinding && !catchLabelByRangeSet.isEmpty() ? TryInvokes.rewrite(sb.toString()) : sb.toString();
         String finished = SpeculativeOptimization.emit(func, signature.toString(), text);
-        return loopSection != null && finished.equals(text) && func.getOwnerClass() != null
-                && !LlvmUtil.isSystemClassName(func.getOwnerClass()) ? LoopEntries.add(funcName, text, loopSection) : finished;
+        if (!finished.equals(text)) return finished;
+        StringBuilder out = new StringBuilder(), cold = new StringBuilder();
+        String hot = ColdPaths.split(funcName, text, cold);
+        boolean entries = loopSection != null && func.getOwnerClass() != null && !LlvmUtil.isSystemClassName(func.getOwnerClass());
+        (wide ? WideLoops.versions(funcName, hot, out) : Map.of(funcName, hot))
+                .forEach((name, body) -> out.append(entries ? LoopEntries.add(name, body, loopSection) : body));
+        return out.append(cold).toString();
+    }
+
+    /** Name of the method that a part of it was made from. */
+    public static String methodOf(String function) {
+        for (String mark : List.of(LoopEntries.MARK, ColdPaths.MARK, WideLoops.WIDE, WideLoops.PLAIN)) {
+            int at = function.indexOf(mark);
+            if (at > 0) function = function.substring(0, at);
+        }
+        return function;
     }
 
     private static List<Integer> emissionOrder(List<BasicBlock> blocks, int entryIdx) {
@@ -574,6 +614,17 @@ public class LlvmFunctionEmitter {
             if (ibt.getTargetBlock() != null) out.add(ibt.getTargetBlock());
         }
         return out;
+    }
+
+    /** Variables that hold the lanes of a vector need more room than the others. */
+    private static Set<Integer> laneLocals(Function func) {
+        Set<Integer> locals = new HashSet<>();
+        for (BasicBlock block : func.getBlocks()) {
+            for (Instruction inst : block.getInstructions()) {
+                if (inst.getOpcode() == Opcode.LOAD && inst.getResult().getType() == Type.LANES) locals.add(inst.getLocalIndex());
+            }
+        }
+        return locals;
     }
 
     private Set<Integer> collectUsedLocals(Function func) {
@@ -1092,6 +1143,11 @@ public class LlvmFunctionEmitter {
             case LOAD: {
                 int idx = inst.getLocalIndex();
                 Type loadType = inst.getResult().getType();
+                if (loadType == Type.LANES) {
+                    sb.append("  ").append(resultName).append(" = load ").append(LaneOperations.TYPE).append(", ").append(LaneOperations.TYPE)
+                            .append("* %local_").append(idx).append("\n");
+                    break;
+                }
 
                 String llvmType = LlvmTypeMapper.toLlvmType(loadType);
                 String ptr = newAux("ptrcast");
@@ -1107,6 +1163,13 @@ public class LlvmFunctionEmitter {
                 int idx = inst.getLocalIndex();
 
                 Type storedType = stored.getType();
+                if (storedType == Type.LANES) {
+                    String lanes = getLlvmValue(sb, stored);
+                    sb.append("  store ").append(LaneOperations.TYPE).append(' ').append(lanes).append(", ").append(LaneOperations.TYPE)
+                            .append("* %local_").append(idx).append("\n");
+                    if (inst.getResult() != null) valueMapper.setValue(inst.getResult(), lanes);
+                    break;
+                }
                 Type localType = (inst.getResult() != null)
                         ? inst.getResult().getType()
                         : storedType;
@@ -1998,6 +2061,22 @@ public class LlvmFunctionEmitter {
             case CALL: {
                 String calleeName = extractCalleeName(inst);
                 if (calleeName == null) break;
+                if (calleeName.startsWith(VectorLanes.PREFIX)) {
+                    List<Value> given = getCallArguments(inst);
+                    List<String> values = new ArrayList<>(), types = new ArrayList<>();
+                    for (Value v : given) {
+                        values.add(getLlvmValue(sb, v));
+                        types.add(LlvmTypeMapper.toLlvmType(v.getType()));
+                    }
+                    new LaneOperations(sb, this::newAux, pendingSlotDeclarations::add, (slot, dest) -> {
+                        String raw = newAux("ref_raw");
+                        String p32 = refSlotI32(sb, slot);
+                        sb.append("  ").append(raw).append(" = load i32, i32* ").append(p32).append("\n");
+                        return emitDecodeRef(sb, raw, dest);
+                    }, this::constantToLlvmLiteral, globalEmitter.getFieldOffset("jdk/internal/vm/vector/VectorSupport$VectorPayload", "payload"))
+                            .emit(calleeName.substring(VectorLanes.PREFIX.length()), values, types, resultName);
+                    break;
+                }
 
                 String[] foundOwner = new String[1];
                 boolean calleeIsStatic = false;
@@ -2886,10 +2965,14 @@ public class LlvmFunctionEmitter {
                 break;
             }
 
+            case RANGE_GUARD:
+                emitRangeGuard(sb, inst, resultName);
+                break;
+
             case ARRAYLENGTH: {
                 Value arr = inst.getOperands().getFirst();
                 String arrRef = getLlvmValue(sb, arr);
-                emitNullCheck(sb, arr, ranges, "<array>");
+                emitArrayChecks(sb, inst, arr, null, null, ranges);
                 String lenPtr = newAux("lenptr");
                 sb.append("  ").append(lenPtr)
                         .append(" = getelementptr inbounds i8, i8* ").append(arrRef)
@@ -2898,7 +2981,7 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                         .append(" to i32*\n");
                 sb.append("  ").append(resultName).append(" = load i32, i32* ")
-                        .append(lenPtrI32).append(TBAA_LEN).append("\n");
+                        .append(lenPtrI32).append(LOADED_LENGTH).append("\n");
                 break;
             }
 
@@ -2907,12 +2990,10 @@ public class LlvmFunctionEmitter {
                 Value arr = inst.getOperands().get(0);
                 Value idx = inst.getOperands().get(1);
 
-                emitNullCheck(sb, arr, ranges, "<array>");
-
                 String arrPtr = asPointer(sb, arr);
                 String idxRef = getLlvmValue(sb, idx);
                 String idxI32 = castValueToType(sb, idxRef, idx.getType(), Type.INT);
-                emitBoundsCheck(sb, arrPtr, idxI32, ranges);
+                emitArrayChecks(sb, inst, arr, arrPtr, idxI32, ranges);
 
                 Type declaredElemType = inst.getResult().getType();
                 Type elemType = declaredElemType;
@@ -2929,11 +3010,7 @@ public class LlvmFunctionEmitter {
                 }
 
                 int elemSize = getElementSizeOfType(elemType);
-                String offset = newAux("offset");
-                sb.append("  ").append(offset).append(" = mul i32 ")
-                        .append(idxI32).append(", ").append(elemSize).append("\n");
-                String offset64 = newAux("offset64");
-                sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
+                String offset64 = emitElementOffset(sb, idxI32, elemSize);
                 String basePtr = newAux("baseptr");
                 sb.append("  ").append(basePtr).append(" = getelementptr i8, i8* ").append(arrPtr)
                         .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
@@ -2949,7 +3026,8 @@ public class LlvmFunctionEmitter {
                 sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                         .append(" to ").append(llvmType).append("*\n");
                 sb.append("  ").append(resultName).append(" = load ").append(llvmType)
-                        .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM).append("\n");
+                        .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM)
+                            .append(separate(inst)).append("\n");
                 break;
             }
 
@@ -2959,13 +3037,11 @@ public class LlvmFunctionEmitter {
                     Value idx = inst.getOperands().get(1);
                     Value val = inst.getOperands().get(2);
 
-                    emitNullCheck(sb, arr, ranges, "<array>");
-
                     String arrPtr = asPointer(sb, arr);
                     String idxRef = getLlvmValue(sb, idx);
                     String valRef = getLlvmValue(sb, val);
                     String idxI32 = castValueToType(sb, idxRef, idx.getType(), Type.INT);
-                    emitBoundsCheck(sb, arrPtr, idxI32, ranges);
+                    emitArrayChecks(sb, inst, arr, arrPtr, idxI32, ranges);
                     Type elemType = val.getType();
                     if (arr.getType().isArray()) {
                         Type arrElem = arr.getType().getElementType();
@@ -2974,11 +3050,7 @@ public class LlvmFunctionEmitter {
                         }
                     }
                     int elemSize = getElementSizeOfType(elemType);
-                    String offset = newAux("offset");
-                    sb.append("  ").append(offset).append(" = mul i32 ")
-                            .append(idxI32).append(", ").append(elemSize).append("\n");
-                    String offset64 = newAux("offset64");
-                    sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
+                    String offset64 = emitElementOffset(sb, idxI32, elemSize);
                     String basePtr = newAux("baseptr");
                     sb.append("  ").append(basePtr).append(" = getelementptr i8, i8* ").append(arrPtr)
                             .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
@@ -2996,7 +3068,8 @@ public class LlvmFunctionEmitter {
                     sb.append("  ").append(ptrCast).append(" = bitcast i8* ").append(elemPtr)
                             .append(" to ").append(llvmType).append("*\n");
                     sb.append("  store ").append(llvmType).append(" ").append(valConverted)
-                            .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM).append("\n");
+                            .append(", ").append(llvmType).append("* ").append(ptrCast).append(TBAA_ELEM)
+                            .append(separate(inst)).append("\n");
                 }
                 break;
             }
@@ -3278,11 +3351,7 @@ public class LlvmFunctionEmitter {
                 selfBase = arrPtr;
                 String idxI32 = castValueToType(sb, getLlvmValue(sb, idx), idx.getType(), Type.INT);
                 emitBoundsCheck(sb, arrPtr, idxI32, ranges);
-                String offset = newAux("vh_offset");
-                sb.append("  ").append(offset).append(" = mul i32 ").append(idxI32).append(", ")
-                        .append(getElementSizeOfType(vt)).append("\n");
-                String offset64 = newAux("vh_offset64");
-                sb.append("  ").append(offset64).append(" = zext i32 ").append(offset).append(" to i64\n");
+                String offset64 = emitElementOffset(sb, idxI32, getElementSizeOfType(vt));
                 String data = newAux("vh_data");
                 sb.append("  ").append(data).append(" = getelementptr i8, i8* ").append(arrPtr)
                         .append(", i64 ").append(JNativeLayout.JAVA_ARR_HDR).append("\n");
@@ -4295,13 +4364,15 @@ public class LlvmFunctionEmitter {
                 }
             }
         } else if (term instanceof BranchTerminator bt) {
-            sb.append("  br label %").append(targetLabel.apply(bt.getTarget())).append("\n");
+            sb.append("  br label %").append(targetLabel.apply(bt.getTarget()));
+            if (bt.getLoop() != null) sb.append(", !llvm.loop !").append(bt.getLoop() == BranchTerminator.Loop.SEPARATE ? SEPARATE_LOOP : SHORT_LOOP);
+            sb.append("\n");
         } else if (term instanceof CondBranchTerminator cbt) {
             String cond = getLlvmValue(sb, cbt.getCondition());
             sb.append("  br i1 ").append(cond)
                     .append(", label %").append(targetLabel.apply(cbt.getTrueTarget()))
                     .append(", label %").append(targetLabel.apply(cbt.getFalseTarget()))
-                    .append("\n");
+                    .append(cbt.isLikely() ? ", !prof !{!\"branch_weights\", i32 100000, i32 1}\n" : "\n");
         } else if (term instanceof ThrowTerminator tt) {
             Value exc = tt.getException();
             String excRef = exc == null ? null : getPointerOperand(sb, exc);
@@ -4495,6 +4566,7 @@ public class LlvmFunctionEmitter {
                 || type == Type.INT || type == Type.LONG) return "0";
         if (type == Type.FLOAT) return "0.0";
         if (type == Type.DOUBLE) return "0.0";
+        if (type == Type.LANES) return LaneOperations.ZERO;
         if (type.isVoid()) return "void";
         return "null";
     }
@@ -4566,6 +4638,7 @@ public class LlvmFunctionEmitter {
         }
         Type type = c.getType();
 
+        if (type == Type.LANES) return LaneOperations.ZERO;
         if (type == Type.INT) {
             return Integer.toString(((Number) val).intValue());
         }
@@ -4836,6 +4909,121 @@ public class LlvmFunctionEmitter {
         }
     }
 
+    /** The index has passed its check: it is not negative. */
+    private String emitElementOffset(StringBuilder sb, String idxI32, int elemSize) {
+        String index = newAux("index64");
+        String offset = newAux("offset64");
+        sb.append("  ").append(index).append(" = zext i32 ").append(idxI32).append(" to i64\n");
+        sb.append("  ").append(offset).append(" = mul nuw nsw i64 ").append(index).append(", ").append(elemSize).append("\n");
+        return offset;
+    }
+
+    /** Null and index, unless the guard of the loop has shown that both are fine. Without an index only null. */
+    private void emitArrayChecks(StringBuilder sb, Instruction inst, Value arr, String arrPtr, String idxI32,
+                                 List<TryCatchRange> ranges) {
+        RangeGuard guard = inst.getRangeGuard();
+        String done = null;
+        if (guard != null) {
+            String check = newLabel("unguarded");
+            done = newLabel("guarded");
+            sb.append("  br i1 ").append(getLlvmValue(sb, guard.holds())).append(", label %").append(done)
+                .append(", label %").append(check).append("\n").append(check).append(":\n");
+        }
+        emitNullCheck(sb, arr, ranges, "<array>");
+        if (idxI32 != null) emitBoundsCheck(sb, arrPtr, idxI32, ranges);
+        if (done != null) sb.append("  br label %").append(done).append("\n").append(done).append(":\n");
+    }
+
+    private static String separate(Instruction access) {
+        return access.getRangeGuard() != null && access.getRangeGuard().separate() ? ", !llvm.access.group !" + SEPARATE_ACCESS : "";
+    }
+
+    /** All of it in 64 bits, where nothing can overflow. */
+    private void emitRangeGuard(StringBuilder sb, Instruction inst, String result) {
+        RangeGuard guard = inst.getRangeGuard();
+        List<Value> ops = inst.getOperands();
+        String end = newLabel("guard_end");
+        StringBuilder incoming = new StringBuilder();
+        Map<Integer, String> lengths = new HashMap<>();
+        for (int array : guard.arrays()) {
+            String pointer = asPointer(sb, ops.get(array));
+            String at = newLabel("guard_array");
+            String load = newLabel("guard_length");
+            String present = newAux("guard_present");
+            String address = newAux("guard_lenptr");
+            String length = newAux("guard_len");
+            String wide = newAux("guard_len64");
+            sb.append("  br label %").append(at).append("\n").append(at).append(":\n");
+            sb.append("  ").append(present).append(" = icmp ne i8* ").append(pointer).append(", null\n");
+            sb.append("  br i1 ").append(present).append(", label %").append(load).append(", label %").append(end).append("\n");
+            sb.append(load).append(":\n");
+            sb.append("  ").append(address).append(" = getelementptr inbounds i8, i8* ").append(pointer)
+                .append(", i64 ").append(JNativeLayout.JAVA_ARR_LENGTH_OFFSET).append("\n");
+            sb.append("  ").append(length).append(" = load i32, i32* ").append(address).append(LOADED_LENGTH).append("\n");
+            sb.append("  ").append(wide).append(" = sext i32 ").append(length).append(" to i64\n");
+            lengths.put(array, wide);
+            incoming.append("[ false, %").append(at).append(" ], ");
+        }
+        String last = newLabel("guard_ranges");
+        sb.append("  br label %").append(last).append("\n").append(last).append(":\n");
+        String init = guardTerm(sb, ops, guard.init());
+        String limit = guard.limitIsLength() ? lengths.get(guard.limit()) : guardTerm(sb, ops, guard.limit());
+        String step = guard.step() < 0 ? Long.toString(guard.constantStep()) : guardTerm(sb, ops, guard.step());
+        List<String> conditions = new ArrayList<>();
+        String low = init;
+        String high = init;
+        if (guard.up()) {
+            high = guard.inclusive() ? limit : guardMath(sb, "add", limit, "-1");
+            if (guard.step() >= 0) conditions.add(guardCompare(sb, "sgt", step, "0"));
+            if (guard.untilEqual()) conditions.add(guardCompare(sb, "sle", init, limit));
+            conditions.add(guardCompare(sb, "sle", guardMath(sb, "add", high, step), Integer.toString(Integer.MAX_VALUE)));
+        } else {
+            low = guard.inclusive() ? limit : guardMath(sb, "add", limit, "1");
+            if (guard.step() >= 0) conditions.add(guardCompare(sb, "slt", step, "0"));
+            if (guard.untilEqual()) conditions.add(guardCompare(sb, "sge", init, limit));
+            conditions.add(guardCompare(sb, "sge", guardMath(sb, "add", low, step), Integer.toString(Integer.MIN_VALUE)));
+        }
+        for (RangeGuard.Access access : guard.accesses()) {
+            String rest = Long.toString(access.constant());
+            for (RangeGuard.Term term : access.terms()) {
+                rest = guardMath(sb, "add", rest, guardMath(sb, "mul", guardTerm(sb, ops, term.operand()), Long.toString(term.factor())));
+            }
+            String factor = Long.toString(access.factor());
+            String first = access.factor() == 0 ? rest
+                : guardMath(sb, "add", rest, guardMath(sb, "mul", access.factor() > 0 ? low : high, factor));
+            String final_ = access.factor() == 0 ? rest
+                : guardMath(sb, "add", rest, guardMath(sb, "mul", access.factor() > 0 ? high : low, factor));
+            conditions.add(guardCompare(sb, "sge", first, "0"));
+            conditions.add(guardCompare(sb, "slt", final_, lengths.get(access.array())));
+        }
+        String all = conditions.getFirst();
+        for (String condition : conditions.subList(1, conditions.size())) {
+            String both = newAux("guard_and");
+            sb.append("  ").append(both).append(" = and i1 ").append(all).append(", ").append(condition).append("\n");
+            all = both;
+        }
+        sb.append("  br label %").append(end).append("\n").append(end).append(":\n");
+        sb.append("  ").append(result).append(" = phi i1 ").append(incoming)
+            .append("[ ").append(all).append(", %").append(last).append(" ]\n");
+    }
+
+    private String guardTerm(StringBuilder sb, List<Value> operands, int at) {
+        Value value = operands.get(at);
+        return castValueToType(sb, getLlvmValue(sb, value), value.getType(), Type.LONG);
+    }
+
+    private String guardMath(StringBuilder sb, String operation, String a, String b) {
+        String result = newAux("guard_value");
+        sb.append("  ").append(result).append(" = ").append(operation).append(" nsw i64 ").append(a).append(", ").append(b).append("\n");
+        return result;
+    }
+
+    private String guardCompare(StringBuilder sb, String condition, String a, String b) {
+        String result = newAux("guard_test");
+        sb.append("  ").append(result).append(" = icmp ").append(condition).append(" i64 ").append(a).append(", ").append(b).append("\n");
+        return result;
+    }
+
     private void emitBoundsCheck(StringBuilder sb, String arrPtr, String idxI32, List<TryCatchRange> ranges) {
         String lenPtr = newAux("lenptr");
         String len = newAux("len");
@@ -4846,7 +5034,7 @@ public class LlvmFunctionEmitter {
         sb.append("  ").append(lenPtrI32).append(" = bitcast i8* ").append(lenPtr)
                 .append(" to i32*\n");
         sb.append("  ").append(len).append(" = load i32, i32* ")
-                .append(lenPtrI32).append(TBAA_LEN).append("\n");
+                .append(lenPtrI32).append(LOADED_LENGTH).append("\n");
         String chk1 = newAux("bnd_chk1");
         String chk2 = newAux("bnd_chk2");
         String ok = newAux("bnd_ok");

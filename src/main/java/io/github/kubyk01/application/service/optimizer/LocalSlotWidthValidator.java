@@ -289,6 +289,7 @@ public final class LocalSlotWidthValidator {
         if (t == Type.FLOAT)   return 4;
         if (t == Type.LONG)    return 8;
         if (t == Type.DOUBLE)  return 8;
+        if (t == Type.LANES)   return 32;
         return 8;
     }
 }

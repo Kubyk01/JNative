@@ -199,9 +199,7 @@ JN_LINE(uint64_t, jn_arb_live_nodes, 0);
 #define jn_arb_live_nodes (jn_arb_live_nodes_line.v)
 
 static inline jn_ref_t* jn_arb_objslot(void* obj, JnRcInfo* info) {
-    if (info == NULL) return NULL;
-    if (info->arbslot >= 0) return (jn_ref_t*)((char*)obj + info->arbslot);
-    if (!(info->flags & JN_RC_IS_ARRAY)) return NULL;
+    if (info == NULL || !(info->flags & JN_RC_IS_ARRAY)) return NULL;
     int32_t f = __atomic_load_n((int32_t*)((char*)obj + JAVA_ARR_ELEM_SIZE_OFFSET), __ATOMIC_ACQUIRE);
     return (f & JAVA_ARR_FLAG_PREFIXED) ? (jn_ref_t*)((char*)obj - JAVA_ARR_PREFIX_ARB_OFFSET) : NULL;
 }

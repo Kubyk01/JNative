@@ -12,7 +12,6 @@ import java.util.Set;
 public final class RefCountPlan {
 
     public static final String COUNT_FIELD = "$jnrc";
-    public static final String ARB_FIELD = "$jnarb";
 
     private final Set<String> countedClasses = new LinkedHashSet<>();
     private final Set<String> countDeclarers = new HashSet<>();
@@ -35,6 +34,13 @@ public final class RefCountPlan {
 
     public boolean declaresCount(String className) {
         return countDeclarers.contains(className);
+    }
+
+    /** The set lists arrays with one and two dimensions; those with more are like those with two. The runtime does the same. */
+    public boolean isTrackedArray(String descriptor) {
+        int dimensions = 0;
+        while (dimensions < descriptor.length() && descriptor.charAt(dimensions) == '[') dimensions++;
+        return trackedArrays.contains(dimensions > 2 ? descriptor.substring(dimensions - 2) : descriptor);
     }
 
     public static String arrayDescriptorOf(io.github.kubyk01.domain.ir.Type t) {

@@ -138,6 +138,8 @@ static inline char* jn_getcwd_utf8(char* buf, size_t size) {
 }
 
 int jn_cpu_count(void);
+/* Memory of the machine, or of the container if that is less. 0 if unknown. */
+uint64_t jn_memory_size(void);
 
 #if defined(__MINGW32__) || defined(__MINGW64__)
 #  include <pthread.h>
@@ -340,6 +342,8 @@ static inline long jn_readlink(const char* path, char* buf, size_t len) {
 }
 
 int jn_cpu_count(void);
+/* Memory of the machine, or of the container if that is less. 0 if unknown. */
+uint64_t jn_memory_size(void);
 
 static inline void jn_recmutex_init(jn_mutex_t* m) {
     pthread_mutexattr_t attr;

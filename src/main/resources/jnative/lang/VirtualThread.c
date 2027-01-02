@@ -5,20 +5,8 @@
 #include "jnative_runtime.h"
 #include "jnative_portability.h"
 
-/*
- * java.lang.VirtualThread native hooks.
- *
- * This runtime does not implement virtual threads, continuations, or
- * any carrier-thread scheduling: every java.lang.Thread is backed 1:1
- * by an OS thread (see jnative/lang/Thread.c), and
- * VirtualThread.isVirtual0() returns false everywhere (see
- * jnative/lang/Thread.c, __jnative_fn_java_lang_Thread_isVirtual___Z).
- *
- * The three JVMTI notification entry points below are therefore no-ops,
- * and registerNatives is likewise a no-op for the same reason every
- * other registerNatives in this runtime is: symbols are resolved at
- * link time, not registered at run time.
- */
+/* java.lang.VirtualThread: no tool can ever attach to this runtime, so there is nobody to notify. The stacks are in
+ * jnative_runtime/fiber/fiber.c. */
 
 /*
  * void notifyJvmtiMount(boolean hide);
@@ -99,6 +87,10 @@ void __jnative_fn_java_lang_VirtualThread_postPinnedEvent__Ljava_lang_String__V(
     (void)op;
 }
 
+/* Only the thread "VirtualThread-unblocker" calls it, and the thread it got before is done by then. */
 void* __jnative_fn_java_lang_VirtualThread_takeVirtualThreadListToUnblock___Ljava_lang_VirtualThread_(void) {
-    for (;;) jn_sleep_ms(0xFFFFFFFFULL);
+    static void* before;
+    if (before != NULL) __jnative_rc_dec(before);
+    before = __jnative_virtual_woken();
+    return before;
 }

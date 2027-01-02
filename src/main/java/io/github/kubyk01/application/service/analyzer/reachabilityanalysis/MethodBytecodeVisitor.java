@@ -496,6 +496,9 @@ public class MethodBytecodeVisitor extends ClassVisitor {
         public void visitLdcInsn(Object value) {
             if (value instanceof String s) {
                 registerClassNameLiterals(s);
+                if (s.startsWith(".") && currentMethod.getOwner().equals("sun/util/resources/LocaleData")) {
+                    analysis.addLanguageClasses(s.substring(1));
+                }
             } else if (value instanceof org.objectweb.asm.Type asmType) {
                 int sort = asmType.getSort();
                 if (sort == org.objectweb.asm.Type.OBJECT) {
@@ -559,6 +562,9 @@ public class MethodBytecodeVisitor extends ClassVisitor {
         }
 
         private void registerClassNameLiterals(String literal) {
+            // Names of all providers of the JDK; ReachabilityAnalysis takes those whose service is used.
+            if (currentMethod.getOwner().startsWith("jdk/internal/module/SystemModules")
+                    || currentMethod.getOwner().equals(DependencyResolver.PROVIDER_LOOKUP)) return;
             for (String part : literal.split("\n")) {
                 if (!CLASS_NAME_LITERAL.matcher(part).matches()) continue;
                 String cls = part.replace('.', '/');

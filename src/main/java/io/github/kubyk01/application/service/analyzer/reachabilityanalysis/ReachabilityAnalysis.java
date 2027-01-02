@@ -29,6 +29,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import reactor.core.publisher.Flux;
@@ -116,6 +117,7 @@ public class ReachabilityAnalysis {
 
     private final Map<String, Set<String>> pendingNamedSubclasses = new HashMap<>();
     private final Set<String> materialisedNamedSubclasses = new HashSet<>();
+    private final Set<String> classLiterals = new HashSet<>();
 
     public synchronized void addNamedSubclass(String className, List<String> superclasses) {
         for (String sup : superclasses) {
@@ -140,19 +142,51 @@ public class ReachabilityAnalysis {
                 it.remove();
             }
         }
-        for (String cls : ready) {
-            ClassNode cn = resolver.getClassNode(cls);
-            if (cn == null || cn.isExternal() || cn.isInterface()
-                    || (cn.getAccess() & Opcodes.ACC_ABSTRACT) != 0) continue;
-            addInstantiatedClass(cls, true);
-            for (MethodNode mn : cn.getMethods()) {
-                if (!mn.getName().equals("<init>")) continue;
-                MethodReference ref = new MethodReference(cls, "<init>", mn.getDescriptor());
-                reflectInfo.addConstructor(cls, ref);
-                addMethod(ref, true);
+        // ServiceLoader needs the class object of the service, so providers of any other service are never created.
+        resolver.getServiceProviders().forEach((service, providers) -> {
+            String name = service.replace('.', '/');
+            if (!classLiterals.contains(name) && !dispatchOwners.contains(name)) return;
+            for (String provider : providers) {
+                String cls = provider.replace('.', '/');
+                int slash = cls.lastIndexOf('/');
+                if (slash > 0 && resolver.systemModuleOfPackage(cls.substring(0, slash)) != null
+                        && materialisedNamedSubclasses.add(cls)) ready.add(cls);
+            }
+        });
+        for (String cls : ready) addCreatedByName(cls);
+        return !ready.isEmpty();
+    }
+
+    private void addCreatedByName(String cls) {
+        ClassNode cn = resolver.getClassNode(cls);
+        if (cn == null || cn.isExternal() || cn.isInterface()
+                || (cn.getAccess() & Opcodes.ACC_ABSTRACT) != 0) return;
+        addInstantiatedClass(cls, true);
+        for (MethodNode mn : cn.getMethods()) {
+            if (!mn.getName().equals("<init>")) continue;
+            MethodReference ref = new MethodReference(cls, "<init>", mn.getDescriptor());
+            reflectInfo.addConstructor(cls, ref);
+            addMethod(ref, true);
+        }
+    }
+
+    /**
+     * sun.util.resources.LocaleData puts the names of its data classes together at run time. Takes the general and
+     * English ones and the language of this machine; all languages together are 1,500 classes.
+     */
+    void addLanguageClasses(String name) {
+        ResourceBundle.Control names = ResourceBundle.Control.getControl(ResourceBundle.Control.FORMAT_CLASS);
+        Set<Locale> locales = new LinkedHashSet<>(List.of(Locale.ROOT, Locale.ENGLISH, Locale.US, Locale.of("en", "US", "POSIX")));
+        locales.addAll(names.getCandidateLocales(name, Locale.getDefault()));
+        locales.addAll(names.getCandidateLocales(name, Locale.getDefault(Locale.Category.FORMAT)));
+        for (String folder : List.of("sun/text/resources/", "sun/util/resources/")) {
+            for (String part : List.of("", "cldr/", "ext/", "cldr/ext/")) {
+                for (Locale locale : locales) {
+                    String cls = names.toBundleName(folder + part + name, locale);
+                    if (!resolver.peekSupertypes(cls).isEmpty()) addCreatedByName(cls);
+                }
             }
         }
-        return !ready.isEmpty();
     }
 
     public void addInstantiatedClass(String className, boolean fromUser) {
@@ -163,6 +197,7 @@ public class ReachabilityAnalysis {
 
     public void addClassLiteral(String className, boolean fromUser) {
         if (className == null || className.isEmpty()) return;
+        classLiterals.add(className);
         reflectInfo.getOrCreateClassInfo(className);
         addClass(className, fromUser);
     }
@@ -1208,6 +1243,18 @@ public class ReachabilityAnalysis {
                             if (opcode == Opcodes.INVOKEVIRTUAL
                                 || opcode == Opcodes.INVOKEINTERFACE) {
                                 virtualDispatchSites.add(owner + "." + mName + mDesc);
+                            }
+                        }
+
+                        // The lambda behind Type::method calls it like any other caller.
+                        @Override
+                        public void visitInvokeDynamicInsn(String lambda, String lambdaDesc,
+                                                           Handle bootstrap, Object... arguments) {
+                            for (Object argument : arguments) {
+                                if (argument instanceof Handle h
+                                    && (h.getTag() == Opcodes.H_INVOKEVIRTUAL || h.getTag() == Opcodes.H_INVOKEINTERFACE)) {
+                                    virtualDispatchSites.add(h.getOwner() + "." + h.getName() + h.getDesc());
+                                }
                             }
                         }
                     };

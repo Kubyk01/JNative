@@ -45,6 +45,7 @@ public class Compiler implements CompilerPort {
     private static final String RUNTIME_SOURCE_RESOURCE_PATH = "jnative_runtime.c";
     private static final String RUNTIME_HEADER_RESOURCE_PATH = "jnative_runtime.h";
     private static final String LAYOUT_HEADER_RESOURCE_PATH = "jnative_layout.h";
+    private static final String BYTES_HEADER_RESOURCE_PATH = "jnative_bytes.h";
     private static final String RUNTIME_DIR_RESOURCE_PATH = "jnative_runtime";
     private static final String JIT_SHIM_RESOURCE_PATH = RUNTIME_DIR_RESOURCE_PATH + "/jit/llvm.c";
     private static final String JNI_BRIDGE_RESOURCE_PATH = "jnative_jni_bridge.c";
@@ -406,6 +407,8 @@ public class Compiler implements CompilerPort {
                 linkJobs, ltoFlag));
             if (ltoEnabled) linkCmd.addAll(processorOptions(target, msvcLinker));
             if (implicitNullChecks(target)) linkCmd.add("-Wl,-mllvm,-enable-implicit-null-checks,-mllvm,-disable-basic-aa");
+            if (ltoEnabled && target.arch().equals("x86_64"))
+                linkCmd.add((msvcLinker ? "-Wl,/mllvm:" : "-Wl,-mllvm,") + STACK_BEFORE_REGISTERS);
             if (profilePath("jnative.pgoGenerate") != null) linkCmd.add("-fprofile-generate");
             Path functionOrder = profilePath("jnative.functionOrder");
             if (functionOrder != null) linkCmd.addAll(List.of("-Xlinker", "--symbol-ordering-file=" + functionOrder,
@@ -600,6 +603,9 @@ public class Compiler implements CompilerPort {
         extractResource(
             LAYOUT_HEADER_RESOURCE_PATH,
             tempDir.resolve(LAYOUT_HEADER_RESOURCE_PATH));
+        extractResource(
+            BYTES_HEADER_RESOURCE_PATH,
+            tempDir.resolve(BYTES_HEADER_RESOURCE_PATH));
         extractResourceDir(RUNTIME_DIR_RESOURCE_PATH, tempDir.resolve(RUNTIME_DIR_RESOURCE_PATH));
         Path jniBridgeSource = extractResource(
             JNI_BRIDGE_RESOURCE_PATH,
@@ -1595,7 +1601,6 @@ public class Compiler implements CompilerPort {
                     __jnative_rcarray_*;
                     __jnative_arb_*;
                     __jnative_arbarray_*;
-                    __jnative_arbslot_*;
                 };
                 """, StandardCharsets.UTF_8);
         appendLinkerArgument(command, "--version-script=" + map.toAbsolutePath());
@@ -1719,6 +1724,12 @@ public class Compiler implements CompilerPort {
         return triple.contains("-linux")
             && (triple.startsWith("x86_64-") || triple.startsWith("amd64-") || triple.startsWith("aarch64-"));
     }
+
+    /**
+     * A value that lives across a call goes to the stack unless its uses cost more than two memory accesses, which is
+     * what saving and restoring a register costs. Small methods that call others often return before they need it again.
+     */
+    private static final String STACK_BEFORE_REGISTERS = "-regalloc-csr-first-time-cost=32768";
 
     static List<String> linkerOptimizationFlags(boolean msvc, int optimizationLevel,
                                                 int jobs, String ltoFlag) {
@@ -1895,6 +1906,7 @@ public class Compiler implements CompilerPort {
             command.add("-Wno-override-module");
             command.addAll(List.of("-mllvm", "-disable-lsr"));
             if (implicitNullChecks(target)) command.addAll(List.of("-mllvm", "-enable-implicit-null-checks", "-mllvm", "-disable-basic-aa"));
+            if (target.arch().equals("x86_64")) command.addAll(List.of("-mllvm", STACK_BEFORE_REGISTERS));
         } else {
             command.addAll(extraCFlags);
             command.add("-I" + headers);
@@ -2214,7 +2226,6 @@ public class Compiler implements CompilerPort {
                 || g.equals("__jnative_rc_index_mask")
                 || g.startsWith("__jnative_arb_")
                 || g.startsWith("__jnative_arbarray_")
-                || g.startsWith("__jnative_arbslot_")
                 || g.startsWith("__jnative_rcarray_")) {
                 exports.add(g);
             }

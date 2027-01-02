@@ -167,7 +167,7 @@ void __jnative_fn_java_io_FileOutputStream_open0__Ljava_lang_String_Z_V(
     if (append) flags |= O_APPEND;
     else        flags |= O_TRUNC;
 
-    fd = open(path_buf, flags, (mode_t)0666);
+    fd = open(__jnative_runtime_use(path_buf), flags, (mode_t)0666);
 #endif
 
     if (fd < 0) fos_throw_fnf(path_buf);
